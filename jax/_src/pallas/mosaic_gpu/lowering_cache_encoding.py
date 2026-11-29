@@ -164,13 +164,22 @@ _HOLDERS = _PrimitiveHolders()
 def _declared(fn: Any) -> bool:
   """Whether `fn` is a callable form whose call runs a function of a package
   the process declares (`lowering_cache_seal`'s sources), and runs nothing
-  else: such a function, an exact `functools.partial` of such a form, or a
-  bound method of one. A subclass, a callable object or a wrapper may run code
-  other than the function it names, which no key holds: none is admitted."""
+  else: such a function, an exact `functools.partial` of such a form, a bound
+  method of one, or a frozen dataclass's instance whose every class but
+  `object` a declared package defines, its `__call__` a declared function and
+  its fields its state (the key holds them all, `Encoder._dataclass`). Another
+  subclass, callable object or wrapper may run code other than the function it
+  names, which no key holds: none is admitted."""
   if type(fn) is functools.partial:
     return _declared(fn.func)
   if type(fn) is types.MethodType:
     return _declared(fn.__func__)
+  cls = type(fn)
+  if dataclasses.is_dataclass(fn) and cls.__dataclass_params__.frozen:
+    return all(
+        sealing.seal().source(
+            getattr(sys.modules.get(c.__module__), "__file__", None)) is not None
+        for c in cls.__mro__ if c is not object) and _declared(cls.__call__)
   return type(fn) is types.FunctionType and (
       sealing.seal().source(fn.__code__.co_filename) is not None)
 

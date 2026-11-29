@@ -120,8 +120,10 @@ class DeclaredTest(harness.LoweringCacheTestCase):
 
   def test_only_a_declared_function_or_an_exact_partial_of_one_is_admitted(self):
     # A package the process declares: its function and an exact partial of it
-    # run that function alone; a partial subclass overriding `__call__`, a
-    # callable object and a jitted function may run code no key holds.
+    # run that function alone, and a frozen dataclass of its, its `__call__`, its
+    # fields keyed whole; a partial subclass overriding `__call__`, a callable
+    # object, a dataclass that is not frozen and a jitted function may run code
+    # or hold state no key holds.
     package = self.tmp / "declaredpkg"
     package.mkdir()
     (package / "__init__.py").write_text(
@@ -129,7 +131,14 @@ class DeclaredTest(harness.LoweringCacheTestCase):
         "def body(ctx, ref):\n  del ctx, ref\n"
         "class Calling(functools.partial):\n"
         "  def __call__(self, *args):\n    return None\n"
-        "class Body:\n  def __call__(self, ctx, ref):\n    del ctx, ref\n")
+        "class Body:\n  def __call__(self, ctx, ref):\n    del ctx, ref\n"
+        "import dataclasses\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class Frozen:\n  n: int\n"
+        "  def __call__(self, ctx, ref):\n    del ctx, ref\n"
+        "@dataclasses.dataclass\n"
+        "class Thawed:\n  n: int\n"
+        "  def __call__(self, ctx, ref):\n    del ctx, ref\n")
     path = os.pathsep.join(
         [str(self._site), str(harness.TESTS_PALLAS), str(self.tmp)])
     found = self.run_child(
@@ -141,6 +150,8 @@ class DeclaredTest(harness.LoweringCacheTestCase):
         "a partial of a declared function": True,
         "a partial subclass of a declared function": False,
         "a declared callable object": False,
+        "a declared frozen callable dataclass": True,
+        "a declared callable dataclass not frozen": False,
         "a jitted declared function": False,
     })
 
