@@ -21,6 +21,7 @@ from absl.testing import absltest
 import jax
 from jax import lax
 from jax._src import test_util as jtu
+from jax._src.lib import hlo as _hlo
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 
@@ -90,6 +91,47 @@ class CheckpointNameTest(jtu.JaxTestCase):
       _, sorted_values = lax.sort((keys, values), num_keys=1)
       return checkpoint_name(sorted_values, "values")
     self.assertEqual(self.named_ops(f, jnp.arange(8.0), jnp.arange(8.0)), [])
+
+
+
+ASYNC_CHAIN = """
+HloModule async_chain
+
+%wrapped (p: f32[8]) -> f32[8] {
+  %p = f32[8]{0} parameter(0)
+  ROOT %negate = f32[8]{0} negate(%p)
+}
+
+ENTRY %main (x: f32[8]) -> f32[8] {
+  %x = f32[8]{0} parameter(0)
+  %start = ((f32[8]{0}), f32[8]{0}, u32[]) async-start(%x), calls=%wrapped
+  %update = ((f32[8]{0}), f32[8]{0}, u32[]) async-update(%start)
+  %held = ((f32[8]{0}), f32[8]{0}, u32[]) custom-call(%update), custom_call_target="Sharding"
+  ROOT %done = f32[8]{0} async-done(%held)
+}
+"""
+"""An async chain whose update and done name no computation, the done reading
+its handle through a Sharding custom call, which XLA's chain passes through."""
+
+
+class AsyncWrappedRootTest(jtu.JaxTestCase):
+
+  def test_each_async_op_reads_its_wrapped_root_through_its_chain(self):
+    # Every op of an async chain states the op it wraps as XLA's chain reads
+    # it (HloAsyncInstruction::async_wrapped_instruction): an update's and a
+    # done's through what XLA allows between them and their start, where a
+    # done's operand was read as its start (a Sharding custom call, no start).
+    module = _hlo.hlo_module_from_text(ASYNC_CHAIN)
+    (main,) = [c for c in module.computations() if c.name == "main"]
+    ops = {i.name: i for i in main.instructions()}
+    roots = {name: ops[name].async_wrapped_root()
+             for name in ("start", "update", "done")}
+    for name, root in roots.items():
+      with self.subTest(name):
+        self.assertIsNotNone(root)
+        self.assertEqual(root.opcode, _hlo.HloOpcode.kNegate)
+        self.assertEqual(root, roots["start"])
+    self.assertIsNone(ops["held"].async_wrapped_root())
 
 
 if __name__ == "__main__":
