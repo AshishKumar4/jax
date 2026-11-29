@@ -1,0 +1,50 @@
+diff --git a/xla/python/_hlo.pyi b/xla/python/_hlo.pyi
+index 22fd2c62566..e4a1a074b9a 100644
+--- a/xla/python/_hlo.pyi
++++ b/xla/python/_hlo.pyi
+@@ -572,7 +572,7 @@ class HloInstruction:
+   def users(self) -> list[HloInstruction]: ...
+   def operands(self) -> list[HloInstruction]: ...
+   def control_predecessors(self) -> list[HloInstruction]: ...
+-  def async_wrapped_root(self) -> HloInstruction: ...
++  def async_wrapped_root(self) -> HloInstruction | None: ...
+   def get_frontend_attribute(self, key: str) -> str | None: ...
+   def set_frontend_attribute(self, key: str, value: str) -> None: ...
+   def set_core_assignment(self, core_ids: Sequence[int]) -> None: ...
+diff --git a/xla/python/hlo.cc b/xla/python/hlo.cc
+index 921ca6737af..62e7e6a7157 100644
+--- a/xla/python/hlo.cc
++++ b/xla/python/hlo.cc
+@@ -792,23 +792,18 @@ NB_MODULE(_hlo, m) {
+     }
+ 
+     const HloInstruction* inst() const { return inst_; }
++    // The root of the computation an async op (async-start, -update or
++    // -done) wraps, as XLA's async chain reads it
++    // (HloAsyncInstruction::async_wrapped_instruction): an update's or a
++    // done's through the values XLA allows between it and its start (tuples
++    // and their elements, copies, optimization barriers, a while loop's state,
++    // a Sharding custom call), where it names no computation of its own.
+     std::shared_ptr<InstructionWrapper> async_wrapped_root() const {
+-      const HloInstruction* start = nullptr;
+-      if (inst_->opcode() == xla::HloOpcode::kAsyncStart) {
+-        start = inst_;
+-      } else if (inst_->opcode() == xla::HloOpcode::kAsyncDone) {
+-        if (inst_->operands().empty()) {
+-          return nullptr;
+-        }
+-        start = inst_->operands().front();
+-      } else {
+-        return nullptr;
+-      }
+-      if (start->called_computations().empty()) {
++      const auto* async = DynCast<HloAsyncInstruction>(inst_);
++      if (async == nullptr) {
+         return nullptr;
+       }
+-      const HloComputation* comp = start->called_computations().front();
+-      const HloInstruction* root = comp->root_instruction();
++      const HloInstruction* root = async->async_wrapped_instruction();
+       if (root == nullptr) {
+         return nullptr;
+       }
