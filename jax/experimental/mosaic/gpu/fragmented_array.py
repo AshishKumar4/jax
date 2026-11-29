@@ -4777,7 +4777,15 @@ class FragmentedArray:
         for i in range(i32_vec_len)
     ]
     width = 1
-    if not is_smem and element_bitwidth == 16:
+    # Global f32 adds take vectors of 2 and 4 from sm_90 (PTX's .vec_32_bit), one
+    # instruction a vector where each element took its own.
+    vector_f32 = (
+        isinstance(element_type, ir.F32Type)
+        and not is_smem
+        and not multimem
+        and utils.get_arch().major >= 9
+    )
+    if (not is_smem and element_bitwidth == 16) or vector_f32:
       for vec_width in (4, 2):
         if i32_vec_len % vec_width == 0:
           width = vec_width
@@ -4785,7 +4793,16 @@ class FragmentedArray:
     for start in range(0, i32_vec_len, width):
       regs_slice = regs[start:start + width]
       ptr = utils.getelementptr(base_ptr, [start], i32)
-      if element_bitwidth == 16 and not is_smem:
+      if vector_f32 and width > 1:
+        operands = "{" + ", ".join(f"${i + 1}" for i in range(width)) + "}"
+        llvm.inline_asm(
+            ir.Type.parse("!llvm.void"),
+            [ptr, *regs_slice],
+            f"{red}{space}.relaxed.{scope}.{atomic}.v{width}.f32 [$0], {operands};",
+            f"{ptr_constraint}" + ",r" * width,
+            has_side_effects=True,
+        )
+      elif element_bitwidth == 16 and not is_smem:
         # Annoyingly, the global atomics don't support v1, so we have to
         # use unpacked registers with .v2 and hope that ptxas optimizes it.
         if width == 1:
