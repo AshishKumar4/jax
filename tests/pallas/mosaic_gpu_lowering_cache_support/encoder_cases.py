@@ -292,8 +292,8 @@ def declared(package=None):
   """Whether each form of a callable an inline_mgpu body may take runs code of
   a declared package (`lowering_cache_encoding._declared`): what runs, not
   what it names. `package`, one this process declares, defines `body`, a
-  `partial` subclass `Calling` overriding `__call__` and a callable class
-  `Body`."""
+  `partial` subclass `Calling` overriding `__call__`, a callable class `Body`,
+  and callable dataclasses `Frozen` (frozen) and `Thawed` (not)."""
   from jax._src.pallas.mosaic_gpu import lowering_cache_encoding as cache_encoding  # pylint: disable=g-import-not-at-top
 
   forms = {
@@ -311,6 +311,8 @@ def declared(package=None):
         "a partial subclass of a declared function": module.Calling(
             module.body, 1),
         "a declared callable object": module.Body(),
+        "a declared frozen callable dataclass": module.Frozen(1),
+        "a declared callable dataclass not frozen": module.Thawed(1),
         "a jitted declared function": jax.jit(module.body),
     }
   return {name: cache_encoding._declared(form) for name, form in forms.items()}
