@@ -184,6 +184,57 @@ class PrimitiveHoldersTest(harness.LoweringCacheTestCase):
     self.assertNotIn(empty.__file__, asked)
     self.assertIn(held.__file__, asked)
 
+  def test_a_primitive_found_is_answered_while_another_thread_holds_the_lock(self):
+    # A primitive a scan found is answered without the holders' lock, which a
+    # thread scanning for a primitive not found holds (row 13752: 9.85 s of a 4B
+    # start's lowering thread waited there); one not found waits for the lock
+    # and is looked for again.
+    import threading  # pylint: disable=g-import-not-at-top
+    import types  # pylint: disable=g-import-not-at-top
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+
+    from jax._src import core as jax_core  # pylint: disable=g-import-not-at-top
+    from jax._src.pallas.mosaic_gpu import lowering_cache_encoding as cache_encoding  # pylint: disable=g-import-not-at-top
+    from jax._src.pallas.mosaic_gpu import lowering_cache_seal as sealing  # pylint: disable=g-import-not-at-top
+
+    class Seal:
+
+      def holds(self, file):
+        return False
+
+      def source(self, file):
+        return "a declared package" if file == "/declared/held.py" else None
+
+    held = types.ModuleType("dew_test_holds_one")
+    held.__file__ = "/declared/held.py"
+    held.made_p = jax_core.Primitive("dew_test_made")
+    held.later_p = None
+    with mock.patch.dict(sys.modules, {held.__name__: held}), \
+        mock.patch.object(sealing, "seal", lambda: Seal()):
+      holders = cache_encoding._PrimitiveHolders()  # pylint: disable=protected-access
+      self.assertEqual(holders.identity(held.made_p), (held.__name__, "made_p"))
+      later = jax_core.Primitive("dew_test_later")
+      answers = {}
+
+      def ask(name, primitive):
+        answers[name] = holders.identity(primitive)
+
+      with holders._lock:  # pylint: disable=protected-access
+        found = threading.Thread(target=ask, args=("found", held.made_p))
+        found.start()
+        found.join(timeout=10)
+        self.assertFalse(found.is_alive())
+        self.assertEqual(answers, {"found": (held.__name__, "made_p")})
+        held.later_p = later
+        missed = threading.Thread(target=ask, args=("missed", later))
+        missed.start()
+        missed.join(timeout=0.5)
+        self.assertTrue(missed.is_alive())
+        # A module loaded since the last scan: the miss scans again.
+        sys.modules["dew_test_loaded_since"] = types.ModuleType("dew_test_loaded_since")
+      missed.join(timeout=60)
+      self.assertEqual(answers["missed"], (held.__name__, "later_p"))
+
 
 if __name__ == "__main__":
   absltest.main()

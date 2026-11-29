@@ -118,22 +118,44 @@ class _PrimitiveHolders:
     self._module_count = len(sys.modules)
 
   def identity(self, primitive: jax_core.Primitive) -> tuple[str, str] | None:
-    """The (module, attribute) of the sealed module that holds `primitive`."""
+    """The (module, attribute) of the sealed module that holds `primitive`.
+
+    A primitive found where the last scan saw it held is answered without the
+    lock: a scan replaces the map whole and never changes one it published, so
+    a read sees one scan's. Only a miss takes the lock, to look again (row
+    13752: tracing threads asking for primitives every scan had found waited
+    on the lock while another thread held it, 9.85 s of a 4B start's lowering
+    thread).
+    """
+    held = self._held(self._by_id, primitive)
+    if held is not None:
+      return held
     with self._lock:
-      held = self._by_id.get(id(primitive))
-      if held is not None:
-        # Still held by what held it (a module attribute can be rebound).
-        module = sys.modules.get(held[0])
-        if getattr(module, held[1], None) is not primitive:
-          held = None
+      # The map another thread's scan published while this one waited.
+      by_id = self._by_id
+      held = self._held(by_id, primitive)
       # A primitive that is not found is looked for again only if modules were
-      # loaded since the last look (one made by an import is held by its module).
+      # loaded since the last look (one made by an import is held by its module)
+      # or it is no longer held where it was (a module attribute rebound).
       if held is None and (
-          len(sys.modules) != self._module_count
-          or id(primitive) in self._by_id):
+          len(sys.modules) != self._module_count or id(primitive) in by_id):
         self._scan()
-        held = self._by_id.get(id(primitive))
-      return None if held is None else (held[0], held[1])
+        held = self._held(self._by_id, primitive)
+      return held
+
+  @staticmethod
+  def _held(
+      by_id: dict[int, tuple[str, str, jax_core.Primitive]],
+      primitive: jax_core.Primitive,
+  ) -> tuple[str, str] | None:
+    """Where `by_id` (a scan's map) has `primitive` held, if that module
+    attribute still holds it (an attribute can be rebound)."""
+    held = by_id.get(id(primitive))
+    if held is None:
+      return None
+    if getattr(sys.modules.get(held[0]), held[1], None) is not primitive:
+      return None
+    return held[0], held[1]
 
 
 _HOLDERS = _PrimitiveHolders()
