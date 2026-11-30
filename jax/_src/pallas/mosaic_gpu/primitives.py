@@ -3029,24 +3029,27 @@ def _tcgen05_mma_lowering(
     is_leader_block = _collective_mma_predicate(ctx, collective_axis)
     predicate = _andi_maybe_none(predicate, is_leader_block)
 
-  with mgpu.when(predicate):
-    tcgen05.mma(
-        acc,
-        a_ref,
-        b_ref,
-        a_swizzle=lhs_swizzle,
-        b_swizzle=rhs_swizzle,
-        a_scale=a_scale_ref,
-        b_scale=b_scale_ref,
-        a_sparse_metadata=a_sparse_metadata_ref,
-        accumulate=accumulate,
+  tcgen05.mma(
+      acc,
+      a_ref,
+      b_ref,
+      a_swizzle=lhs_swizzle,
+      b_swizzle=rhs_swizzle,
+      a_scale=a_scale_ref,
+      b_scale=b_scale_ref,
+      a_sparse_metadata=a_sparse_metadata_ref,
+      accumulate=accumulate,
+      collective=collective,
+      predicate=predicate,
+  )
+  if arrive:
+    assert barrier_ref is not None
+    tcgen05.commit_arrive(
+        barrier_ref,
         collective=collective,
+        ctx=ctx.launch_ctx,
+        predicate=predicate,
     )
-    if arrive:
-      assert barrier_ref is not None
-      tcgen05.commit_arrive(
-          barrier_ref, collective=collective, ctx=ctx.launch_ctx
-      )
   return []
 
 
