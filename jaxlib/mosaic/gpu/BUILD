@@ -52,6 +52,7 @@ cc_library(
     srcs = ["target.cc"],
     hdrs = ["target.h"],
     deps = [
+        ":library_paths",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
