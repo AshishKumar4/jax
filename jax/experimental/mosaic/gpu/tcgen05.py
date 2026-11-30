@@ -240,7 +240,17 @@ def mma(
     a_sparse_metadata: TMEMRef | None = None,
     accumulate: ir.Value | bool = True,
     collective: bool = False,
+    predicate: ir.Value | None = None,
 ) -> None:
+  """Issues an MMA of ``a`` and ``b`` into ``d``.
+
+  Each logical MMA is issued by one thread, which the ``commit_arrive`` that
+  tracks it must run on too. ``predicate``, where given, selects that thread:
+  each ``tcgen05.mma`` is predicated on it in place, as TMA copies are, rather
+  than branched around, so its operands are formed on every lane, where ptxas
+  can keep them on the uniform datapath. Without it, only the issuing thread
+  may be active.
+  """
   if a_swizzle == 16 or b_swizzle == 16:
     raise NotImplementedError("No swizzle is not supported")
   i8 = ir.IntegerType.get_signless(8)
@@ -694,6 +704,7 @@ def mma(
         scale_block=scale_block,
         a_scale_128_lane=a_scale_128_lane,
         use_k96=use_k96,
+        predicate=predicate,
     )
 
 
@@ -719,6 +730,7 @@ def _do_mma(
     collective: bool,
     a_scale_128_lane: bool = False,
     use_k96: bool = False,
+    predicate: ir.Value | None = None,
 ) -> None:
   """Issues the MMA instructions covering the full K extent of the operands.
 
@@ -728,7 +740,8 @@ def _do_mma(
   of the K dimension. `n_start` is the N offset of this instruction group in B.
 
   `accumulate` only applies to the first instruction. All subsequent
-  instructions always accumulate into D.
+  instructions always accumulate into D. Each instruction is predicated on
+  `predicate` where it is given.
   """
   i1 = ir.IntegerType.get_signless(1)
   i32 = ir.IntegerType.get_signless(32)
@@ -898,6 +911,19 @@ def _do_mma(
     k_elem_offset += instr_k
     a_offset_low, a_offset_high = a_offset & 0xFFFFFFFF, a_offset >> 32
     b_offset_low, b_offset_high = b_offset & 0xFFFFFFFF, b_offset >> 32
+    operands = (
+        d_addr,
+        a_addr_base,
+        b_addr_base,
+        i_desc,
+        accumulate,
+        *scales_addrs,
+        *sparse_addr,
+    )
+    guard = ""
+    if predicate is not None:
+      guard = f"@${len(operands)} "
+      operands = (*operands, predicate)
     utils.inline_ptx(
         f"""{{
             .reg .b32 a_desc_low, b_desc_low;
@@ -907,15 +933,9 @@ def _do_mma(
             mad.lo.u32 b_desc_low, $2, {b_base_scale}, {b_offset_low};
             mov.b64 b_desc, {{b_desc_low, {b_offset_high}}};
             {"mov.b32 a_desc, a_desc_low;" if a_in_tmem else f"mov.b64 a_desc, {{a_desc_low, {a_offset_high}}};"}
-            tcgen05.mma{sparse_mod}.cta_group::{num_cta}.kind::{kind} [$0], {a_ptx}, b_desc, {sparse_meta_ptx}$3, {extra_ptx}$4;
+            {guard}tcgen05.mma{sparse_mod}.cta_group::{num_cta}.kind::{kind} [$0], {a_ptx}, b_desc, {sparse_meta_ptx}$3, {extra_ptx}$4;
         }}""",
-        d_addr,
-        a_addr_base,
-        b_addr_base,
-        i_desc,
-        accumulate,
-        *scales_addrs,
-        *sparse_addr,
+        *operands,
     )
     accumulate = arith.constant(i1, 1)
 
@@ -942,6 +962,19 @@ def commit_arrive(
         "barrier must be a Mosaic barrier or a SMEM pointer, got:"
         f" {barrier.type}"
     )
+  if predicate is not None and not collective and not commit_a_read_only:
+    # Predicated in place, as `mma`'s instructions are, rather than branched
+    # around: the intrinsic takes no predicate. The address goes in a 64-bit
+    # register: a 32-bit one kept the addresses LLVM shared with the barriers'
+    # initialization live from the kernel's start.
+    utils.inline_ptx(
+        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64"
+        " [$0];",
+        llvm.ptrtoint(ir.IntegerType.get_signless(64), barrier),
+        predicate=predicate,
+        convergent=True,
+    )
+    return
   if predicate is None:
     predicate_ctx = contextlib.nullcontext()
   else:
