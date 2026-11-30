@@ -1,0 +1,34 @@
+diff --git a/xla/backends/gpu/runtime/command_buffer_thunk.cc b/xla/backends/gpu/runtime/command_buffer_thunk.cc
+index c26a4681394..6afb3622f66 100644
+--- a/xla/backends/gpu/runtime/command_buffer_thunk.cc
++++ b/xla/backends/gpu/runtime/command_buffer_thunk.cc
+@@ -291,6 +291,29 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
+ 
+     uint64_t start_micros = tsl::Env::Default()->NowMicros();
+ 
++    // In a process driving more than one device, a graph is instantiated with
++    // its device idle: cuGraphInstantiate can wait on the device it allocates
++    // for while it holds the driver's lock, and a device still running a
++    // collective whose peer needs that lock to make progress never comes idle
++    // (Dew row 12714: two H100s in one process, both host threads in
++    // cuGraphInstantiateWithFlags, one spinning with its device busy). Only a
++    // graph's creation waits so (an update instantiates nothing), and
++    // GpuExecutable's rendezvous after initialization then holds every device
++    // until each has instantiated, so none enters a graph's collective while a
++    // peer still instantiates, whichever of them had a graph to create.
++    if (is_first_record && params.local_device_count > 1) {
++      TraceMe sync_trace([&] {
++        return TraceMeEncode("command_buffer::idle_before_instantiation",
++                             {{"device", params.executor->device_ordinal()}});
++      });
++      if (!params.executor->SynchronizeAllActivity()) {
++        return Internal(
++            "Device #%d did not come idle before its command buffer's "
++            "graph was instantiated",
++            params.executor->device_ordinal());
++      }
++    }
++
+     // Update recorded buffer allocations.
+     std::optional<std::vector<BufferAllocation::Index>> updated_allocs =
+         cmd_buffer->UpdateBufferAllocations(commands_, execute_params,
