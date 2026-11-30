@@ -37,6 +37,7 @@ from jax._src.sharding_impls import (
 from jax._src.sharding_impls import make_single_device_sharding
 from jax._src.xla_metadata import set_xla_metadata
 from jax._src.shard_map import shard_map
+from jax.experimental import io_callback
 from jax.experimental.compute_on import compute_on
 import jax.numpy as jnp
 import numpy as np
@@ -204,6 +205,21 @@ class CpuHostMemoryCopyTest(jtu.JaxTestCase):
     out_on_device = jax.device_put(out_on_host, s_device)
     self.assertEqual(out_on_device.sharding.memory_kind, "device")
     self.assertArraysEqual(out_on_device, np_inp * 2)
+
+
+class OrderedEffectMemoriesTest(jtu.JaxTestCase):
+
+  def test_an_ordered_effect_beside_an_output_in_host_memory_lowers(self):
+    # The effect's token is a result of the lowered function beside the
+    # output, whose memory kind the jaxpr's transfer states.
+    @jax.jit
+    def f(x):
+      io_callback(lambda: None, None, ordered=True)
+      return jax.device_put(x * 2, jax.memory.Space.Host)
+
+    out = f(jnp.arange(4.0))
+    self.assertArraysEqual(out, jnp.arange(4.0) * 2)
+    self.assertEqual(out.sharding.memory_kind, "pinned_host")
 
 
 class DevicePutTest(jtu.JaxTestCase):
