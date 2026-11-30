@@ -522,6 +522,26 @@ class JitTest(jtu.BufferDonationTestCase):
                          may_alias=False, donate=False)
     self.assertNotEqual(id(arr), id(out))
 
+  def test_device_put_without_aliasing_copies_a_resharded_source(self):
+    # A replicated array placed on one of its devices, and a one-device array
+    # replicated over two, under may_alias=False: the result holds buffers of
+    # its own, so deleting the source leaves it whole (the resharding paths
+    # picked the source's buffer on the target device and wrapped it).
+    if jax.device_count() < 2:
+      raise unittest.SkipTest("Test requires >= 2 devices")
+    devices = jax.devices()[:2]
+    mesh = jax.sharding.Mesh(np.array(devices), ("x",))
+    replicated = jax.sharding.NamedSharding(mesh, P())
+    one = jax.sharding.SingleDeviceSharding(devices[0])
+    for source, target in ((replicated, one), (one, replicated)):
+      x = jax.device_put(np.arange(8.0), source)
+      y = jax.device_put(x, target, may_alias=False, donate=False)
+      held = {s.data.unsafe_buffer_pointer() for s in x.addressable_shards}
+      made = {s.data.unsafe_buffer_pointer() for s in y.addressable_shards}
+      self.assertFalse(held & made)
+      x.delete()
+      np.testing.assert_array_equal(np.asarray(y), np.arange(8.0))
+
   def test_device_put_aliasing_with_diff_compatible_sharding(self):
     if jax.device_count() < 2:
       raise unittest.SkipTest("Test requires >= 2 devices")
@@ -1183,6 +1203,22 @@ class JitTest(jtu.BufferDonationTestCase):
     # block_until_ready() here because it would force a garbage collection.
     live_refs = len([ref for ref in refs if ref() is not None])
     self.assertLessEqual(live_refs, 100)
+
+  @config.use_simplified_jaxpr_constants(True)
+  def test_jit_lower_in_avals_exclude_hoisted_constants(self):
+    # A closed-over array is hoisted as a const arg ahead of the arguments;
+    # the lowering's input avals are its arguments' alone, an unused one too.
+    const = np.arange(64, dtype=np.float32)
+
+    def f(x, unused):
+      del unused
+      return x * const
+
+    x = jax.ShapeDtypeStruct((64,), np.float32)
+    lowered = jit(f).lower(x, x)
+    shaped = core.ShapedArray((64,), np.float32)
+    self.assertEqual(lowered.in_avals, ((shaped, shaped), {}))
+    self.assertEqual(lowered.in_avals, lowered.compile().in_avals)
 
   def test_jit_lower_compile(self):
     def f(x):
@@ -4592,6 +4628,19 @@ class APITest(jtu.JaxTestCase):
       _, traced2 = jit(f).trace(jnp.float32(3.)).with_consts_as_arg()
     self.assertEqual(count(), 0)
     self.assertIs(traced1.jaxpr, traced2.jaxpr)
+
+  def test_traced_call_binds_its_program(self):
+    x = jnp.arange(3, dtype=jnp.float32)
+    def f(y, n, *, z):
+      return y * x * n + z
+    traced = jit(f, static_argnums=1).trace(jnp.ones(3), 2, z=jnp.float32(1.))
+    self.assertAllClose(traced.call(jnp.ones(3), z=jnp.float32(1.)),
+                        jnp.array([1., 3., 5.], jnp.float32))
+    outer = jax.make_jaxpr(lambda y: traced.call(y, z=jnp.float32(1.)))(jnp.ones(3))
+    eqn, = (e for e in outer.eqns if e.primitive.name == 'jit')
+    self.assertIs(eqn.params['jaxpr'], traced.jaxpr)
+    self.assertEqual(eqn.params['name'], 'f')
+    self.assertLen(eqn.invars, 1 + traced._num_consts + 1)
 
   def test_traced_effects(self):
     traced_pure = jit(lambda x: x * 2.0).trace(jnp.float32(3.0))

@@ -488,6 +488,29 @@ class Traced(Stage):
                 else x for x in out_flat]
     return tree_unflatten(self.out_tree, out_flat)
 
+  def call(self, *args, **kwargs):
+    """Calls the traced program as its jit's own call binds it.
+
+    Unlike ``__call__``, which evaluates the traced jaxpr inline, this binds the
+    program as one call of the jit it was traced by: its constants, then the
+    dynamic arguments as the trace flattened them, under the jit's own
+    parameters (its shardings, donation, name and inlining). A caller that
+    traced a jit first, to read its program, binds that very program within an
+    enclosing trace without looking the jit's cache up again, whose entry
+    another trace at the same signature may have replaced in between.
+
+    Args:
+      *args, **kwargs: the dynamic arguments the program was traced at, its
+        static ones left out.
+
+    Returns:
+      The program's outputs in its output tree.
+    """
+    from jax._src import pjit  # pyrefly: ignore[missing-import]
+    args_flat = tree_util.tree_leaves_checked(self.in_tree, (args, kwargs))
+    out_flat = pjit.jit_p.bind(*self._consts, *args_flat, **self._params)
+    return tree_unflatten(self.out_tree, out_flat)
+
   def closure_convert(self):
     """Closure conversion: makes this Traced's captured constants explicit.
 
@@ -722,13 +745,17 @@ class Lowered(Stage):
 
   @property
   def in_avals(self):
-    in_avals_ = self._lowering.compile_args["global_in_avals"]
+    # Including dead args, but not the const_args hoisted ahead of them, which
+    # the lowering's avals, kept indices and args info all lead with.
+    nr_const_args = len(getattr(self._lowering, "const_args", ()))
+    in_avals_ = self._lowering.compile_args["global_in_avals"][nr_const_args:]
     kept_var_idx = self._lowering.compile_args["kept_var_idx"]
-    non_dce_avals = self._lowering.compile_args["all_args_info"].in_avals
+    non_dce_avals = (
+        self._lowering.compile_args["all_args_info"].in_avals[nr_const_args:])
     if self.in_tree.num_leaves > len(in_avals_):
       iter_in_avals = iter(in_avals_)
       in_avals_ = [
-          next(iter_in_avals) if i in kept_var_idx
+          next(iter_in_avals) if i + nr_const_args in kept_var_idx
           else a for i, a in zip(range(self.in_tree.num_leaves), non_dce_avals)]
     return self.in_tree.unflatten(in_avals_)
 
