@@ -52,11 +52,11 @@ repos:
         - opt-einsum~=3.4.0
         - tensorstore
         - scipy-stubs
-        # The nightly of the fork's upstream base: a later one holds no Pallas Triton dialect.
-        - --pre
         - --extra-index-url
-        - https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
-        - jaxlib==0.12.2.dev20261208
+        - https://pypi.dewml.dev/simple/
+        - jaxlib==0.12.2.post14
+        # mosaic_gpu_records reads Mosaic GPU's kernel record with it.
+        - protobuf==6.33.6
 
 - repo: https://github.com/mwouts/jupytext
   rev: 8ed836db64ad5d304f2315e6bfd9049c9142e190  # frozen: v1.16.4
