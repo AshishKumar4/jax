@@ -182,6 +182,30 @@ class ShardingMemoriesTest(jtu.JaxTestCase):
     gc.collect()
 
 
+class CpuHostMemoryCopyTest(jtu.JaxTestCase):
+
+  def setUp(self):
+    if not jtu.test_device_matches(["cpu"]):
+      self.skipTest("A CPU client's host memories.")
+    super().setUp()
+
+  @parameterized.parameters("unpinned_host", "pinned_host")
+  def test_device_put_jit_host_output_to_device(self, host_memory_kind: str):
+    # A program's output in a CPU's host memory carries its memory space in its
+    # layout (S(5) or S(6)); a copy of it to device memory reads that layout.
+    device = jax.devices()[0]
+    s_host = make_single_device_sharding(device, memory_kind=host_memory_kind)
+    np_inp = np.arange(16, dtype=np.float32)
+
+    out_on_host = jax.jit(lambda x: x * 2, out_shardings=s_host)(np_inp)
+    self.assertEqual(out_on_host.sharding.memory_kind, host_memory_kind)
+
+    s_device = make_single_device_sharding(device, memory_kind="device")
+    out_on_device = jax.device_put(out_on_host, s_device)
+    self.assertEqual(out_on_device.sharding.memory_kind, "device")
+    self.assertArraysEqual(out_on_device, np_inp * 2)
+
+
 class DevicePutTest(jtu.JaxTestCase):
 
   def setUp(self):
