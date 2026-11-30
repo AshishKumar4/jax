@@ -38,8 +38,10 @@ projects=$(published_projects) || exit 1
 read -ra names <<< "$(printf '%s' "${YANK:-}" | tr '\r\n' '  ')"
 yanks=()
 if [ ${#names[@]} -gt 0 ]; then yanks=(--yank "${names[@]}" "--reason=${REASON:-}"); fi
+# BASE: the upstream commit the wheels are built on, where upstream has released none of their version (patch-stack's
+# publish `base`), which their page states.
 python3 "$here/patch_stack.py" index "$work/manifest.json" "$site" "$@" "${yanks[@]}" --package "$package" \
-  --projects $projects > "$work/new.txt"
+  --projects $projects ${BASE:+--base "$BASE"} > "$work/new.txt"
 cat "$work/new.txt"
 while read -r name; do
   put "packages/$package/$name" "$site/packages/$package/$name" application/octet-stream

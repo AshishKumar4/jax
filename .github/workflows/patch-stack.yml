@@ -40,6 +40,9 @@ on:
       token:
         description: "a token the run's name carries, by which a dispatcher (dew/release.sh) finds its own run"
         required: false
+      base:
+        description: "with `publish`, the upstream jax-ml/jax commit (40 hex) the release is built on where upstream has released no version of it, e.g. afba2e5757... for 0.12.2: tagged in the run's clone alone, never pushed, and stated in the release's notes and index page"
+        required: false
       from:
         description: "with `publish`, the branch the stack's wheel is built from, e.g. release/0.12.0.1.post105 (default: its stack branch); dew/release.sh names the release it composed, so the stack branch moves only once the stage has passed"
         required: false
@@ -273,10 +276,13 @@ jobs:
       CUDAS: "12 13"
       # The branch built from: a composed release dew/release.sh names (`from`), else the stack branch.
       FROM: ${{ inputs.from }}
+      # An unreleased upstream's commit the release is built on (`base`), else none: built on the release's tag.
+      BASE: ${{ inputs.base }}
     steps:
       - name: The inputs are of their forms
         run: |
           [[ "$RELEASE" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::publish: a release"; exit 1; }
+          [ -z "$BASE" ] || [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::base: a commit's 40 hex"; exit 1; }
           [ -z "$FROM" ] || [[ "$FROM" =~ ^release/${RELEASE//./\\.}\.post[0-9]+$ ]] || { echo "::error::from: release/$RELEASE.postN"; exit 1; }
           [[ "$MACHINES" =~ ^(x86_64|aarch64)( (x86_64|aarch64))*$ ]] || { echo "::error::machines"; exit 1; }
       - uses: actions/checkout@v4
@@ -288,13 +294,27 @@ jobs:
         run: |
           git clone -q --filter=blob:none --branch "${FROM:-v$RELEASE-cache-key-pool-fingerprints}" \
             "https://github.com/$GITHUB_REPOSITORY.git" jax
-          git -C jax fetch -q --no-tags https://github.com/jax-ml/jax.git "refs/tags/jax-v$RELEASE:refs/tags/jax-v$RELEASE"
+          if [ -n "$BASE" ]; then
+            # Upstream has released no $RELEASE: the commit it is built on is tagged jax-v$RELEASE in this clone
+            # alone, never pushed, which the stack's tests and native code are read against as a release's tag is
+            # (`patch_stack.py tests`, `native`), once it is the stack's own base at upstream's version.
+            git -C jax fetch -q --no-tags https://github.com/jax-ml/jax.git "$BASE"
+            git -C jax tag "jax-v$RELEASE" "$BASE"
+            git -C jax merge-base --is-ancestor "jax-v$RELEASE" HEAD \
+              || { echo "::error::${FROM:-the stack branch} is not built on $BASE"; exit 1; }
+            [ "$(git -C jax show "jax-v$RELEASE:jax/version.py" | sed -n 's/^_version = "\(.*\)"$/\1/p')" = "$RELEASE" ] \
+              || { echo "::error::$BASE is not upstream's $RELEASE"; exit 1; }
+          else
+            git -C jax fetch -q --no-tags https://github.com/jax-ml/jax.git "refs/tags/jax-v$RELEASE:refs/tags/jax-v$RELEASE"
+          fi
           # Its zip's times its commit's, so a publish run again (another machine's plugins added beside) builds the
           # same bytes the release staged (`staged`).
           SOURCE_DATE_EPOCH=$(git -C jax log -1 --format=%ct) uv build -q --wheel --out-dir dist jax
-          uv venv -q venv
-          uv pip install -q --python venv/bin/python pip
-          venv/bin/python -m pip download -q --no-deps --only-binary :all: --dest dist "jax==$RELEASE"
+          if [ -z "$BASE" ]; then
+            uv venv -q venv
+            uv pip install -q --python venv/bin/python pip
+            venv/bin/python -m pip download -q --no-deps --only-binary :all: --dest dist "jax==$RELEASE"
+          fi
           ls dist
       - name: Its native artifacts, all of them
         env:
@@ -355,6 +375,8 @@ jobs:
           uv venv -q --python 3.12 tested
           wheel=$(ls dist/jax-"$RELEASE".post*-py3-none-any.whl)
           jaxlib=$(ls native/jaxlib-*-cp312-cp312-manylinux_*_x86_64.whl 2> /dev/null || echo "jaxlib==$RELEASE")
+          [ -z "$BASE" ] || [ "$jaxlib" != "jaxlib==$RELEASE" ] \
+            || { echo "::error::upstream has released no jaxlib $RELEASE: the stack's plugin release must carry one"; exit 1; }
           uv pip install -q --python tested/bin/python "$wheel" "$jaxlib" $TEST_DEPENDENCIES
           tests="$TESTS $(cd jax && python3 ../dew/dew/patch_stack.py tests "$RELEASE")"
           PYTEST_ARGS="-n auto" bash dew/dew/test_wheel.sh tested/bin/python "$wheel" jax $tests
@@ -383,6 +405,7 @@ jobs:
       version: ${{ steps.staged.outputs.version }}
     env:
       RELEASE: ${{ needs.carry.outputs.release }}
+      BASE: ${{ inputs.base }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -398,9 +421,20 @@ jobs:
           commit=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/heads/release/$version" | cut -f1)
           [ -n "$commit" ] || { echo "::error::no release/$version branch"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if ! gh release view "jax-$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          notes="jax $version, staged: Dew's pin head locks it from here, and it is indexed once that head has passed Dew's train (patch-stack's index)."
+          if [ -n "$BASE" ]; then
+            # Said plainly, so no one reads the version as a build of a released $RELEASE; the index reads the
+            # last line (`Base:`) and states it on its page. Once upstream releases it, the line is rebased onto
+            # its tag and goes on numbering.
+            notes="jax $version is built on upstream jax-ml/jax commit $BASE, not on a released jax $RELEASE, which upstream has not published. $notes
+          Base: $BASE"
+          fi
+          if gh release view "jax-$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            held=$(gh release view "jax-$version" --repo "$GITHUB_REPOSITORY" --json body -q .body | sed -n 's/^ *Base: \([0-9a-f]\{40\}\)\r\{0,1\}$/\1/p')
+            [ "$held" = "$BASE" ] || { echo "::error::jax-$version is staged on base '${held:-a release}', not '${BASE:-a release}'"; exit 1; }
+          else
             gh release create "jax-$version" --repo "$GITHUB_REPOSITORY" --target "$commit" --title "jax-$version" \
-              --notes "jax $version, staged: Dew's pin head locks it from here, and it is indexed once that head has passed Dew's train (patch-stack's index)."
+              --notes "$notes"
           fi
           # Staged once: a publish run again (another machine's plugins added beside) finds its wheel there; the same
           # bytes are kept, other bytes under the name refused, never replaced (a lock may hold their sha256). A wheel
@@ -545,6 +579,10 @@ jobs:
           for wheel in $chosen; do
             case $(basename "$wheel") in jax-*) mv "$wheel" incoming/dist/ ;; *) mv "$wheel" incoming/native/ ;; esac
           done
+          # Built on an unreleased upstream's commit (publish's `base`, its release's notes' `Base:` line): every
+          # project's page states it beside each wheel (dew/index.sh's BASE).
+          base=$(gh release view "jax-$VERSION" --repo "$GITHUB_REPOSITORY" --json body -q .body | sed -n 's/^ *Base: \([0-9a-f]\{40\}\)\r\{0,1\}$/\1/p')
+          if [ -n "$base" ]; then echo "BASE=$base" >> "$GITHUB_ENV"; echo "built on upstream commit $base"; fi
           echo "indexing, as main pins them:"; ls incoming/dist incoming/native
       - name: Index them
         run: |

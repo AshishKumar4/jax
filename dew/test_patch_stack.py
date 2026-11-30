@@ -237,6 +237,29 @@ def test_a_build_is_refused_where_the_index_lacks_its_base_release(tmp_path):
 
 
 
+
+def test_a_build_on_an_unreleased_upstream_commit_is_indexed_saying_so_without_a_base_release(tmp_path):
+    """A build of a version upstream has not released (0.12.2.post3, on upstream's commit, patch-stack's publish
+    `base`) is indexed with no wheel of 0.12.2, which no index anywhere holds for a lock to pin, and its page says
+    beside it that it is built on that commit, not on a released 0.12.2; a later build on the commit (post4) is
+    indexed so too; once upstream releases 0.12.2, a build of it named with no base (post5, rebased onto the tag) needs
+    0.12.2's own wheel, as a build of any released version does."""
+    site, base = tmp_path / "site", "afba2e5757" + "0" * 30
+    post3 = wheel(tmp_path, "jaxlib", "0.12.2.post3")
+    patch_stack.index(tmp_path / "jaxlib.json", site, [post3], package="jaxlib", base=base)
+    page = (site / "simple" / "jaxlib" / "index.html").read_text()
+    assert f">{post3.name}</a> built on upstream jax-ml/jax commit {base}, not on a released 0.12.2<br>" in page
+    patch_stack.index(tmp_path / "jaxlib.json", site, [wheel(tmp_path, "jaxlib", "0.12.2.post4")],
+                      package="jaxlib", base=base)
+    try:
+        patch_stack.index(tmp_path / "jaxlib.json", site, [wheel(tmp_path, "jaxlib", "0.12.2.post5")],
+                          package="jaxlib")
+    except SystemExit as refused:
+        assert "0.12.2" in str(refused)
+    else:
+        raise AssertionError("a build of a released version was indexed without that version's own wheel")
+
+
 GH = """#!/usr/bin/env python3
 # gh as release.sh calls it: a dispatch recorded with its token, the run named for it listed (gh having applied
 # the caller's --jq) from the second listing after it, unless the fork says its runs never appear, and that run's
