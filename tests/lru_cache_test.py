@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import tempfile
+import threading
 import time
+from unittest import mock
 
 from absl.testing import absltest
 
@@ -77,6 +80,39 @@ class LRUCacheTest(LRUCacheTestCase):
 
     with self.assertRaisesRegex(ValueError, r"key cannot be empty"):
       cache.put("", b"a")
+
+  def test_delete(self):
+    cache = LRUCache(self.name, max_size=-1)
+
+    cache.put("a", b"a")
+    cache.put("b", b"b")
+    cache.delete("a")
+    self.assertIsNone(cache.get("a"))
+    self.assertEqual(cache.get("b"), b"b")
+    self.assertCacheKeys(("b",))
+
+    # A key with no entry is not an error, and a put after a delete stores.
+    cache.delete("a")
+    cache.put("a", b"a2")
+    self.assertEqual(cache.get("a"), b"a2")
+
+  def test_delete_removes_the_atime_of_the_entry(self):
+    cache = LRUCache(self.name, max_size=1000)
+
+    cache.put("a", b"a")
+    cache.put("b", b"b")
+    self.assertEqual(cache.get("a"), b"a")
+    self.assertTrue((self.path / f"a{_ATIME_SUFFIX}").exists())
+    cache.delete("a")
+    self.assertIsNone(cache.get("a"))
+    self.assertFalse((self.path / f"a{_ATIME_SUFFIX}").exists())
+    self.assertCacheKeys(("b",))
+
+  def test_delete_empty_key(self):
+    cache = LRUCache(self.name, max_size=-1)
+
+    with self.assertRaisesRegex(ValueError, r"key cannot be empty"):
+      cache.delete("")
 
   def test_eviction(self):
     cache = LRUCache(self.name, max_size=2)
@@ -182,6 +218,70 @@ class LRUCacheTest(LRUCacheTestCase):
   # Check that we don't write access time file when the eviction policy is
   # disabled. Writing this file can be extremely unperformant and cause
   # problems on large-scale network storage.
+  def test_a_reader_beside_a_writer_sees_a_whole_entry_or_none(self):
+    # Readers of an unbounded cache take no lock: an entry another process is
+    # writing must never be read in part.
+    cache = LRUCache(self.name, max_size=-1)
+    value = bytes(range(256)) * (1 << 17)
+    seen = []
+    for index in range(16):
+      key = f"entry{index}"
+      writer = threading.Thread(target=cache.put, args=(key, value))
+      writer.start()
+      while writer.is_alive():
+        if (read := cache.get(key)) is not None:
+          seen.append(len(read))
+      writer.join()
+    self.assertEqual(set(seen) - {len(value)}, set())
+    self.assertEmpty([path for path in self.path.iterdir() if not path.name.endswith(_CACHE_SUFFIX)])
+
+  def test_concurrent_put_does_not_replace_the_first_complete_entry(self):
+    late = LRUCache(self.name, max_size=-1)
+    winner = LRUCache(self.name, max_size=-1)
+    observed_miss = threading.Event()
+    resume = threading.Event()
+
+    def pause_after_miss(additional_size):
+      observed_miss.set()
+      if not resume.wait(10):
+        raise RuntimeError("writer not released")
+
+    with mock.patch.object(late, "_evict_if_needed", side_effect=pause_after_miss):
+      writer = threading.Thread(target=late.put, args=("same-key", b"late payload"))
+      writer.start()
+      try:
+        self.assertTrue(observed_miss.wait(10))
+        winner.put("same-key", b"first complete payload")
+        self.assertEqual(winner.get("same-key"), b"first complete payload")
+      finally:
+        resume.set()
+        writer.join(10)
+    self.assertFalse(writer.is_alive())
+    self.assertEqual(late.get("same-key"), b"first complete payload")
+    self.assertEqual(list(self.path.iterdir()), [self.path / f"same-key{_CACHE_SUFFIX}"])
+
+
+  def test_an_entry_written_aside_takes_the_umask_s_permissions(self):
+    # Written as `write_bytes` writes, so another trusted user of a shared
+    # cache directory reads it where the umask lets them.
+    cache = LRUCache(self.name, max_size=-1)
+    previous = os.umask(0o022)
+    try:
+      cache.put("shared", b"value")
+    finally:
+      os.umask(previous)
+    mode = os.stat(self.path / f"shared{_CACHE_SUFFIX}").st_mode & 0o777
+    self.assertEqual(mode, 0o644)
+
+  def test_a_key_as_long_as_its_entry_s_name_allows_is_written(self):
+    # The temporary name is short, whatever the key: a key whose entry's name
+    # is as long as the filesystem allows is still written.
+    cache = LRUCache(self.name, max_size=-1)
+    limit = os.pathconf(self.path, "PC_NAME_MAX")
+    key = "k" * (limit - len(_CACHE_SUFFIX))
+    cache.put(key, b"value")
+    self.assertEqual(cache.get(key), b"value")
+
   def test_no_atime_file(self):
     cache = LRUCache(self.name, max_size=-1)
 
