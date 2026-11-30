@@ -151,6 +151,12 @@ archive_override(
         # one instantiated as it executed never returned where another device's
         # collective waited on it.
         "//third_party:xla/command_buffer_first_record.patch",
+        # In a process driving more than one device, a command buffer's graph
+        # is instantiated with its device idle (the device's activity
+        # synchronized first, at creation alone, never at an update): an
+        # instantiation holding the driver's lock never returned where its
+        # device still ran a collective whose peer needed that lock.
+        "//third_party:xla/command_buffer_instantiate_idle.patch",
         # A compile-only client deserializes an unloaded executable (the GPU plugin's
         # PJRT_ExecutableDeserialize_Extension, PjRtCApiCompiler and IFRT's Compiler::DeserializeExecutable), so
         # jaxlib's CompileOnlyPyClient reads the persistent cache back (row 5403: two compile-only processes that
