@@ -13,7 +13,7 @@ index 4bb107d58c9..0747c2da110 100644
 +    # (-fvisibility=hidden), so a test linked to them one shared object
 +    # each finds none.
 +    linkstatic = True,
-+    backends = ["gpu"],
++    backends = ["nvgpu_any"],
 +    tags = ["cuda-only"],
 +    deps = [
 +        ":cuda_executor",

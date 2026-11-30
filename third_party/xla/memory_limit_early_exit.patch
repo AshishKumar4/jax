@@ -20,7 +20,7 @@ index d2f9fc297d3..182c528c413 100644
 +    # The build hides a shared object's symbols (-fvisibility=hidden), so a test linked against its
 +    # libraries' shared objects finds none of their functions.
 +    linkstatic = True,
-+    backends = ["gpu"],
++    backends = ["nvgpu_any"],
 +    deps = [
 +        "//xla:literal",
 +        "//xla:literal_util",

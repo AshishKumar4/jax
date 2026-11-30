@@ -312,7 +312,7 @@ index 6f847c2501c..4b12f38d85c 100644
 +    # The build hides a shared object's symbols (-fvisibility=hidden), so a test linked against its
 +    # libraries' shared objects finds none of their functions.
 +    linkstatic = True,
-+    backends = ["gpu"],
++    backends = ["nvgpu_any"],
 +    deps = [
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registration",

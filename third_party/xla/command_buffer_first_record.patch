@@ -9,7 +9,7 @@ index 2d3a6cc8e5b..6a6754809f0 100644
 +xla_test(
 +    name = "command_buffer_thunk_first_record_test",
 +    srcs = ["command_buffer_thunk_first_record_test.cc"],
-+    backends = ["gpu"],
++    backends = ["nvgpu_any"],
 +    # Linked whole: jax's build hides each library's symbols
 +    # (-fvisibility=hidden), so a test linked to them one shared object each
 +    # finds none.
