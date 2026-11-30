@@ -245,17 +245,13 @@ class TileTransform(MemRefTransform):
   def transform_index(self, idx: Sequence[ir.Value]) -> tuple[ir.Value, ...]:
     index = ir.IndexType.get()
     tiling_rank = len(self.tiling)
-    return (
-        *idx[:-tiling_rank],
-        *(
-            arith.divui(i, c(t, index))
-            for i, t in zip(idx[-tiling_rank:], self.tiling)
-        ),
-        *(
-            arith.remui(i, c(t, index))
-            for i, t in zip(idx[-tiling_rank:], self.tiling)
-        ),
-    )
+    tiled = tuple(zip(idx[-tiling_rank:], self.tiling, strict=True))
+    # A tile before the origin has a negative outer coordinate and a
+    # nonnegative intra-tile coordinate, even for non-power-of-two tiles.
+    outer = tuple(arith.floordivsi(i, c(t, index)) for i, t in tiled)
+    inner = tuple(arith.subi(i, arith.muli(q, c(t, index)))
+                  for (i, t), q in zip(tiled, outer, strict=True))
+    return (*idx[:-tiling_rank], *outer, *inner)
 
   def transform_shape(self, shape: Sequence[int]) -> tuple[int, ...]:
     # Note that this also checks that tiled dims are not squeezed. Their slice
@@ -474,7 +470,7 @@ class SubBytePackingTransform(MemRefTransform):
           " minor-most slice base index to be statically known to be divisible"
           f" by {self.packing}."
       )
-    return (*idx[:-1], arith.divui(idx[-1], c(self.packing, index)))
+    return (*idx[:-1], arith.divsi(idx[-1], c(self.packing, index)))
 
   def transform_shape(self, shape: Sequence[int]) -> tuple[int, ...]:
     if not shape:
@@ -837,15 +833,20 @@ def _constant(value) -> int | None:
   if isinstance(value, int):
     return value
   owner = value.owner
-  if not isinstance(owner, ir.Operation):
-    owner = getattr(owner, "operation", None)
-  if owner is None:
+  if isinstance(owner, arith.ConstantOp):
+    return ir.IntegerAttr(owner.value).value
+  if not isinstance(owner, (arith.IndexCastOp, arith.IndexCastUIOp)):
     return None
-  if owner.name in ("arith.index_cast", "arith.index_castui"):
-    return _constant(owner.operands[0])
-  if owner.name == "arith.constant":
-    return ir.IntegerAttr(owner.attributes["value"]).value
-  return None
+  src, = owner.operands
+  if (n := _constant(src)) is None:
+    return None
+  # The GPU index is 64 bits. Unsigned widening zero-extends the source's
+  # bit pattern; narrowing discards the high bits for either cast.
+  width = lambda ty: 64 if isinstance(ty, ir.IndexType) else ir.IntegerType(ty).width
+  if isinstance(owner, arith.IndexCastUIOp):
+    n %= 1 << width(src.type)
+  sign = 1 << (width(value.type) - 1)
+  return (n + sign) % (2 * sign) - sign
 
 
 _MOST_KNOWN_MULTIPLE = 1 << 20
@@ -866,6 +867,108 @@ def _known_multiple(value) -> int:
   ):
     multiple *= 2
   return multiple
+
+
+def _needs_tensor_edge(shape, tile, starts, itemsize, *, store):
+  """Select tensor TMA for an unaligned intersection it can legally clip."""
+  # Unit axes can disappear between the physical box and the tensormap.
+  minor = max(i for i, (d, n) in enumerate(zip(shape, tile)) if d != 1 or n != 1)
+  extent, size, x = shape[minor], tile[minor], starts[minor]
+  unit = 16 // math.gcd(16, itemsize)
+  # _check_tma_strides_and_swizzle already validated the requested minor size.
+  known = [_constant(start) for start in starts]
+  if any(v is not None and not -n < v < d
+         for v, n, d in zip(known, tile, shape, strict=True)):
+    return False
+  if (v := known[minor]) is not None:
+    edge = bool(v % unit or (extent % unit and v > extent - size))
+    if not edge:
+      return False
+    if all(v is not None for v in known):
+      if store and any(v < 0 for v in known if v is not None):
+        raise ValueError("Clipped stores with negative coordinates require 16-byte alignment")
+      return True
+  elif extent % unit == 0 and utils.is_known_divisible(x, unit):
+    return False
+
+  index = ir.IndexType.get()
+  cmp = arith.CmpIPredicate
+  edge = arith.cmpi(cmp.ne, arith.andi(x, c(unit - 1, index)), c(0, index))
+  if extent % unit:
+    edge = arith.ori(edge, arith.cmpi(cmp.sgt, x, c(extent - size, index)))
+  for v, x, n, d in zip(known, starts, tile, shape, strict=True):
+    # Tensor loads allow a negative origin, tensor stores do not. Keep
+    # negative stores on the linear path, which checks actual alignment.
+    if store and v is not None and v < 0:
+      return False
+    if v is None:
+      lower = 0 if store else 1 - n
+      edge = arith.andi(edge, arith.cmpi(cmp.sge, x, c(lower, index)))
+      edge = arith.andi(edge, arith.cmpi(cmp.slt, x, c(d, index)))
+  return edge
+
+
+def _clipped_bulk(shape, tile, starts, itemsize, arrive, make_issue):
+  """Issue the row-major intersection before TMA drops or combines coordinates.
+
+  Clamp before subtracting: neither `start + size` nor `-start` is safe for
+  arbitrary signed indices. Only byte counts bounded by the SMEM tile narrow.
+  """
+  index = ir.IndexType.get()
+  i32 = ir.IntegerType.get_signless(32)
+  zero = c(0, index)
+  gidx, sidx, counts = [], [], []
+  run = 0
+  for i, (size, extent, base) in enumerate(zip(tile, shape, starts, strict=True)):
+    if (start := _constant(base)) is not None:
+      g = min(max(start, 0), extent)
+      s = min(max(-start, 0), size)
+      length = min(size - s, extent - g)
+      if not length:
+        arrive(c(0, i32))
+        return
+      full = length == size
+      g, s, length = c(g, index), c(s, index), c(length, index)
+    else:
+      g = arith.minsi(arith.maxsi(base, zero), c(extent, index))
+      s = arith.subi(zero, arith.minsi(zero, arith.maxsi(base, c(-size, index))))
+      length = arith.minui(arith.subi(c(size, index), s), arith.subi(c(extent, index), g))
+      full = False
+    if not full:
+      run = i  # The dimensions inside this one are completely included, hence contiguous.
+    gidx.append(g)
+    sidx.append(s)
+    counts.append(length)
+
+  strides = utils.get_contiguous_strides(tile)
+  def nbytes(elements):
+    return arith.muli(elements, c(itemsize, index))
+
+  total = functools.reduce(arith.muli, counts, c(1, index))
+  arrive(arith.index_cast(i32, nbytes(total)))
+  per_run = arith.muli(counts[run], c(strides[run], index))
+  run_bytes = arith.index_cast(i32, nbytes(per_run))
+
+  def visit(dim, offset):
+    if dim == run:
+      issue(tuple(gidx), nbytes(offset), run_bytes)
+    elif tile[dim] == 1:
+      visit(dim + 1, offset)
+    else:
+      start = gidx[dim]
+
+      @utils.fori(counts[dim], ())
+      def _(i, unused):
+        gidx[dim] = arith.addi(start, i)
+        visit(dim + 1, arith.addi(offset, arith.muli(i, c(strides[dim], index))))
+        return unused
+      gidx[dim] = start
+
+  with utils.when(arith.cmpi(arith.CmpIPredicate.ne, total, zero)):
+    issue = make_issue()  # Resolve the peer base once, only for a nonempty copy.
+    offset = functools.reduce(arith.addi, (arith.muli(s, c(stride, index))
+                                          for s, stride in zip(sidx, strides, strict=True)), zero)
+    visit(0, offset)
 
 
 @dataclasses.dataclass()
@@ -1658,6 +1761,13 @@ class LaunchContext:
     which the data appears in the window by applying a sequence of transforms to
     the GMEM reference (as specified by ``gmem_transform``).
 
+    For ``OOBFillMode.UNDEFINED``, a contiguous copy may skip out-of-bounds
+    elements; a store never spills across a transformed dimension. Linear
+    transfers require 16-byte-aligned addresses and sizes. A clipped edge
+    that needs tensor TMA requires a representable descriptor and a
+    128-byte-aligned SMEM base. A misaligned transfer without a legal
+    instruction is rejected (at runtime for dynamic addresses).
+
     When ``collective`` is specified (only allowed for GMEM -> SMEM copies), the
     identical async_copy must be scheduled by all blocks that share the same
     coordinates along collective dimensions within a cluster. The behavior is
@@ -2037,6 +2147,11 @@ class LaunchContext:
     assert implementation == AsyncCopyImplementation.TMA
     del smem_ref_ty
 
+    # Bulk clipping needs every transformed coordinate, including unit and
+    # squeezed axes elided later for the hardware tensormap's rank limit.
+    bulk_tile = tuple(slice_shape)
+    bulk_starts = dyn_base_indices
+    bulk_transforms = len(gmem_transform)
     (smem_ref, slice_shape, dyn_base_indices, gmem_transform) = (
         self._prepare_tma(
             untransformed_gmem_ref,
@@ -2304,8 +2419,11 @@ class LaunchContext:
 
       return True
 
-    ref = untransformed_gmem_ref
-    for t in gmem_transform:
+    bulk_ref = untransformed_gmem_ref
+    for t in gmem_transform[:bulk_transforms]:
+      bulk_ref = t.apply(bulk_ref)
+    ref = bulk_ref
+    for t in gmem_transform[bulk_transforms:]:
       ref = t.apply(ref)
     ref_ty = ir.MemRefType(ref.type)
     strides, _ = ref_ty.get_strides_and_offset()
@@ -2322,78 +2440,103 @@ class LaunchContext:
         and leader_tracked is None
         and implementation == AsyncCopyImplementation.TMA
     )
-    if is_simple_contiguous_copy:
-      slicing = tuple(
-          utils.ds(start, size)
-          for start, size in zip(dyn_base_indices, slice_shape)
+    bulk_ty = ir.MemRefType(bulk_ref.type)
+    itemsize = element_bitwidth // 8  # Packed coordinates already address bytes.
+    tensor_edge = False
+    if is_simple_contiguous_copy and oob_mode == OOBFillMode.UNDEFINED:
+      # Tensor TMA can clip e.g. the final three f32s of a 19-element GMEM
+      # ref. Do not route large coordinates, wide boxes or device peers to a
+      # descriptor that cannot represent the original linear copy.
+      tensor_edge = _needs_tensor_edge(
+          bulk_ty.shape, bulk_tile, bulk_starts, itemsize, store=untransformed_gmem_ref is dst_ref
       )
-      ref_slice = utils.memref_slice(ref, slicing)
-      del ref  # Use ref_slice from now on.
-      gmem_base_ptr = utils.memref_ptr(ref_slice)
+      if tensor_edge is not False:
+        try:
+          _tma_dma_type(element_type, reduction_op)
+          can_tile = max(slice_shape) <= 256 and max(ref_ty.shape) < 2**31 and gmem_peer_id is None
+        except ValueError:
+          can_tile = False
+        if not can_tile:
+          if tensor_edge is True:
+            raise ValueError("Clipped bulk copy addresses and sizes must be 16-byte aligned")
+          # The wide/peer case is still legal whenever its *actual* run aligns.
+          # transfer() checks the actual pointers and run size in this case.
+          tensor_edge = False
+
+    if is_simple_contiguous_copy and tensor_edge is not True:
+      load = untransformed_gmem_ref is src_ref
+
+      bulk_predicate = (predicate if tensor_edge is False else arith.andi(
+          predicate, arith.xori(tensor_edge, c(1, ir.IntegerType.get_signless(1)))))
+
+      def arrival(size):
+        if not load:
+          return
+        assert barrier is not None
+        if arrive:
+          nvvm.mbarrier_arrive_expect_tx(barrier.get_ptr(), size, predicate=bulk_predicate)
+        elif oob_mode != OOBFillMode.PROMISE_IN_BOUNDS:
+          barrier.complete_tx(arith.subi(transfer_bytes, size), predicate=bulk_predicate)
+
+      def gmem_base(view):
+        if isinstance(gmem_peer_id, GlobalBroadcast):
+          view = self.to_remote_multicast(view, on_host=False).ref
+        elif gmem_peer_id is not None:
+          peer = c(gmem_peer_id, i32) if isinstance(gmem_peer_id, int) else gmem_peer_id
+          view = self.to_remote(view, peer, on_host=False)
+        return utils.memref_ptr(view)
+
+      def transfer(gm_ptr, sm_ptr, size, check_alignment=False):
+        active = bulk_predicate
+        if check_alignment:
+          # Preserve dynamically aligned calls without issuing an invalid bulk instruction.
+          bits = arith.ori(llvm.ptrtoint(i64, sm_ptr), llvm.ptrtoint(i64, gm_ptr))
+          bits = arith.ori(bits, arith.extui(i64, size))
+          invalid = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(bits, c(15, i64)), c(0, i64))
+          utils.inline_ptx("trap;", predicate=arith.andi(active, invalid))
+          active = arith.andi(active, arith.xori(invalid, c(1, ir.IntegerType.get_signless(1))))
+        if load:
+          assert barrier is not None
+          utils.inline_ptx(
+              "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
+              " [$0], [$1], $2, [$3];", sm_ptr, gm_ptr, size, barrier.get_ptr(), predicate=active)
+        else:
+          utils.inline_ptx("cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;",
+                           gm_ptr, sm_ptr, size, predicate=active)
 
       if oob_mode == OOBFillMode.PROMISE_IN_BOUNDS:
-        clamped_transfer_bytes = transfer_bytes
+        slicing = tuple(utils.ds(start, size) for start, size in zip(dyn_base_indices, slice_shape))
+        arrival(transfer_bytes)
+        transfer(gmem_base(utils.memref_slice(ref, slicing)), smem_ptr, transfer_bytes)
       else:
-        index = ir.IndexType.get()
-        to_i32 = lambda x: arith.index_cast(ir.IntegerType.get_signless(32), x)
+        bulk_strides, _ = bulk_ty.get_strides_and_offset()
 
-        # Clamp the out-of-bounds accesses to be within the bounds of the GMEM ref shape.
-        total_elements = c(math.prod(ref_ty.shape), index)
-        linear_offset_elems = memref.extract_strided_metadata(ref_slice)[1]  # pyrefly: ignore[bad-index]
+        def make_issue():
+          base = gmem_base(bulk_ref)
 
-        # Equivalent to: max(0, total - offset)
-        valid_offset_elems = arith.minui(linear_offset_elems, total_elements)
-        remaining_elements = arith.subi(total_elements, valid_offset_elems)
+          def issue(coords, sm_offset, size):
+            gm_offset = functools.reduce(arith.addi, (
+                arith.muli(idx, c(stride * itemsize, index))
+                for idx, stride in zip(coords, bulk_strides, strict=True)), c(0, index))
+            gm_ptr = utils.getelementptr(base, [arith.index_cast(i64, gm_offset)], i8)
+            sm_ptr = utils.getelementptr(smem_ptr, [arith.index_cast(i64, sm_offset)], i8)
+            transfer(gm_ptr, sm_ptr, size, check_alignment=True)
 
-        remaining_bytes = utils.elements_to_bytes(remaining_elements, element_bitwidth)
-        transfer_bytes_idx = arith.index_cast(index, transfer_bytes)
-        clamped_transfer_bytes = to_i32(arith.minui(transfer_bytes_idx, remaining_bytes))
+          return issue
 
-      if gmem_peer_id is not None:
-        if isinstance(gmem_peer_id, GlobalBroadcast):
-          multimem_ref = self.to_remote_multicast(ref_slice, on_host=False)
-          gmem_base_ptr = utils.memref_ptr(multimem_ref.ref)
-        else:
-          if isinstance(gmem_peer_id, int):
-            gmem_peer_id = c(gmem_peer_id, i32)
-
-          remote_ref = self.to_remote(ref_slice, gmem_peer_id, on_host=False)
-          gmem_base_ptr = utils.memref_ptr(remote_ref)
-
-      if untransformed_gmem_ref is src_ref:
-        assert barrier is not None
-        barrier_ptr = barrier.get_ptr()
-        if arrive:
-          nvvm.mbarrier_arrive_expect_tx(
-              barrier_ptr, clamped_transfer_bytes, predicate=predicate
-          )
-        else:
-          if oob_mode != OOBFillMode.PROMISE_IN_BOUNDS:
-            # Make sure the barrier is completed with the correct number of bytes
-            # if we resize the transfer size.
-            left_to_complete = arith.subi(transfer_bytes, clamped_transfer_bytes)
-            barrier.complete_tx(left_to_complete, predicate=predicate)
-
-        utils.inline_ptx(
-            "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
-            " [$0], [$1], $2, [$3];",
-            smem_ptr,
-            gmem_base_ptr,
-            clamped_transfer_bytes,
-            barrier_ptr,
-            predicate=predicate,
-        )
-      else:
-        utils.inline_ptx(
-            "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;",
-            gmem_base_ptr,
-            smem_ptr,
-            clamped_transfer_bytes,
-            predicate=predicate,
-        )
-        if arrive:
+        _clipped_bulk(bulk_ty.shape, bulk_tile, bulk_starts, itemsize, arrival, make_issue)
+      if tensor_edge is False:
+        if not load and arrive:
           nvvm.cp_async_bulk_commit_group()
-      return
+        return
+
+    if tensor_edge is not False:
+      if tensor_edge is not True:
+        predicate = arith.andi(predicate, tensor_edge)
+      # Tensor TMA needs a 128-byte SMEM base; linear bulk needs only 16.
+      misaligned = arith.andi(llvm.ptrtoint(i64, smem_ptr), c(127, i64))
+      utils.inline_ptx("trap;", predicate=arith.andi(predicate, arith.cmpi(
+          arith.CmpIPredicate.ne, misaligned, c(0, i64))))
 
     # Below are tiled TMA copies using a tensormap.
     if max(slice_shape) > 256:

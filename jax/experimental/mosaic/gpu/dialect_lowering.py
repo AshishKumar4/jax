@@ -512,9 +512,11 @@ def _vector_store_op_lowering_rule(
     atomic = None
 
   [to_store_layout] = inference_utils.in_layouts(op)
+  # None where its caller orders its destination's accesses itself.
+  barriered = ctx.auto_barriers and UNSAFE_NO_AUTO_BARRIER not in op.attributes
   fragmented_array = _fragmented_array_from_ir(op.valueToStore, to_store_layout)
 
-  if ctx.auto_barriers:
+  if barriered:
     utils.warpgroup_barrier(collective=True)  # Make sure the reads have completed.
 
   ref = op.destination
@@ -546,7 +548,7 @@ def _vector_store_op_lowering_rule(
   else:
     raise ValueError(f"Unsupported memory space: {ref_type.memory_space}")
 
-  if ctx.auto_barriers:
+  if barriered:
     utils.warpgroup_barrier(collective=True)  # Make sure the writes have completed.
 
   return []
@@ -1244,11 +1246,7 @@ def _mgpu_async_load_op_lowering_rule(
   # flatten -> async_copy -> unflatted here, as long as flattened size is a
   # multiple of 16.
 
-  if (
-      ctx.auto_barriers
-      and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP
-      and not _warpgroup_synced_before(load_op)
-  ):
+  if _auto_barrier_for(ctx, load_op) and not _warpgroup_synced_before(load_op):
     utils.warpgroup_barrier()  # Make sure the writes have completed.
 
   # TODO(dasenov): Add support for the remaining op properties.
@@ -1292,7 +1290,7 @@ if hasattr(mgpu, "AsyncLoadIm2colOp"):
     if load_op.predicate is not None:
       predicate = arith.andi(predicate, load_op.predicate)
 
-    if ctx.auto_barriers and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP:
+    if _auto_barrier_for(ctx, load_op):
       utils.warpgroup_barrier()  # Make sure the reads have completed.
 
     index = ir.IndexType.get()
@@ -1369,6 +1367,24 @@ def _is_warpgroup_barrier(op: ir.Operation) -> bool:
   # Its operands by segment: barrierId, then numberOfThreads (each optional).
   segments = list(ir.DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))
   return segments[1] == 0 or utils.WARPGROUP_BARRIER in op.attributes
+
+
+UNSAFE_NO_AUTO_BARRIER = "mosaic_gpu.unsafe_no_auto_barrier"
+"""An async load's or a vector store's unit attribute: its caller orders every
+access of its destination around it, so its lowering inserts no warpgroup
+barrier for it (Pallas's `copy_gmem_to_smem(unsafe_no_auto_barrier=True)`,
+`store` and `atomic_add`'s), every other op's kept."""
+
+
+def _auto_barrier_for(ctx: LoweringContext, op: ir.OpView) -> bool:
+  """Whether an async load `op` takes the warpgroup barrier auto barriers put
+  before it: auto barriers on, warpgroup semantics, and its caller not opting
+  out of it (`UNSAFE_NO_AUTO_BARRIER`). Its lowering may elide it further."""
+  return (
+      ctx.auto_barriers
+      and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP
+      and UNSAFE_NO_AUTO_BARRIER not in op.attributes
+  )
 
 
 def _warpgroup_synced_before(op: ir.OpView) -> bool:

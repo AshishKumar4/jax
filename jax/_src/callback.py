@@ -81,9 +81,13 @@ class _NumpyInputs:
   calls it, as the public callbacks promise `jax.Array` inputs; that is one
   `device_put` a call, which dominates a callback that does little, such as each
   step of the Mosaic GPU interpreter. Wrapped in this, a callback is handed the
-  arrays as XLA gave them (`io_callback_numpy_inputs`).
+  arrays as XLA gave them (`io_callback_numpy_inputs`). One that computes in
+  NumPy alone (`host`, `io_callback_host`) runs no JAX operation, so it is
+  called outside the CPU device and the empty meshes a callback is otherwise
+  called under.
   """
   func: Callable[..., Any]
+  host: bool = False
 
   def __call__(self, *args, **kwargs):
     return self.func(*args, **kwargs)
@@ -436,6 +440,16 @@ def io_callback_impl(
     ordered: bool,
 ):
   del result_avals, sharding, ordered
+  numpy_inputs = callback.callback_func
+  if isinstance(numpy_inputs, _NumpyInputs) and numpy_inputs.host:
+    # Its inputs and outputs NumPy's and no JAX operation within it: neither a
+    # device nor a mesh for one to run under, which cost it more than its work.
+    host_args: list[Any] = [np.asarray(arg) for arg in args]
+    try:
+      return [np.asarray(out) for out in callback(*host_args)]
+    except BaseException:
+      logger.exception("jax.io_callback failed")
+      raise
   try:
     cpu_device, *_ = xb.local_devices(backend="cpu")
   except RuntimeError as e:
@@ -618,6 +632,18 @@ def io_callback_numpy_inputs(
   """
   return io_callback(_NumpyInputs(callback), result_shape_dtypes, *args,
                      **kwargs)
+
+
+def io_callback_host(
+    callback: Callable[..., Any], result_shape_dtypes: Any, *args: Any,
+    **kwargs: Any,
+):
+  """`io_callback_numpy_inputs` for a callback that computes in NumPy alone: it
+  runs no JAX operation, so it is called with no CPU device or empty mesh
+  placed for one (`_NumpyInputs.host`). For JAX's own callbacks only.
+  """
+  return io_callback(_NumpyInputs(callback, host=True), result_shape_dtypes,
+                     *args, **kwargs)
 
 
 def is_empty_shape(s: core.Shape) -> bool:

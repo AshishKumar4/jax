@@ -55,6 +55,7 @@ from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax.experimental.mosaic import gpu as mgpu
 from jax.experimental.mosaic.gpu import layouts as mgpu_layouts
+from jax.experimental.mosaic.gpu.mma import M_WARPS_ATTRIBUTE as MMA_M_WARPS_ATTRIBUTE
 from jax.experimental.mosaic.gpu import tcgen05
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.mosaic.gpu.launch_context import AsyncCopyImplementation
@@ -924,6 +925,8 @@ def _copy_gmem_to_smem_pp_eqn(
   pp_params = {}
   if collective_axes := eqn.params["collective_axes"]:
     pp_params["collective_axes"] = collective_axes
+  if eqn.params.get("unsafe_no_auto_barrier"):
+    pp_params["unsafe_no_auto_barrier"] = True
   if eqn.params["has_user_predicate"]:
     flat_args, user_predicate = flat_args[:-1], flat_args[-1]
     pp_params["user_predicate"] = user_predicate.pretty_print(context)
@@ -986,6 +989,7 @@ def _copy_gmem_to_smem_lowering(
     oob_mode,
     has_barrier,
     has_user_predicate,
+    unsafe_no_auto_barrier=False,
 ):
   if has_barrier:
     barrier, *flat_args = flat_args
@@ -1171,6 +1175,7 @@ def _copy_gmem_to_smem_lowering(
     if (
         ctx.module_ctx.primitive_semantics == gpu_core.PrimitiveSemantics.Warpgroup
         and ctx.module_ctx.auto_barriers
+        and not unsafe_no_auto_barrier
     ):
       mgpu.warpgroup_barrier()  # Make sure all reads have completed.
 
@@ -1273,7 +1278,7 @@ def _copy_gmem_to_smem_lowering(
   assert not gmem_transforms
 
   if is_cp_async:
-    mgpu.dialect.async_load(
+    load = mgpu.dialect.async_load(
         src,
         dst,
         barrier=None,
@@ -1283,6 +1288,7 @@ def _copy_gmem_to_smem_lowering(
         predicate=predicate,
         oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
     )
+    lowering._opted_out(load, unsafe_no_auto_barrier)
     return ()
 
   match leader_tracked:
@@ -1310,7 +1316,7 @@ def _copy_gmem_to_smem_lowering(
         *im2col_params["window_start_bounds"], strict=True
     )
     # TODO(slebedev): Remove the ignore once the minimum jaxlib is >0.12.0.
-    mgpu.dialect.async_load_im2col(  # pyrefly: ignore[missing-attribute]
+    load = mgpu.dialect.async_load_im2col(  # pyrefly: ignore[missing-attribute]
         src,
         dst,
         barrier_ref,
@@ -1327,9 +1333,10 @@ def _copy_gmem_to_smem_lowering(
         window_strides=[1] * len(window_lower_bounds),
         predicate=predicate,
     )
+    lowering._opted_out(load, unsafe_no_auto_barrier)
     return ()
 
-  mgpu.dialect.async_load(
+  load = mgpu.dialect.async_load(
       src,
       dst,
       indices,
@@ -1343,6 +1350,7 @@ def _copy_gmem_to_smem_lowering(
       oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
       gmem_peer_id=copy_params.get("gmem_peer_id"),
   )
+  lowering._opted_out(load, unsafe_no_auto_barrier)
   return ()
 
 def copy_gmem_to_smem(
@@ -1354,6 +1362,7 @@ def copy_gmem_to_smem(
     leader_tracked: CopyPartition | None = None,
     oob_mode: OOBFillMode | None = None,
     predicate: bool | jax.Array | None = None,
+    unsafe_no_auto_barrier: bool = False,
 ) -> None:
   """Asynchronously copies a GMEM reference to a SMEM reference.
 
@@ -1407,6 +1416,14 @@ def copy_gmem_to_smem(
     predicate: A boolean indicating whether the copy should be performed. If
       ``None``, the copy is always performed. If ``False``, neither the copy nor
       the barrier arrival is performed.
+    unsafe_no_auto_barrier: If True, this copy is issued without the warpgroup
+      barrier Pallas otherwise inserts before it (see
+      ``CompilerParams.unsafe_no_auto_barriers``, which drops every such
+      barrier in the kernel) to make sure every read of ``dst`` has completed.
+      The caller asserts that they have: a pipeline whose own synchronization
+      already orders every read of the slot before its refill, issuing a slot's
+      copies in pieces, pays that synchronization once rather than a barrier per
+      piece. Every other copy keeps its barrier.
 
   See also:
     :func:`jax.experimental.pallas.mosaic_gpu.barrier_arrive`
@@ -1459,6 +1476,7 @@ def copy_gmem_to_smem(
       oob_mode=oob_mode,
       has_barrier=has_barrier,
       has_user_predicate=predicate is not None,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
   return None
 
@@ -1767,7 +1785,14 @@ def _barrier_arrive_lowering(
   else:
     scope = mgpu_utils.ThreadSubset.WARPGROUP
 
-  if isinstance(barrier, mgpu.CollectiveBarrierRef):
+  if isinstance(barrier, mgpu.CtaBarrierRef):
+    # A named barrier counts its arriving warpgroups' threads (`bar.arrive`).
+    if ctx.module_ctx.primitive_semantics == gpu_core.PrimitiveSemantics.Warp:
+      raise NotImplementedError(
+          "Arriving on a CTA barrier is not supported in a warp context"
+      )
+    barrier.arrive(predicate=predicate)
+  elif isinstance(barrier, mgpu.CollectiveBarrierRef):
     if ctx.module_ctx.primitive_semantics == gpu_core.PrimitiveSemantics.Warp:
       raise NotImplementedError(
           "Arriving on a collective barrier is not supported in a warp context"
@@ -1860,6 +1885,21 @@ def _barrier_arrive_and_wait_lowering(
     *flat_transforms,
     transforms_treedef,
 ):
+  if isinstance(barrier, mgpu.CtaBarrierRef):
+    # A named barrier counts its arriving warpgroups' threads: a warp's 32 can
+    # never meet it, and a warp waiting at it would hang the CTA.
+    if ctx.module_ctx.primitive_semantics == gpu_core.PrimitiveSemantics.Warp:
+      raise NotImplementedError(
+          "Arriving on a CTA barrier is not supported in a warp context"
+      )
+    # A named barrier arrives and waits in one instruction (`bar.sync`).
+    base_index = _get_barrier_base_index(
+        ctx.avals_in[0], transforms_treedef.unflatten(flat_transforms)
+    )
+    if base_index is not None:
+      barrier = barrier[base_index]
+    barrier.arrive_and_wait()
+    return ()
   _barrier_arrive_lowering(
       ctx, barrier, *flat_transforms, transforms_treedef=transforms_treedef
   )
@@ -1978,12 +2018,16 @@ def _barrier_wait_pp_eqn(
     context: jax_core.JaxprPpContext,
     settings: jax_core.JaxprPpSettings,
 ):
-  del settings
   barrier, *flat_transforms = eqn.invars
+  pp_params = {}
+  if eqn.params.get("has_phase", False):
+    *flat_transforms, phase = flat_transforms
+    pp_params["phase"] = phase.pretty_print(context)
   transforms_treedef = eqn.params["transforms_treedef"]
   transforms = transforms_treedef.unflatten(flat_transforms)
   return pp.concat([
       pp.text("barrier_wait"),
+      jax_core.pp_kv_pairs(pp_params.items(), context, settings),
       pp.text(" "),
       state_primitives.pp_ref_transforms(context, barrier, transforms),
   ])
@@ -2003,9 +2047,27 @@ def _barrier_wait_lowering(
     barrier,
     *flat_transforms,
     transforms_treedef,
+    has_phase: bool = False,
 ):
+  if has_phase:
+    *flat_transforms, phase = flat_transforms
+    phase = lowering._ensure_ir_value(phase, jnp.int32)  # pylint: disable=protected-access
+    i32 = ir.IntegerType.get_signless(32)
+    # The hardware waits at a phase's parity, its low bit.
+    parity = arith_dialect.cmpi(
+        arith_dialect.CmpIPredicate.ne,
+        arith_dialect.andi(phase, mgpu_utils.c(1, i32)),
+        mgpu_utils.c(0, i32),
+    )
+  else:
+    parity = None
   barrier_aval = ctx.avals_in[0]
   assert isinstance(barrier_aval, state_types.AbstractRef)
+  if isinstance(barrier, mgpu.CtaBarrierRef):
+    raise NotImplementedError(
+        "A CTA barrier has no wait apart from its arrival: use"
+        " barrier_arrive_and_wait"
+    )
   transforms = transforms_treedef.unflatten(flat_transforms)
   orders_tensor_core = getattr(
       barrier_aval.inner_aval.dtype, "orders_tensor_core", False  # pyrefly: ignore[missing-attribute]
@@ -2013,18 +2075,40 @@ def _barrier_wait_lowering(
   base_index = _get_barrier_base_index(barrier_aval, transforms)
   if base_index is not None:
     barrier = barrier[base_index]
-  barrier.wait(orders_tensor_core=orders_tensor_core)
+  if parity is None:
+    barrier.wait(orders_tensor_core=orders_tensor_core)
+  else:
+    barrier.wait_parity(parity, orders_tensor_core=orders_tensor_core)
   return ()
 
 
-def barrier_wait(barrier: state.AbstractRef) -> None:
-  """Waits on the given barrier."""
+def barrier_wait(
+    barrier: state.AbstractRef,
+    *,
+    phase: int | jax.Array | None = None,
+) -> None:
+  """Waits on the given barrier.
+
+  Without a ``phase``, the wait takes the barrier's next phase, which the
+  kernel tracks for each barrier of an array. With one, it waits for that
+  phase, counted from 0 (the barrier's first completion), and tracks nothing:
+  a ring whose barriers all complete a phase each turn names the turn's
+  rotation, where tracking spends a bit test and a flip on every wait. The
+  hardware waits at the phase's parity, so a waiter may skip phases (consumers
+  taking alternate tiles of one ring) as long as the phase it names is the
+  barrier's latest completed or the one it is completing; the interpreter
+  checks that. A barrier is awaited one way throughout a kernel.
+  """
   barrier, transforms = state_primitives.get_ref_and_transforms(
       barrier, None, "barrier_wait"
   )
   flat_transforms, transforms_treedef = tree_util.tree_flatten(transforms)
   barrier_wait_p.bind(
-      barrier, *flat_transforms, transforms_treedef=transforms_treedef,
+      barrier,
+      *flat_transforms,
+      *() if phase is None else (phase,),
+      transforms_treedef=transforms_treedef,
+      has_phase=phase is not None,
   )
 
 
@@ -2435,16 +2519,39 @@ def _wgmma_effectful_abstract_eval(acc, lhs_ref, *args, **kwargs):
   }
 
 
-def mma(acc: jax.Array, a: jax.Array, b: jax.Array, /) -> jax.Array:
-  """Computes ``acc + a @ b`` synchronously using Ampere MMA instructions."""
-  return mma_p.bind(acc, a, b)
+def mma(
+    acc: jax.Array,
+    a: jax.Array,
+    b: jax.Array,
+    /,
+    *,
+    m_warps: int | None = None,
+    rows: jax.Array | int | None = None,
+) -> jax.Array:
+  """Computes ``acc + a @ b`` synchronously using Ampere MMA instructions.
+
+  ``m_warps`` (1, 2 or 4) is how many of the warpgroup's four warps split the
+  accumulator's rows, the rest its columns (``MMALayouts``); by default the most
+  whose tile divides the accumulator. The operands' layouts must be that split's.
+
+  ``rows``, an int32 scalar uniform across the warpgroup: a warp issues no
+  instruction for a 16-row block of the accumulator that begins at or past it,
+  and those rows of the result are ``acc``'s (a ragged group's rows past its end,
+  padded to whole tiles). None issues every instruction.
+  """
+  if m_warps not in (None, 1, 2, 4):
+    raise ValueError(f"m_warps must be 1, 2 or 4, got {m_warps}")
+  bound = () if rows is None else (jnp.asarray(rows, jnp.int32),)
+  return mma_p.bind(acc, a, b, *bound, m_warps=m_warps)
 
 
 mma_p = jax_core.Primitive("mma")
 
 
 @mma_p.def_abstract_eval
-def _mma_abstract_eval(acc, a, b):
+def _mma_abstract_eval(acc, a, b, *rows, m_warps):
+  if len(rows) > 1 or any(r.shape or r.dtype != jnp.int32 for r in rows):
+    raise TypeError(f"rows must be one int32 scalar, got {rows}")
   m, n = acc.shape
   m2, k = a.shape
   k2, n2 = b.shape
@@ -2473,7 +2580,8 @@ def _mma_abstract_eval(acc, a, b):
   _check_layout_mode()
   if get_layout_mode() == LayoutMode.PALLAS_GPU:
     out_layout = lax_utils.call_layout_rule(
-        mma_p, in_avals=(acc, a, b), out_avals=acc, layout_rule=None
+        mma_p, in_avals=(acc, a, b), out_avals=acc, layout_rule=None,
+        m_warps=m_warps,
     )
     if out_layout != acc.layout:
       raise ValueError(
@@ -2484,15 +2592,39 @@ def _mma_abstract_eval(acc, a, b):
 
 
 @lowering.register_lowering_rule(mma_p, mgpu.LoweringSemantics.Lane)
-def _mma_lowering(ctx: lowering.LoweringRuleContext, acc, a, b):
-  del ctx  # Unused.
-  return mgpu.mma(acc, a, b)
+def _mma_lowering(
+    ctx: lowering.LoweringRuleContext, acc, a, b, *rows, m_warps
+):
+  # The operands' layouts carry their split, which `mgpu.mma` reads; a stated
+  # `m_warps` is held to it (the Warpgroup rule's attribute has layout
+  # inference lay the operands out so).
+  del ctx
+  if m_warps is not None and acc.layout != mgpu.MMALayouts(
+      a.mlir_dtype, m_warps=m_warps).acc:
+    raise ValueError(
+        f"mma's m_warps={m_warps} is not its operands' split: Lane semantics "
+        "reads the split from the accumulator's layout (plgpu.Layout.MMA_ACC)"
+    )
+  bound = None
+  if rows:
+    bound = lowering._ensure_ir_value(rows[0], jnp.int32)
+  return mgpu.mma(acc, a, b, rows=bound)
 
 
 @lowering.register_lowering_rule(mma_p, mgpu.LoweringSemantics.Warpgroup)
-def _mma_warpgroup_lowering(ctx: lowering.LoweringRuleContext, acc, a, b):
-  del ctx  # Unused.
-  return mgpu.dialect.mma(acc, a, b)
+def _mma_warpgroup_lowering(
+    ctx: lowering.LoweringRuleContext, acc, a, b, *rows, m_warps
+):
+  del ctx
+  bound = None
+  if rows:
+    bound = lowering._ensure_ir_value(rows[0], jnp.int32)
+  result = mgpu.dialect.mma(acc, a, b, rows=bound)  # pyrefly: ignore[unexpected-keyword]
+  if m_warps is not None:
+    result.owner.attributes[MMA_M_WARPS_ATTRIBUTE] = ir.IntegerAttr.get(
+        ir.IntegerType.get_signless(32), m_warps
+    )
+  return result
 
 
 wgmma_wait_p = jax_core.Primitive("wgmma_wait")
@@ -3437,6 +3569,43 @@ def set_max_registers(n: int, *, action: Literal["increase", "decrease"]):
   set_max_registers_p.bind(n=n, action=action)
 
 
+fresh_axis_index_p = jax_core.Primitive("fresh_axis_index")
+
+
+@fresh_axis_index_p.def_abstract_eval
+def _fresh_axis_index_abstract_eval(*, axis_name):
+  del axis_name
+  return jax_core.ShapedArray((), jnp.int32)
+
+
+@lowering.register_lowering_rule(
+    fresh_axis_index_p, mgpu.LoweringSemantics.Lane)
+@lowering.register_lowering_rule(
+    fresh_axis_index_p, *gpu_core.LANExWARP_SEMANTICS)
+@lowering.register_lowering_rule(
+    fresh_axis_index_p, mgpu.LoweringSemantics.Warpgroup)
+@lowering.register_lowering_rule(
+    fresh_axis_index_p, *gpu_core.WGxWARP_SEMANTICS)
+def _fresh_axis_index_lowering(
+    ctx: lowering.LoweringRuleContext, *, axis_name
+):
+  return lowering.axis_index(ctx, axis_name, fresh=True)
+
+
+def fresh_axis_index(axis_name: Hashable) -> jax.Array:
+  """``lax.axis_index(axis_name)``, a grid axis's read from the hardware where it
+  is used.
+
+  The read is side-effecting, so the compiler neither merges it with another
+  read of the coordinate nor moves it: no value derived from an earlier read is
+  held live to this use. A kernel that forms a late address from its program's
+  coordinate (an output row stored after a long loop, a role's after its
+  ``set_max_registers``) reads it here rather than holding the first read's.
+  Interpreted, it is ``lax.axis_index``.
+  """
+  return fresh_axis_index_p.bind(axis_name=axis_name)
+
+
 commit_smem_p = jax_core.Primitive("commit_smem")
 commit_smem_p.multiple_results = True
 
@@ -4161,8 +4330,10 @@ store_p.multiple_results = True
 
 
 @store_p.def_effectful_abstract_eval
-def _store_abstract_eval(dst, val, *avals_flat, tree, optimized):
-  del optimized  # Unused.
+def _store_abstract_eval(
+    dst, val, *avals_flat, tree, optimized, unsafe_no_auto_barrier
+):
+  del optimized, unsafe_no_auto_barrier  # Unused.
   # `store` is `swap` without the result, so we can reuse its checks.
   _, effects = state_primitives._swap_abstract_eval(
       dst, val, *avals_flat, tree=tree
@@ -4175,18 +4346,37 @@ def _store_abstract_eval(dst, val, *avals_flat, tree, optimized):
 @lowering.register_lowering_rule(store_p, mgpu.LoweringSemantics.Warpgroup)
 @lowering.register_lowering_rule(store_p, *gpu_core.WGxWARP_SEMANTICS)
 def _store_lowering_rule(
-    ctx: lowering.LoweringRuleContext, dst, value, *leaves, tree, optimized
+    ctx: lowering.LoweringRuleContext,
+    dst,
+    value,
+    *leaves,
+    tree,
+    optimized,
+    unsafe_no_auto_barrier,
 ):
   if ctx.module_ctx.lowering_semantics == mgpu.LoweringSemantics.Warpgroup:
     rule = lowering._swap_lowering_rule_wg
   else:
     rule = lowering._swap_lowering_rule
   return rule(
-      ctx, dst, value, *leaves, tree=tree, optimized=optimized, return_old=False
+      ctx,
+      dst,
+      value,
+      *leaves,
+      tree=tree,
+      optimized=optimized,
+      return_old=False,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
 
 
-def store(dst: _Ref, value: jax.Array, *, optimized: bool = True) -> None:
+def store(
+    dst: _Ref,
+    value: jax.Array,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Stores an array to a reference in SMEM or GMEM.
 
   Currently, only unoptimized stores to GMEM are supported.
@@ -4196,6 +4386,10 @@ def store(dst: _Ref, value: jax.Array, *, optimized: bool = True) -> None:
     value: The array to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``CompilerParams``'s
+      ``unsafe_no_auto_barriers`` for this store alone): the caller orders
+      every access of ``dst`` around it.
   """
   dst, dst_transforms = state_primitives.get_ref_and_transforms(
       dst, None, "store"
@@ -4209,6 +4403,7 @@ def store(dst: _Ref, value: jax.Array, *, optimized: bool = True) -> None:
       *flat_dst_transforms,
       tree=dst_transforms_treedef,
       optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
 
 
@@ -5300,8 +5495,10 @@ atomic_store_p.multiple_results = True
 
 
 @atomic_store_p.def_effectful_abstract_eval
-def _atomic_store_abstract_eval(*avals_flat, args_tree, atomic_type, optimized):
-  del atomic_type, optimized
+def _atomic_store_abstract_eval(
+    *avals_flat, args_tree, atomic_type, optimized, unsafe_no_auto_barrier
+):
+  del atomic_type, optimized, unsafe_no_auto_barrier
   ref, transforms, val = args_tree.unflatten(avals_flat)
   if transforms is not None:
     ref = pallas_core.TransformedRef(ref, transforms)
@@ -5320,9 +5517,14 @@ def _atomic_store_abstract_eval(*avals_flat, args_tree, atomic_type, optimized):
 
 @discharge.register_discharge_rule(atomic_store_p)
 def _atomic_store_discharge_rule(
-    ctx, *args_flat, args_tree, atomic_type: AtomicOpType, optimized: bool
+    ctx,
+    *args_flat,
+    args_tree,
+    atomic_type: AtomicOpType,
+    optimized: bool,
+    unsafe_no_auto_barrier: bool,
 ):
-  del optimized
+  del optimized, unsafe_no_auto_barrier
   ref, transforms, val, mask = args_tree.unflatten(args_flat)
   *prev_transforms, idx = transforms
   ref = discharge.transform_array(ref, prev_transforms)
@@ -5373,6 +5575,7 @@ def _atomic_store(
     *,
     atomic_type: AtomicOpType,
     optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
 ):
   x_ref, transforms = state_primitives.get_ref_and_transforms(
       x_ref_or_view, None, "atomic_store"
@@ -5383,6 +5586,7 @@ def _atomic_store(
       args_tree=args_tree,
       atomic_type=atomic_type,
       optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
 
 
@@ -5395,6 +5599,7 @@ def _atomic_store_lowering_rule_wg(
     args_tree,
     atomic_type: AtomicOpType,
     optimized: bool,
+    unsafe_no_auto_barrier: bool,
 ):
   ref, transforms, value = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, value_aval = args_tree.unflatten(ctx.avals_in)
@@ -5409,11 +5614,14 @@ def _atomic_store_lowering_rule_wg(
         f"Unsupported transforms for atomic_store: {remaining_transforms}"
     )
 
-  mgpu.dialect.vector_store(
-      value,
-      ref,
-      optimized=optimized,
-      atomic_type=_atomic_op_type_to_int(atomic_type),
+  lowering._opted_out(
+      mgpu.dialect.vector_store(
+          value,
+          ref,
+          optimized=optimized,
+          atomic_type=_atomic_op_type_to_int(atomic_type),
+      ),
+      unsafe_no_auto_barrier,
   )
   return ()
 
@@ -5425,7 +5633,9 @@ def _atomic_store_lowering_rule(
     args_tree,
     atomic_type: AtomicOpType,
     optimized: bool,
+    unsafe_no_auto_barrier: bool,
 ):
+  del unsafe_no_auto_barrier  # Lane lowering puts no barrier around it.
   ref, transforms, value = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, value_aval = args_tree.unflatten(ctx.avals_in)
   value = lowering._ensure_fa(value, value_aval.dtype)
@@ -5463,7 +5673,13 @@ def _atomic_store_lowering_rule(
   return ()
 
 
-def atomic_add(ref: _Ref, val, *, optimized: bool = True) -> None:
+def atomic_add(
+    ref: _Ref,
+    val,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Performs an atomic store-add of the value to the reference.
 
   Note that atomicity is only guaranteed on the element-level
@@ -5475,11 +5691,26 @@ def atomic_add(ref: _Ref, val, *, optimized: bool = True) -> None:
     val: The value to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``store``'s): the caller orders
+      every access of ``ref`` around it.
   """
-  _atomic_store(ref, val, atomic_type=AtomicOpType.ADD, optimized=optimized)
+  _atomic_store(
+      ref,
+      val,
+      atomic_type=AtomicOpType.ADD,
+      optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+  )
 
 
-def atomic_max(ref: _Ref, val, *, optimized: bool = True) -> None:
+def atomic_max(
+    ref: _Ref,
+    val,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Performs an atomic store-max of the value to the reference.
 
   Note that atomicity is only guaranteed on the element-level.
@@ -5489,11 +5720,26 @@ def atomic_max(ref: _Ref, val, *, optimized: bool = True) -> None:
     val: The value to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``store``'s): the caller orders
+      every access of ``ref`` around it.
   """
-  _atomic_store(ref, val, atomic_type=AtomicOpType.MAX, optimized=optimized)
+  _atomic_store(
+      ref,
+      val,
+      atomic_type=AtomicOpType.MAX,
+      optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+  )
 
 
-def atomic_min(ref: _Ref, val, *, optimized: bool = True) -> None:
+def atomic_min(
+    ref: _Ref,
+    val,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Performs an atomic store-min of the value to the reference.
 
   Note that atomicity is only guaranteed on the element-level.
@@ -5503,8 +5749,17 @@ def atomic_min(ref: _Ref, val, *, optimized: bool = True) -> None:
     val: The value to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``store``'s): the caller orders
+      every access of ``ref`` around it.
   """
-  _atomic_store(ref, val, atomic_type=AtomicOpType.MIN, optimized=optimized)
+  _atomic_store(
+      ref,
+      val,
+      atomic_type=AtomicOpType.MIN,
+      optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+  )
 
 
 def atomic_and(ref: _Ref, val, *, optimized: bool = True) -> None:
