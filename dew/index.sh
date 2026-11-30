@@ -38,10 +38,10 @@ projects=$(published_projects) || exit 1
 read -ra names <<< "$(printf '%s' "${YANK:-}" | tr '\r\n' '  ')"
 yanks=()
 if [ ${#names[@]} -gt 0 ]; then yanks=(--yank "${names[@]}" "--reason=${REASON:-}"); fi
-# BASE: the upstream commit BASE_RELEASE's builds are built on, where upstream has released none of it (patch-stack's
-# publish `base`), which their page states.
+# BASES: each build version built on an upstream commit, VERSION=COMMIT, which its page states; UNRELEASED: the
+# releases upstream has proven unreleased (patch_stack.py released), whose builds on a commit need no stock wheel.
 python3 "$here/patch_stack.py" index "$work/manifest.json" "$site" "$@" "${yanks[@]}" --package "$package" \
-  --projects $projects ${BASE:+--base "$BASE" --base-release "$BASE_RELEASE"} > "$work/new.txt"
+  --projects $projects --bases ${BASES:-} --unreleased ${UNRELEASED:-} > "$work/new.txt"
 cat "$work/new.txt"
 while read -r name; do
   put "packages/$package/$name" "$site/packages/$package/$name" application/octet-stream

@@ -239,30 +239,35 @@ def test_a_build_is_refused_where_the_index_lacks_its_base_release(tmp_path):
 
 
 def test_a_build_on_an_unreleased_upstream_commit_is_indexed_saying_so_without_a_base_release(tmp_path):
-    """A build of a version upstream has not released (0.12.2.post3, on upstream's commit, patch-stack's publish
-    `base`) is indexed with no wheel of 0.12.2, which no index anywhere holds for a lock to pin, and its page says
-    beside it that it is built on that commit, not on a released 0.12.2. The exemption is that run's, for that
-    release's builds alone: a build of another release beside it still needs that release's wheel, a later run
-    that yanks the base build still runs, and once upstream releases 0.12.2 a build of it named with no base
-    (post5, rebased onto the tag) needs 0.12.2's own wheel."""
+    """A build on an upstream commit (0.12.2.post3, patch-stack's publish `base`) has its page say beside it that
+    it is built on that commit, not on a released 0.12.2, whatever upstream has done since; while upstream proves it
+    has released no 0.12.2 (`unreleased`) the build needs no wheel of 0.12.2, which no index holds for a lock to pin.
+    The waiver is the build's alone: another release's build beside it still needs its release's wheel, a run that
+    yanks it or names it again runs, and once upstream releases 0.12.2 a build on the commit needs 0.12.2's wheel,
+    its note kept."""
     site, base = tmp_path / "site", "afba2e5757" + "0" * 30
     manifest = tmp_path / "jaxlib.json"
-    post3 = wheel(tmp_path, "jaxlib", "0.12.2.post3")
+    post3, post4 = wheel(tmp_path, "jaxlib", "0.12.2.post3"), wheel(tmp_path, "jaxlib", "0.12.2.post4")
+    bases = {"0.12.2.post3": base, "0.12.2.post4": base}
 
-    def refused(*files: Path, **given: str) -> str:
+    def refused(*files: Path, **given) -> str:
         try:
             patch_stack.index(manifest, site, list(files), package="jaxlib", **given)
         except SystemExit as said:
             return str(said)
         raise AssertionError("a build without its release's own wheel was indexed")
 
-    assert "0.12.1" in refused(post3, wheel(tmp_path, "jaxlib", "0.12.1.post6"), base=base, base_release="0.12.2")
-    patch_stack.index(manifest, site, [post3], package="jaxlib", base=base, base_release="0.12.2")
+    assert "0.12.1" in refused(post3, wheel(tmp_path, "jaxlib", "0.12.1.post6"), bases=bases,
+                               unreleased={"0.12.2"})
+    patch_stack.index(manifest, site, [post3], package="jaxlib", bases=bases, unreleased={"0.12.2"})
     page = (site / "simple" / "jaxlib" / "index.html").read_text()
     assert f">{post3.name}</a> built on upstream jax-ml/jax commit {base}, not on a released 0.12.2<br>" in page
-    patch_stack.index(manifest, site, [], yank=[post3.name], reason="a bad base build", package="jaxlib")
+    patch_stack.index(manifest, site, [post3], yank=[post3.name], reason="a bad base build", package="jaxlib")
     assert 'data-yanked="a bad base build"' in (site / "simple" / "jaxlib" / "index.html").read_text()
-    assert "0.12.2" in refused(wheel(tmp_path, "jaxlib", "0.12.2.post5"))
+    assert "0.12.2" in refused(post4, bases=bases)
+    patch_stack.index(manifest, site, [post4, wheel(tmp_path, "jaxlib", "0.12.2")], package="jaxlib", bases=bases)
+    assert f">{post4.name}</a> built on upstream jax-ml/jax commit {base}" in (
+        site / "simple" / "jaxlib" / "index.html").read_text()
 
 
 GH = """#!/usr/bin/env python3

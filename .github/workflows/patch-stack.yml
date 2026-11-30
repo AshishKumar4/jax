@@ -295,8 +295,12 @@ jobs:
           git clone -q --filter=blob:none --branch "${FROM:-v$RELEASE-cache-key-pool-fingerprints}" \
             "https://github.com/$GITHUB_REPOSITORY.git" jax
           if [ -n "$BASE" ]; then
-            [ -z "$(git ls-remote --tags https://github.com/jax-ml/jax.git "refs/tags/jax-v$RELEASE")" ] \
-              || { echo "::error::upstream has released $RELEASE: publish it on its tag, without base"; exit 1; }
+            code=0; python3 dew/dew/patch_stack.py released "$RELEASE" || code=$?
+            case $code in
+              1) ;;
+              0) echo "::error::upstream has released $RELEASE: publish it on its tag, without base"; exit 1 ;;
+              *) echo "::error::whether upstream has released $RELEASE could not be read: no base build on doubt"; exit 1 ;;
+            esac
             # Upstream has released no $RELEASE: the commit it is built on is tagged jax-v$RELEASE in this clone
             # alone, never pushed, which the stack's tests and native code are read against as a release's tag is
             # (`patch_stack.py tests`, `native`), once it is the stack's own base at upstream's version.
@@ -585,17 +589,22 @@ jobs:
           done
           # Built on an unreleased upstream's commit (publish's `base`, its release's notes' `Base:` line): every
           # project's page states it beside each wheel (dew/index.sh's BASE).
-          base=$(gh release view "jax-$VERSION" --repo "$GITHUB_REPOSITORY" --json body -q .body | sed -n 's/^ *Base: \([0-9a-f]\{40\}\)\r\{0,1\}$/\1/p')
-          release=${VERSION%.post*}
-          # Only while upstream has released none of it: once it has, its builds need its own wheels here, as any
-          # release's do (publish-package's upstream path indexes them).
-          if [ -n "$base" ] && [ -z "$(git ls-remote --tags https://github.com/jax-ml/jax.git "refs/tags/jax-v$release")" ] \
-              && ! curl -sf -o /dev/null "https://pypi.org/pypi/jax/$release/json"; then
-            { echo "BASE=$base"; echo "BASE_RELEASE=$release"; } >> "$GITHUB_ENV"
-            echo "built on upstream commit $base, upstream having released no $release"
-          elif [ -n "$base" ]; then
-            echo "upstream has released $release since: its builds need its own wheels on the index"
-          fi
+          # Each build version chosen, its own release's notes' `Base:` commit where it was built on one (a native
+          # set reused from an earlier build keeps that build's), stated on its page whatever upstream has done since;
+          # its release waived its own wheel only while upstream proves it has released none of it (`released`).
+          bases=() unreleased=()
+          for version in $(ls incoming/dist incoming/native | sed -n 's/^[^-]*-\([0-9.]*\.post[0-9]*\)-.*\.whl$/\1/p' | sort -u); do
+            base=$(gh release view "jax-$version" --repo "$GITHUB_REPOSITORY" --json body -q .body 2> /dev/null | sed -n 's/^ *Base: \([0-9a-f]\{40\}\)\r\{0,1\}$/\1/p')
+            [ -n "$base" ] || continue
+            bases+=("$version=$base")
+            code=0; python3 dew/dew/patch_stack.py released "${version%.post*}" || code=$?
+            case $code in
+              1) unreleased+=("${version%.post*}") ;;
+              0) echo "upstream has released ${version%.post*}: $version's page names its commit, and it needs that release's own wheels" ;;
+              *) echo "::error::whether upstream has released ${version%.post*} could not be read"; exit 1 ;;
+            esac
+          done
+          { echo "BASES=${bases[*]}"; echo "UNRELEASED=$(printf '%s\n' "${unreleased[@]}" | sort -u | xargs)"; } >> "$GITHUB_ENV"
           echo "indexing, as main pins them:"; ls incoming/dist incoming/native
       - name: Index them
         run: |

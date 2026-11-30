@@ -300,7 +300,8 @@ def metadata(wheel: Path) -> bytes:
 
 
 def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), reason: str = "",
-          package: str = "jax", projects: list[str] = (), base: str = "", base_release: str = "") -> None:
+          package: str = "jax", projects: list[str] = (), bases: dict[str, str] | None = None,
+          unreleased: set[str] = frozenset()) -> None:
     """The index's pages under `site` for `package`, PEP 503's simple API: simple/<package>/index.html, each
     file linked with its digest, its Requires-Python and its metadata's digest (PEP 658, the metadata beside it
     as FILE.metadata), and simple/index.html, which lists `package` and the index's other `projects`, so one
@@ -311,10 +312,11 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
     Each file named in `yank`, one the manifest lists, is marked yanked for `reason` (PEP 592's
     data-yanked): an installer resolving a range passes it over, and one pinned to exactly it still gets it.
 
-    `base` names the upstream jax-ml/jax commit the builds of `base_release` among `files` (X.postN) are built
-    on where upstream has released no X (patch-stack's publish `base`, which checks that it has not): their page
-    says so beside each, so no one reads X.postN as a build of a released X, and X needs no wheel of its own here,
-    as no index anywhere holds one for a lock to pin. Every other build among `files` needs its release's."""
+    `bases` names, for each build version (X.postN) of `files` built on an upstream jax-ml/jax commit (patch-stack's
+    publish `base`, its release's notes' `Base:` line), that commit: its page says so beside each of its files, so
+    no one reads X.postN as a build of a released X, whatever upstream has done since. Such a build of a release
+    upstream has proven unreleased (`unreleased`: `released`'s answer) needs no wheel of X here, as no index anywhere
+    holds one for a lock to pin; every other build among `files` needs its release's."""
     listed = json.loads(manifest.read_text()) if manifest.is_file() else {}
     unlisted = sorted(set(yank) - set(listed))
     if unlisted:
@@ -326,14 +328,15 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
     # 2026-10-28: qwix 0.1.8.post1 alone broke every environment main's lock built).
     # Checked for the builds this run adds alone: each listed one was when it was added, and a run that yanks or
     # adds another's must not stop on it (review: a yank of a base build's wheel could not run).
-    incoming = {file.name.split("-")[1] for file in files}
+    bases = bases or {}
+    incoming = {file.name.split("-")[1] for file in files if file.name not in listed}
     versions = {name.split("-")[1] for name in listed} | incoming
 
-    def on_base(version: str) -> bool:
-        """Whether `version` is a build of `base_release` on the commit `base`, this run's alone."""
-        return bool(base) and ".post" in version and version.split(".post")[0] == base_release
+    def waived(version: str) -> bool:
+        """Whether build `version` is on a commit of a release upstream has proven unreleased."""
+        return version in bases and version.split(".post")[0] in unreleased
 
-    bare = sorted({version.split(".post")[0] for version in incoming if ".post" in version and not on_base(version)}
+    bare = sorted({version.split(".post")[0] for version in incoming if ".post" in version and not waived(version)}
                   - versions)
     if bare:
         raise SystemExit(f"cannot index {package}'s builds of {', '.join(bare)}: the index lacks those releases' "
@@ -353,7 +356,8 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
         (packages / f"{file.name}.metadata").write_bytes(core)
         listed[file.name] = {"sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
                              "metadata_sha256": hashlib.sha256(core).hexdigest(), "requires_python": python,
-                             **({"base": base} if on_base(file.name.split("-")[1]) else {})}
+                             **({"base": bases[version]} if (version := file.name.split("-")[1]) in bases
+                                else {})}
     manifest.write_text(json.dumps(listed, indent=1, sort_keys=True) + "\n")
     links = "".join(
         f'<a href="../../packages/{package}/{name}#sha256={entry["sha256"]}"'
@@ -413,6 +417,29 @@ def unindexed(pins: dict[str, set[str]], pages: dict[str, str]) -> list[str]:
         listed = re.findall(r">([^<]+\.whl)<", pages.get(project, ""))
         missing = missing or not any(name.startswith(prefix) for name in listed)
     return sorted(pin.partition("==")[2] for pin in pins if pin.startswith("jax==")) if missing else []
+
+
+def released(release: str) -> int:
+    """0 where upstream has released `release` (jax-ml/jax holds its tag, or PyPI a jax of it), 1 where both prove it
+    has not (git's exit 2 for no such ref, PyPI's 404), and 2 where either cannot be read: a failed lookup proves
+    nothing, and a build on a commit is waived its release's own wheel only on proof (review: a lookup's failure read
+    as an absent release would let a base build shadow a released stock one)."""
+    import urllib.error
+    import urllib.request
+
+    tag = subprocess.run(["git", "ls-remote", "--exit-code", "--tags", UPSTREAM, f"refs/tags/jax-v{release}"],
+                         capture_output=True, text=True, check=False)
+    if tag.returncode == 0:
+        return 0
+    try:
+        with urllib.request.urlopen(f"https://pypi.org/pypi/jax/{release}/json", timeout=60):
+            return 0
+    except urllib.error.HTTPError as answered:
+        if answered.code != 404:
+            return 2
+    except (urllib.error.URLError, OSError):
+        return 2
+    return 1 if tag.returncode == 2 else 2
 
 
 def indexable(pins: dict[str, set[str]], wheels: list[Path], version: str) -> list[Path]:
@@ -529,10 +556,12 @@ def main() -> int:
     indexing.add_argument("--reason", default="", help="why they are yanked, shown by installers")
     indexing.add_argument("--package", default="jax", help="the package the files and the manifest are of")
     indexing.add_argument("--projects", nargs="*", default=[], help="the index's other packages, for its root")
-    indexing.add_argument("--base", default="", help="the upstream commit the builds of --base-release are built on, "
-                          "where upstream has released none of it")
-    indexing.add_argument("--base-release", default="", help="the release upstream has not published whose builds "
-                          "are on --base")
+    indexing.add_argument("--bases", nargs="*", default=[], metavar="VERSION=COMMIT",
+                          help="each build version built on an upstream commit, and the commit")
+    indexing.add_argument("--unreleased", nargs="*", default=[], metavar="RELEASE",
+                          help="the releases upstream has proven unreleased (`released`)")
+    commands.add_parser("released", help="exit 0 where upstream has released RELEASE (its tag or PyPI's jax), "
+                        "1 where both prove it has not, 2 where either cannot be read").add_argument("release")
     pinning = commands.add_parser("pinned", help="what Dew's locks pin of the staged projects, for `indexable`")
     pinning.add_argument("locks", type=Path, nargs="+")
     missing = commands.add_parser("unindexed", help="the jax versions main pins whose release the index lacks")
@@ -589,9 +618,11 @@ def main() -> int:
         root(args.site, args.projects)
         return 0
     if args.command == "index":
-        index(args.manifest, args.site, args.files, args.yank, args.reason, args.package, args.projects, args.base,
-              args.base_release)
+        index(args.manifest, args.site, args.files, args.yank, args.reason, args.package, args.projects,
+              dict(pair.split("=", 1) for pair in args.bases), set(args.unreleased))
         return 0
+    if args.command == "released":
+        return released(args.release)
     return rebase(args.old, args.new)
 
 
