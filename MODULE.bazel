@@ -193,6 +193,12 @@ archive_override(
         # unknown and ended the process, every XLA:CPU compile of a process that set one for its GPU (Dew's fp32
         # division). Delete when upstream's ExtractXlaBackendExtraOptions takes whom the options are for.
         "//third_party:xla/cpu_drops_gpu_target_options.patch",
+        # XLA:CPU's loop-fusion operand budget holds where its fusion pass may not duplicate (multi-output
+        # fusion, which skips the code-duplication check the budget stands in for) and nowhere else unless the
+        # run names one: applied in the default mode too, it split a sampler walk's long chains into 582 fusions
+        # recomputing their inputs where 117 had held, its compile 6x slower and larger (Dew row 14456). Delete
+        # when upstream's budget is its multi-output mode's.
+        "//third_party:xla/cpu_fusion_budget_multi_output.patch",
         # A PjRt CPU buffer's canonical shape keeps the memory space its given layout states: a jit's pinned or
         # unpinned host output copied to device memory failed "Unsupported layout used for PjRt CPU buffers:
         # {0:S(5)}". Delete when upstream's layout-checked canonicalization keeps a layout's memory space.

@@ -1,0 +1,108 @@
+# XLA:CPU's loop-fusion operand budget (a4551439026) bounds the oversized fusions of multi-output mode, where the
+# fusion pass skips its code-duplication check; applied in the default mode too, it split long elementwise chains
+# into fusions recomputing their inputs (Dew's sampler walk: 582 fusions where 117, its compile 6x slower and
+# larger). Unset, the budget holds for a pass that may not duplicate alone.
+diff --git a/xla/service/cpu/cpu_instruction_fusion.h b/xla/service/cpu/cpu_instruction_fusion.h
+index 87a86bd..49b41d8 100644
+--- a/xla/service/cpu/cpu_instruction_fusion.h
++++ b/xla/service/cpu/cpu_instruction_fusion.h
+@@ -60,8 +60,9 @@ class CpuInstructionFusion : public InstructionFusion {
+                                const absl::flat_hash_set<absl::string_view>&
+                                    execution_threads) override {
+     fusion_node_evaluations_.clear();
+-    ABSL_ASSIGN_OR_RETURN(max_fusion_operands_,
+-                          options::MaxFusionOperands(module->config()));
++    ABSL_ASSIGN_OR_RETURN(
++        max_fusion_operands_,
++        options::MaxFusionOperands(module->config(), may_duplicate()));
+     ComputeInstructionsToSkip(module, execution_threads);
+     return InstructionFusion::RunImpl(module, execution_threads);
+   }
+diff --git a/xla/service/cpu/cpu_instruction_fusion_test.cc b/xla/service/cpu/cpu_instruction_fusion_test.cc
+index 01476d8..9d0dc25 100644
+--- a/xla/service/cpu/cpu_instruction_fusion_test.cc
++++ b/xla/service/cpu/cpu_instruction_fusion_test.cc
+@@ -1480,23 +1480,26 @@ int64_t FusionCount(const HloModule& module) {
+                           });
+ }
+ 
+-TEST_F(InstructionFusionTest, LoopFusionOperandBudgetSplitsLongPadChain) {
++TEST_F(InstructionFusionTest, LoopFusionMayDuplicateHasNoDefaultBudget) {
++  // A pass that may duplicate (the default, single-output fusion) bounds its
++  // fusions by its code-duplication check; no operand budget splits them.
+   constexpr int kNumTaps = 120;
+   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                         PadAccumulateChainHlo(kNumTaps)));
+   ASSERT_OK_AND_ASSIGN(bool changed,
+                        CpuInstructionFusion(&alias_info_).Run(module.get()));
+   EXPECT_TRUE(changed);
+-  // Default budget: 96 operands per fusion. The shared scalar padding value
+-  // counts once, so the largest fusion lands exactly on the budget.
+-  EXPECT_EQ(MaxFusionOperandCount(*module), 96);
+-  EXPECT_GT(FusionCount(*module), 1);
++  EXPECT_EQ(FusionCount(*module), 1);
++  // All taps plus the shared scalar padding value.
++  EXPECT_EQ(MaxFusionOperandCount(*module), kNumTaps + 1);
+ }
+ 
+ TEST_F(InstructionFusionTest,
+        LoopFusionOperandBudgetSplitsLongPadChainWithoutDuplication) {
+   // may_duplicate=false is the multi-output fusion mode in which the
+-  // code-duplication check is skipped; the operand budget must still apply.
++  // code-duplication check is skipped; there the default budget, 96 operands
++  // per fusion, applies. The shared scalar padding value counts once, so the
++  // largest fusion lands exactly on the budget.
+   constexpr int kNumTaps = 120;
+   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                         PadAccumulateChainHlo(kNumTaps)));
+diff --git a/xla/service/cpu/cpu_options.cc b/xla/service/cpu/cpu_options.cc
+index ed1bcc4..6cf5875 100644
+--- a/xla/service/cpu/cpu_options.cc
++++ b/xla/service/cpu/cpu_options.cc
+@@ -167,12 +167,13 @@ bool UseMultiOutputFusion(const HloModuleConfig& config) {
+   return extra_options_map.count(kUseMultiOutputFusion) > 0;
+ }
+ 
+-absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config) {
++absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config,
++                                          bool may_duplicate) {
+   const auto& extra_options_map =
+       config.debug_options().xla_backend_extra_options();
+   auto it = extra_options_map.find(kMaxFusionOperands);
+   if (it == extra_options_map.end()) {
+-    return 96;  // Default value.
++    return may_duplicate ? 0 : 96;  // Default value.
+   }
+   int64_t max_operands;
+   if (!absl::SimpleAtoi(it->second, &max_operands)) {
+diff --git a/xla/service/cpu/cpu_options.h b/xla/service/cpu/cpu_options.h
+index 3e55cdd..2282924 100644
+--- a/xla/service/cpu/cpu_options.h
++++ b/xla/service/cpu/cpu_options.h
+@@ -49,7 +49,8 @@ inline constexpr absl::string_view kFlattenAfterFusion =
+ inline constexpr absl::string_view kUseMultiOutputFusion =
+     "xla_cpu_use_multi_output_fusion";
+ // Maximum number of distinct operands a loop fusion may have in
+-// CpuInstructionFusion. A value <= 0 disables the check.
++// CpuInstructionFusion. A value <= 0 disables the check. Unset, the budget
++// applies in multi-output fusion mode alone (`MaxFusionOperands`).
+ inline constexpr absl::string_view kMaxFusionOperands =
+     "xla_cpu_max_fusion_operands";
+ [[deprecated(
+@@ -75,8 +76,14 @@ absl::StatusOr<int64_t> SmallWhileLoopByteThreshold(
+     const HloModuleConfig& config);
+ bool FlattenAfterFusion(const HloModuleConfig& config);
+ bool UseMultiOutputFusion(const HloModuleConfig& config);
+-// Default: 96, matching the GPU backend's MaxOperandsAndOutputsPerFusion.
+-absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config);
++// Default: 96, matching the GPU backend's MaxOperandsAndOutputsPerFusion, for
++// a fusion pass that may not duplicate (multi-output fusion mode, where the
++// code-duplication check is skipped and the oversized fusions it bounds
++// appeared); none for one that may, whose duplication check bounds them: a
++// budget there split a 20k-instruction sampler walk into 582 fusions of 420k
++// instructions in all, its compile 6x slower and 6x larger in memory.
++absl::StatusOr<int64_t> MaxFusionOperands(const HloModuleConfig& config,
++                                          bool may_duplicate = false);
+ bool EnableTiledEmitter(const HloModuleConfig& config);
+ bool EnableExperimentalTiling(const HloModuleConfig& config);
+ 
