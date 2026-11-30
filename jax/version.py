@@ -25,7 +25,11 @@ _version = "0.12.2"
 
 # The following line is overwritten by build scripts in distributions &
 # releases. Do not modify this manually, or jax/jaxlib build will fail.
-_release_version: str | None = None
+# Dew's post-release of 0.12.2: the patch topics it carries, nine commits
+# (AshishKumar4/jax), over upstream jax main of 2026-11-30; it installs beside
+# its own jaxlib (0.12.2.post2 on Linux x86_64 and aarch64) and satisfies
+# jax>=0.12.2.
+_release_version: str | None = "0.12.2.post2"
 
 # The following line is overwritten by build scripts in distributions &
 # releases. Do not modify this manually, or jax/jaxlib build will fail.
