@@ -312,13 +312,13 @@ class JaxprEnv:
 
 
 def _transform_slice_or_index(slice_or_idx):
-  if isinstance(slice_or_idx, int):
-    return slice_or_idx
-  else:
+  if isinstance(slice_or_idx, indexing.Slice):
     start = int(slice_or_idx.start)
     size = int(slice_or_idx.size)
     stride = int(slice_or_idx.stride)
     return slice(start, start + size * stride, stride)
+  # An integer index, as a callback is handed it (a NumPy scalar or 0-d array).
+  return int(slice_or_idx)
 
 
 def _compose_slice_or_index(slice_or_idx1, slice_or_idx2):
@@ -396,6 +396,32 @@ def _compose_axis(outer: slice, inner):
   return _compose_slice_or_index(
       (outer,), (_transform_slice_or_index(inner),)
   )[0]
+
+
+class DecodedTransforms(tuple):
+  """A ref's transforms as an access's callback decodes them once (static
+  indices, validated), keeping the `Access` each buffer shape gives them
+  (`access_of`): an access the kernel repeats normalizes its transforms once,
+  not at every callback."""
+
+  accesses: dict[tuple[int, ...], Access]
+
+  def __new__(cls, transforms):
+    held = super().__new__(cls, transforms)
+    held.accesses = {}
+    return held
+
+
+def access_of(transforms, shape: Sequence[int]) -> Access:
+  """`to_access(transforms, shape)`, kept on `transforms` where they are
+  `DecodedTransforms`."""
+  if not isinstance(transforms, DecodedTransforms):
+    return to_access(transforms, shape)
+  shape = tuple(shape)
+  found = transforms.accesses.get(shape)
+  if found is None:
+    found = transforms.accesses[shape] = to_access(transforms, shape)
+  return found
 
 
 def to_access(transforms, shape: Sequence[int]) -> Access:
