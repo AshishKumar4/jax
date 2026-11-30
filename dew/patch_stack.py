@@ -300,7 +300,7 @@ def metadata(wheel: Path) -> bytes:
 
 
 def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), reason: str = "",
-          package: str = "jax", projects: list[str] = (), base: str = "") -> None:
+          package: str = "jax", projects: list[str] = (), base: str = "", base_release: str = "") -> None:
     """The index's pages under `site` for `package`, PEP 503's simple API: simple/<package>/index.html, each
     file linked with its digest, its Requires-Python and its metadata's digest (PEP 658, the metadata beside it
     as FILE.metadata), and simple/index.html, which lists `package` and the index's other `projects`, so one
@@ -311,9 +311,10 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
     Each file named in `yank`, one the manifest lists, is marked yanked for `reason` (PEP 592's
     data-yanked): an installer resolving a range passes it over, and one pinned to exactly it still gets it.
 
-    `base` names the upstream jax-ml/jax commit `files` are built on where upstream has released no version of it
-    (patch-stack's publish `base`): their page says so beside each, so no one reads X.postN as a build of a
-    released X, and X needs no wheel of its own here, as no index anywhere holds one for a lock to pin."""
+    `base` names the upstream jax-ml/jax commit the builds of `base_release` among `files` (X.postN) are built
+    on where upstream has released no X (patch-stack's publish `base`, which checks that it has not): their page
+    says so beside each, so no one reads X.postN as a build of a released X, and X needs no wheel of its own here,
+    as no index anywhere holds one for a lock to pin. Every other build among `files` needs its release's."""
     listed = json.loads(manifest.read_text()) if manifest.is_file() else {}
     unlisted = sorted(set(yank) - set(listed))
     if unlisted:
@@ -323,10 +324,17 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
     # A build (X.postN) beside its base release's own wheel (X): an installer that finds the package here looks
     # for every version here (uv's first-index rule), so a lock pinning X stops resolving without it (Main,
     # 2026-10-28: qwix 0.1.8.post1 alone broke every environment main's lock built).
-    versions = {name.split("-")[1] for name in [*listed, *(file.name for file in files)]}
-    # A version built on a commit, `base`, this run alone: once upstream releases it, a build of it needs its wheel.
-    unreleased = {file.name.split("-")[1].split(".post")[0] for file in files} if base else set()
-    bare = sorted({version.split(".post")[0] for version in versions if ".post" in version} - versions - unreleased)
+    # Checked for the builds this run adds alone: each listed one was when it was added, and a run that yanks or
+    # adds another's must not stop on it (review: a yank of a base build's wheel could not run).
+    incoming = {file.name.split("-")[1] for file in files}
+    versions = {name.split("-")[1] for name in listed} | incoming
+
+    def on_base(version: str) -> bool:
+        """Whether `version` is a build of `base_release` on the commit `base`, this run's alone."""
+        return bool(base) and ".post" in version and version.split(".post")[0] == base_release
+
+    bare = sorted({version.split(".post")[0] for version in incoming if ".post" in version and not on_base(version)}
+                  - versions)
     if bare:
         raise SystemExit(f"cannot index {package}'s builds of {', '.join(bare)}: the index lacks those releases' "
                          "own wheels, which an installer finding the package here then cannot resolve; index "
@@ -345,8 +353,7 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
         (packages / f"{file.name}.metadata").write_bytes(core)
         listed[file.name] = {"sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
                              "metadata_sha256": hashlib.sha256(core).hexdigest(), "requires_python": python,
-                             **({"base": base, "base_release": file.name.split("-")[1].split(".post")[0]}
-                                if base else {})}
+                             **({"base": base} if on_base(file.name.split("-")[1]) else {})}
     manifest.write_text(json.dumps(listed, indent=1, sort_keys=True) + "\n")
     links = "".join(
         f'<a href="../../packages/{package}/{name}#sha256={entry["sha256"]}"'
@@ -355,8 +362,8 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
         f' data-core-metadata="sha256={entry["metadata_sha256"]}"'
         + (f' data-yanked="{html.escape(entry["yanked"])}"' if "yanked" in entry else "")
         + f'>{name}</a>'
-        + (f' built on upstream jax-ml/jax commit {entry["base"]}, not on a released {entry["base_release"]}'
-           if "base" in entry else "")
+        + (f' built on upstream jax-ml/jax commit {entry["base"]}, not on a released '
+           f'{name.split("-")[1].split(".post")[0]}' if "base" in entry else "")
         + '<br>\n'
         for name, entry in sorted(listed.items()))
     (site / "simple" / package).mkdir(parents=True, exist_ok=True)
@@ -522,8 +529,10 @@ def main() -> int:
     indexing.add_argument("--reason", default="", help="why they are yanked, shown by installers")
     indexing.add_argument("--package", default="jax", help="the package the files and the manifest are of")
     indexing.add_argument("--projects", nargs="*", default=[], help="the index's other packages, for its root")
-    indexing.add_argument("--base", default="", help="the upstream commit the files are built on, where upstream "
-                          "has released no version of it")
+    indexing.add_argument("--base", default="", help="the upstream commit the builds of --base-release are built on, "
+                          "where upstream has released none of it")
+    indexing.add_argument("--base-release", default="", help="the release upstream has not published whose builds "
+                          "are on --base")
     pinning = commands.add_parser("pinned", help="what Dew's locks pin of the staged projects, for `indexable`")
     pinning.add_argument("locks", type=Path, nargs="+")
     missing = commands.add_parser("unindexed", help="the jax versions main pins whose release the index lacks")
@@ -580,7 +589,8 @@ def main() -> int:
         root(args.site, args.projects)
         return 0
     if args.command == "index":
-        index(args.manifest, args.site, args.files, args.yank, args.reason, args.package, args.projects, args.base)
+        index(args.manifest, args.site, args.files, args.yank, args.reason, args.package, args.projects, args.base,
+              args.base_release)
         return 0
     return rebase(args.old, args.new)
 
