@@ -2702,19 +2702,19 @@ def _tcgen05_mma_op_lowering_rule(
     a_swizzle = b_swizzle
     b_ref = unwrap_transformed_memref(op.b, b_transforms)
 
-  with utils.when(ctx.single_lane_predicate):
-    tcgen05.mma(
-        acc_ref,
-        a_ref,
-        b_ref,
-        a_swizzle=a_swizzle,
-        b_swizzle=b_swizzle,
-        a_scale=a_scale,
-        b_scale=b_scale,
-        accumulate=op.accumulate,
-        collective=op.collective.value,
-        a_sparse_metadata=a_sparse_metadata,
-    )
+  tcgen05.mma(
+      acc_ref,
+      a_ref,
+      b_ref,
+      a_swizzle=a_swizzle,
+      b_swizzle=b_swizzle,
+      a_scale=a_scale,
+      b_scale=b_scale,
+      accumulate=op.accumulate,
+      collective=op.collective.value,
+      a_sparse_metadata=a_sparse_metadata,
+      predicate=ctx.single_lane_predicate,
+  )
 
   return []
 
