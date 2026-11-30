@@ -56,6 +56,8 @@ repos:
         - --extra-index-url
         - https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
         - jaxlib
+        # mosaic_gpu_records reads Mosaic GPU's kernel record with it.
+        - protobuf==6.33.6
 
 - repo: https://github.com/mwouts/jupytext
   rev: 8ed836db64ad5d304f2315e6bfd9049c9142e190  # frozen: v1.16.4
