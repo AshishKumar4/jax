@@ -282,6 +282,48 @@ class DotProductAttentionTest(jtu.JaxTestCase):
     self.enter_context(jtu.ignore_warning(
         category=DeprecationWarning, message='`with mesh:` context manager'))
 
+  def _odd_lengths(self):
+    # Query, key, value and the output's cotangent: Q 1, KV 17.
+    q_shape, kv_shape = (2, 1, 2, 64), (2, 17, 2, 64)
+    shapes = (q_shape, kv_shape, kv_shape, q_shape)
+    return [jax.random.normal(k, shape, dtype=jnp.bfloat16)
+            for k, shape in zip(jax.random.split(jax.random.key(0), 4), shapes)]
+
+  @jtu.run_on_devices("cuda")
+  def test_sdpa_odd_lengths_without_bias(self):
+    operands = self._odd_lengths()
+    def train(fn):
+      return jax.jit(partial(fn, scale=0.125, dropout_rate=0))(*operands)
+
+    self.assertAllClose(train(sdpa_train_ref), train(sdpa_train), atol=1e-2, rtol=1e-2)
+
+  @jtu.run_on_devices("cuda")
+  def test_sdpa_odd_lengths_with_a_mask_are_refused(self):
+    # A boolean mask reaches cuDNN as a bias with no bias gradient (has_bias,
+    # not has_dbias): the biased odd-length restriction holds for it.
+    mask = jnp.ones((2, 2, 1, 17), dtype=jnp.bool_)
+    with self.assertRaisesRegex(NotImplementedError,
+                                "Unsupported sequence length Q 1, KV 17"):
+      jax.jit(partial(sdpa_train, scale=0.125, dropout_rate=0))(
+          *self._odd_lengths(), mask=mask)
+
+  @jtu.run_on_devices("cuda")
+  def test_sdpa_paged_attention_has_no_gradient(self):
+    keys = jax.random.split(jax.random.key(0), 3)
+    query = jax.random.normal(keys[0], (2, 1, 2, 64), dtype=jnp.bfloat16)
+    # Two blocks of 64 a batch, each batch's its own.
+    k_container, v_container = (
+        jax.random.normal(k, (4, 64, 2, 64), dtype=jnp.bfloat16)
+        for k in keys[1:])
+    page_table = jnp.arange(4, dtype=jnp.int32).reshape(2, 1, 2, 1)
+    paged = partial(
+        paged_attention, q_seqlen=jnp.full((2,), 1, jnp.int32),
+        kv_seqlen=jnp.full((2,), 128, jnp.int32), page_table_k=page_table,
+        page_table_v=page_table, scale=1.0, mask_type=MaskType.NO_MASK)
+    with self.assertRaisesRegex(NotImplementedError,
+                                "Paged attention has no gradient"):
+      jax.vjp(paged, query, k_container, v_container)
+
   @jtu.run_on_devices("cuda")
   def test_sdpa_large_head_size(self):
     if not jtu.is_cuda_compute_capability_equal("9.0"):
@@ -399,10 +441,10 @@ class DotProductAttentionTest(jtu.JaxTestCase):
         sdpa_ref, scale=1.0, mask_type=MaskType.NO_MASK, dropout_rate=0)
     )
 
-    sdpa_infer(q, k_container, v_container, q_seqlen=q_seqlen,
+    out = sdpa_infer(q, k_container, v_container, q_seqlen=q_seqlen,
       kv_seqlen=kv_seqlen, page_table_k=page_table_k, page_table_v=page_table_v)
     out_ref = sdpa_infer_ref(q, k, v)
-    self.assertArraysAllClose(out_ref, out_ref, rtol=1e-2, atol=1e-2)
+    self.assertArraysAllClose(out_ref, out, rtol=1e-2, atol=1e-2)
 
 
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
