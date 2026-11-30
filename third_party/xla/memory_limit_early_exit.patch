@@ -197,7 +197,7 @@ new file mode 100644
 index 00000000000..3f1ef963090
 --- /dev/null
 +++ b/xla/backends/gpu/gpu_compiler_memory_limit_test.cc
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,222 @@
 +/* Copyright 2026 The OpenXLA Authors.
 +
 +Licensed under the Apache License, Version 2.0 (the "License");
@@ -232,7 +232,6 @@ index 00000000000..3f1ef963090
 +#include "xla/pjrt/compiled_memory_stats.h"
 +#include "xla/service/compiled_module.h"
 +#include "xla/service/compiler.h"
-+#include "xla/service/gpu/gpu_executable.h"
 +#include "xla/service/gpu_topology.h"
 +#include "xla/service/hlo_module_config.h"
 +#include "xla/tests/literal_test_util.h"

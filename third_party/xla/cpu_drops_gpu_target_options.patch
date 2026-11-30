@@ -12,6 +12,21 @@ index a38dbb2529f..1e874e0fe6c 100644
    llvm_ir::LLVMCommandLineOptionsLock llvm_lock(llvm_options);
  
    // Run Hlo Passes
+diff --git a/xla/service/cpu/BUILD b/xla/service/cpu/BUILD
+index 6a7b4ff8968..061edda7b76 100644
+--- a/xla/service/cpu/BUILD
++++ b/xla/service/cpu/BUILD
+@@ -448,8 +448,10 @@ xla_test(
+         "//xla/service:hlo_module_config",
+         "//xla/tests:hlo_pjrt_test_base",
+         "//xla/tests:xla_internal_test_main",
++        "//xla/tsl/lib/core:status_test_util",
+         "//xla/tsl/lib/monitoring:collected_metrics",
+         "//xla/tsl/lib/monitoring:collection_registry",
++        "//xla/tsl/platform:statusor",
+         "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:string_view",
+         "@com_google_googletest//:gtest",
 diff --git a/xla/service/cpu/cpu_compiler.cc b/xla/service/cpu/cpu_compiler.cc
 index 49e4158f004..5b463688fdc 100644
 --- a/xla/service/cpu/cpu_compiler.cc
@@ -47,10 +62,29 @@ index 49e4158f004..5b463688fdc 100644
    llvm_ir::LLVMCommandLineOptionsLock llvm_lock(llvm_options);
  
 diff --git a/xla/service/cpu/cpu_compiler_test.cc b/xla/service/cpu/cpu_compiler_test.cc
-index e66c7d1268e..f425a1bb25e 100644
+index e66c7d1268e..2747a68773d 100644
 --- a/xla/service/cpu/cpu_compiler_test.cc
 +++ b/xla/service/cpu/cpu_compiler_test.cc
-@@ -333,6 +333,45 @@ TEST_F(CpuCompilerTest, PermutationSortConvertedToScatter) {
+@@ -34,6 +34,18 @@ limitations under the License.
+ #include "xla/tests/hlo_pjrt_test_base.h"
+ #include "xla/tsl/lib/monitoring/collected_metrics.h"
+ #include "xla/tsl/lib/monitoring/collection_registry.h"
++#include "xla/tsl/lib/core/status_test_util.h"
++#include "xla/tsl/platform/statusor.h"
++
++// XLA's own googletest carries ASSERT_OK and ASSERT_OK_AND_ASSIGN (its
++// third_party patch); a build that takes googletest unpatched (JAX's) has
++// tsl's of the same meaning.
++#ifndef ASSERT_OK_AND_ASSIGN
++#define ASSERT_OK_AND_ASSIGN TF_ASSERT_OK_AND_ASSIGN
++#endif
++#ifndef ASSERT_OK
++#define ASSERT_OK TF_ASSERT_OK
++#endif
+ 
+ namespace xla {
+ namespace cpu {
+@@ -333,6 +345,45 @@ TEST_F(CpuCompilerTest, PermutationSortConvertedToScatter) {
    EXPECT_TRUE(Run(hlo, /*run_hlo_passes=*/true));
  }
  
