@@ -420,11 +420,12 @@ def unindexed(pins: dict[str, set[str]], pages: dict[str, str]) -> list[str]:
 
 
 def released(release: str) -> str:
-    """`released` where upstream has released `release` (jax-ml/jax holds its tag, or PyPI a jax of it),
-    `unreleased` where both prove it has not (git's exit 2 for no such ref, PyPI's 404), and `unknown` where
-    either cannot be read: a failed lookup proves nothing, and a build on a commit is waived its release's own wheel
-    on proof alone (review: a lookup's failure read as an absent release would let a base build shadow a released
-    stock one). Its caller reads the word, never an exit status, which an uncaught error shares."""
+    """`released` where upstream has released `release` (jax-ml/jax holds its tag, or PyPI a jax of it), `unreleased`
+    where both prove it has not (git's exit 2 for no such ref, PyPI's 404), and `unknown` where either cannot be
+    reached (any other error fails the command, which its callers read as unknown): a failed lookup proves nothing,
+    and a build on a commit is waived its release's own wheel on proof alone (review: a lookup's failure read as an
+    absent release would let a base build shadow a released stock one). Its caller reads the word, never an exit
+    status, which an uncaught error shares."""
     import urllib.error
     import urllib.request
 
@@ -438,7 +439,7 @@ def released(release: str) -> str:
     except urllib.error.HTTPError as answered:
         if answered.code != 404:
             return "unknown"
-    except Exception:  # noqa: BLE001 - any failure to read PyPI proves nothing
+    except (urllib.error.URLError, OSError):
         return "unknown"
     return "unreleased" if tag.returncode == 2 else "unknown"
 
