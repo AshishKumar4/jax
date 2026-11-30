@@ -76,9 +76,14 @@ archive_override(
         # The CUDA plugin serves its executables' metadata (PJRT_ExecutableMetadata_Extension), and the C API
         # client reads their buffer assignment from it into memory_analysis().
         "//third_party:xla/executable_metadata_gpu.patch",
-        # FFI handlers that instantiate concurrently (Mosaic GPU's) are instantiated together on the compile
-        # threads before thunk emission, a program's Mosaic kernels compiled in parallel: only the calls the
-        # generic emitter takes, as the emitter's own dispatch decides (SpecializedCustomCall).
+        # FFI handlers that instantiate concurrently (Mosaic GPU's) are instantiated together before thunk
+        # emission, a program's Mosaic kernels compiled in parallel: only the calls the generic emitter takes,
+        # as the emitter's own dispatch decides (SpecializedCustomCall). They run on a pool of their own, never
+        # the compile threads: a Mosaic GPU instantiation waits on the LLVM options lock with its own options
+        # while another compile holds it and waits for its kernels on those threads (Dew row 8602).
+        # CompileModuleToThunks also releases llvm_options_lock across future_thunks.Await() and
+        # future_constants_binary.Await(), since backend tasks on the shared compile pool acquire their own
+        # LLVMCommandLineOptionsLock and would otherwise deadlock when another compile uses distinct options.
         "//third_party:xla/instantiate_concurrently.patch",
         # A compile over xla_gpu_memory_limit_early_exit_bytes stops after buffer assignment: one check there,
         # whose bytes the executable carries (and serializes), states its memory and buffer assignment and
@@ -183,6 +188,8 @@ archive_override(
         # mesh's axes) and a collective permute's pairs, so a reader of a compiled module takes XLA's groups rather
         # than decoding replica_groups itself (row 5856). Delete when upstream's HloInstruction binding states them.
         "//third_party:xla/instruction_device_groups.patch",
+        # Keep generic async wrappers unambiguous in printed HLO (row 8815).
+        "//third_party:xla/async_hlo_spelling.patch",
         # A ragged dot's row reads its own group's matrix alone where XLA expands it (RaggedDotRewriter, the
         # non-contracting mode no cuDNN, cuBLASLt or Triton backend claims): a loop over the groups, each step
         # one group's product selected into its rows (no product for each group held), where the zero-masked
@@ -223,6 +230,11 @@ archive_override(
         # override met the map as an unsupported message field (Dew row 15448). Delete when upstream's
         # CompileOptions::ApplyOption sets a map field.
         "//third_party:xla/compile_option_maps.patch",
+        # Stream profiler XSpace data across the C API plugin boundary and to Riegeli disk archives without
+        # hitting protobuf's 2 GiB single-message wire limit, keeping native whole-plane Riegeli compatibility
+        # for xprof and preserving per-plane identity, oversized events/stats, unknown fields, and atomic writes
+        # (Dew row 15978). Delete when upstream XLA/TSL streams XSpace past 2 GiB end to end.
+        "//third_party:xla/xspace_no_2gb_limit.patch",
     ],
 )
 

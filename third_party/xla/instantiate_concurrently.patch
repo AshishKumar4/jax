@@ -1,0 +1,1157 @@
+diff --git a/xla/backends/gpu/runtime/custom_call_thunk.cc b/xla/backends/gpu/runtime/custom_call_thunk.cc
+index 25dc3969..6c401b70 100644
+--- a/xla/backends/gpu/runtime/custom_call_thunk.cc
++++ b/xla/backends/gpu/runtime/custom_call_thunk.cc
+@@ -204,6 +204,34 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> CustomCallThunk::Create(
+                 std::move(cpu_target_machine_options), use_pdl);
+ }
+ 
++absl::StatusOr<std::unique_ptr<ffi::ExecutionState>>
++CustomCallThunk::Instantiated(
++    const XLA_FFI_Handler_Bundle& bundle,
++    const std::vector<NullableShapedSlice>& operands,
++    const std::vector<NullableShapedSlice>& results,
++    const ffi::AttributesMap& attributes,
++    const se::GpuComputeCapability& gpu_compute_capability,
++    std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options) {
++  auto execution_state = std::make_unique<ffi::ExecutionState>();
++  if (bundle.instantiate == nullptr) {
++    return execution_state;
++  }
++  // Build a call frame with placeholder buffers so the instantiate handler
++  // can read operand/result types and shapes. Data pointers are nullptr.
++  ABSL_ASSIGN_OR_RETURN(CallFrame call_frame,
++                        BuildCallFramePrototype(operands, results, attributes));
++  if (!cpu_target_machine_options.has_value()) {
++    cpu_target_machine_options = xla::cpu::TargetMachineOptions();
++  }
++  InvokeContext call_options = BuildInstantiateInvokeContext(
++      execution_state.get(), &gpu_compute_capability,
++      &*cpu_target_machine_options);
++  ABSL_RETURN_IF_ERROR(Invoke(ffi::GetXlaFfiApi(), bundle.instantiate,
++                              call_frame, call_options,
++                              XLA_FFI_ExecutionStage_INSTANTIATE));
++  return execution_state;
++}
++
+ absl::StatusOr<std::unique_ptr<CustomCallThunk>> CustomCallThunk::Create(
+     ThunkInfo thunk_info, std::string target_name,
+     XLA_FFI_Handler_Bundle bundle, std::vector<NullableShapedSlice> operands,
+@@ -220,24 +248,13 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> CustomCallThunk::Create(
+           << (bundle.instantiate == nullptr ? "NULL" : "NON-NULL");
+   // Initialize FFI handler state if it has an instantiate callback.
+   if (execution_state == nullptr) {
+-    execution_state = std::make_unique<ffi::ExecutionState>();
+-    if (bundle.instantiate) {
+-      // Build a call frame with placeholder buffers so the instantiate handler
+-      // can read operand/result types and shapes. Data pointers are nullptr.
+-      ABSL_ASSIGN_OR_RETURN(
+-          CallFrame call_frame,
+-          BuildCallFramePrototype(operands, results, attributes));
+-
+-      if (!cpu_target_machine_options.has_value()) {
+-        cpu_target_machine_options = xla::cpu::TargetMachineOptions();
+-      }
+-      InvokeContext call_options = BuildInstantiateInvokeContext(
+-          execution_state.get(), &gpu_compute_capability,
+-          &*cpu_target_machine_options);
+-      ABSL_RETURN_IF_ERROR(Invoke(ffi::GetXlaFfiApi(), bundle.instantiate,
+-                                  call_frame, call_options,
+-                                  XLA_FFI_ExecutionStage_INSTANTIATE));
++    if (bundle.instantiate && !cpu_target_machine_options.has_value()) {
++      cpu_target_machine_options = xla::cpu::TargetMachineOptions();
+     }
++    ABSL_ASSIGN_OR_RETURN(
++        execution_state,
++        Instantiated(bundle, operands, results, attributes,
++                     gpu_compute_capability, cpu_target_machine_options));
+   }
+ 
+   ABSL_ASSIGN_OR_RETURN(CallFrame call_frame,
+diff --git a/xla/backends/gpu/runtime/custom_call_thunk.h b/xla/backends/gpu/runtime/custom_call_thunk.h
+index d77d498b..fb85e235 100644
+--- a/xla/backends/gpu/runtime/custom_call_thunk.h
++++ b/xla/backends/gpu/runtime/custom_call_thunk.h
+@@ -108,6 +108,18 @@ class CustomCallThunk : public TracedCommand {
+           std::nullopt,
+       bool use_pdl = false);
+ 
++  // The state `bundle`'s instantiate stage makes for a call of `operands`,
++  // `results` and `attributes`, which `Create` takes as the call's
++  // `execution_state`; an empty state where the bundle has no instantiate
++  // stage.
++  static absl::StatusOr<std::unique_ptr<xla::ffi::ExecutionState>> Instantiated(
++      const XLA_FFI_Handler_Bundle& bundle,
++      const std::vector<NullableShapedSlice>& operands,
++      const std::vector<NullableShapedSlice>& results,
++      const xla::ffi::AttributesMap& attributes,
++      const se::GpuComputeCapability& gpu_compute_capability,
++      std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options);
++
+   // Creates a serializable custom call thunk from the given XLA FFI handler
+   // bundle. Note that `target_name` needs to refer to a registered XLA FFI
+   // handler which matches the given bundle.
+diff --git a/xla/backends/gpu/thunk_emitter/BUILD b/xla/backends/gpu/thunk_emitter/BUILD
+index 01ce39f9..a714bcce 100644
+--- a/xla/backends/gpu/thunk_emitter/BUILD
++++ b/xla/backends/gpu/thunk_emitter/BUILD
+@@ -315,6 +315,12 @@ cc_library(
+         "@tsl//tsl/platform:path",
+         "@tsl//tsl/profiler/lib:scoped_annotation",
+         "@tsl//tsl/profiler/lib:traceme",
++        "//xla/ffi:execution_state",
++        "//xla/ffi:ffi_registry",
++        "@com_google_absl//absl/base:core_headers",
++        "@com_google_absl//absl/functional:function_ref",
++        "@com_google_absl//absl/synchronization",
++        "@tsl//tsl/platform:platform_port",
+     ],
+ )
+ 
+@@ -364,6 +370,7 @@ xla_cc_test(
+         "@com_google_googletest//:gtest_main",
+         "@llvm-project//llvm:TargetParser",
+         "@llvm-project//llvm:ir_headers",
++        "@llvm-project//llvm:Support",
+     ],
+ )
+ 
+diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
+index 10dd4b82..3dfe8bbd 100644
+--- a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
++++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
+@@ -16,6 +16,7 @@ limitations under the License.
+ #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -29,8 +30,10 @@ limitations under the License.
+ 
+ #include "absl/algorithm/container.h"
+ #include "absl/base/nullability.h"
++#include "absl/base/thread_annotations.h"
+ #include "absl/container/flat_hash_map.h"
+ #include "absl/container/inlined_vector.h"
++#include "absl/functional/function_ref.h"
+ #include "absl/log/check.h"
+ #include "absl/log/log.h"
+ #include "absl/status/status.h"
+@@ -40,6 +43,7 @@ limitations under the License.
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
+ #include "absl/strings/string_view.h"
++#include "absl/synchronization/mutex.h"
+ #include "absl/types/span.h"
+ #include "llvm/ADT/APInt.h"
+ #include "llvm/ADT/ArrayRef.h"
+@@ -74,6 +78,7 @@ limitations under the License.
+ #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
+ #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
+ #include "triton/Dialect/Triton/IR/Dialect.h"
++#include "tsl/platform/cpu_info.h"
+ #include "tsl/platform/human_readable_json.h"
+ #include "tsl/platform/path.h"
+ #include "tsl/profiler/lib/scoped_annotation.h"
+@@ -161,6 +166,8 @@ limitations under the License.
+ #include "xla/core/host_offloading/host_offloading_executable.pb.h"
+ #include "xla/ffi/attribute_map.h"
+ #include "xla/ffi/attributes.h"
++#include "xla/ffi/execution_state.h"
++#include "xla/ffi/ffi_registry.h"
+ #include "xla/future.h"
+ #include "xla/hlo/analysis/hlo_ordering.h"
+ #include "xla/hlo/ir/hlo_casting_utils.h"
+@@ -213,6 +220,7 @@ limitations under the License.
+ #include "xla/tools/hlo_decomposer.h"
+ #include "xla/tsl/concurrency/future.h"
+ #include "xla/tsl/platform/env.h"
++#include "xla/tsl/platform/threadpool.h"
+ #include "xla/util.h"
+ #include "xla/xla.pb.h"
+ #include "xla/xla_data.pb.h"
+@@ -351,6 +359,54 @@ GetEffectiveCommandBufferSchedulingMode(const DebugOptions& options) {
+   return options.xla_gpu_command_buffer_scheduling_mode();
+ }
+ 
++// The threads FFI handlers instantiate on beside the emitting thread
++// (`ThunkEmitter::InstantiateConcurrently`): a pool of their own, never the
++// compile threads. A handler may wait on the LLVM options lock with options of
++// its own (Mosaic GPU's), which another compile holds while it waits for its
++// kernels on the compile threads; instantiations occupying those threads would
++// hold up the compile they wait on, and the process's compiles would each wait
++// on another's.
++tsl::thread::ThreadPool* InstantiationThreadPool() {
++  static auto* const thread_pool = new tsl::thread::ThreadPool(
++      tsl::Env::Default(), "xla-gpu-ffi-instantiate",
++      tsl::port::MaxParallelism());
++  return thread_pool;
++}
++
++// Runs `task` for each index below `count` and returns once every one has run:
++// the calling thread claims tasks beside the instantiation pool's, so they
++// finish however busy the pool is; a helper the pool starts after every task is
++// claimed runs none.
++void RunConcurrently(int64_t count, absl::FunctionRef<void(int64_t)> task) {
++  struct Shared {
++    explicit Shared(int64_t count) : count(count) {}
++    bool Done() const ABSL_SHARED_LOCKS_REQUIRED(mu) { return done == count; }
++
++    const int64_t count;
++    std::atomic<int64_t> next{0};
++    absl::Mutex mu;
++    int64_t done ABSL_GUARDED_BY(mu) = 0;
++  };
++  auto shared = std::make_shared<Shared>(count);
++  auto claim = [shared, task]() {
++    for (int64_t i = shared->next.fetch_add(1); i < shared->count;
++         i = shared->next.fetch_add(1)) {
++      task(i);
++      absl::MutexLock lock(shared->mu);
++      ++shared->done;
++    }
++  };
++  tsl::thread::ThreadPool* thread_pool = InstantiationThreadPool();
++  const int64_t helpers =
++      std::min<int64_t>(count - 1, thread_pool->NumThreads());
++  for (int64_t helper = 0; helper < helpers; ++helper) {
++    thread_pool->Schedule(claim);
++  }
++  claim();
++  absl::MutexLock lock(shared->mu);
++  shared->mu.Await(absl::Condition(shared.get(), &Shared::Done));
++}
++
+ }  // namespace
+ 
+ //===----------------------------------------------------------------------===//
+@@ -495,59 +551,92 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::DispatchRecvDone(
+                                    : EmitRecvDone(instr);
+ }
+ 
+-Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
+-    const HloInstruction* hlo) {
+-  auto* custom_call = Cast<HloCustomCallInstruction>(hlo);
++// The emitter DispatchCustomCall gives `custom_call` where one other than the
++// generic one claims it (a library call, a native folding, none at all); empty
++// where the generic one emits it, as InstantiateConcurrently asks.
++std::function<Future<ThunkSequence>()> ThunkEmitter::SpecializedCustomCall(
++    const HloCustomCallInstruction* custom_call) {
++  const HloInstruction* hlo = custom_call;
+ 
+   if (IsCublasLtMatmul(*hlo)) {
+-    return EmitCublasLtMatmul(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitCublasLtMatmul(custom_call);
++    };
+   }
+   if (IsCublasLtMatmulF8(*hlo)) {
+-    return EmitCublasLtMatmulF8(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitCublasLtMatmulF8(custom_call);
++    };
+   }
+   if (IsCublasLtGroupedMatmul(*hlo)) {
+-    return EmitCublasLtGroupedMatmul(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitCublasLtGroupedMatmul(custom_call);
++    };
+   }
+   if (IsCublasLtMatmulMx(*hlo)) {
+-    return EmitCublasLtMatmulMx(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitCublasLtMatmulMx(custom_call);
++    };
+   }
+   if (IsCudnnConvolutionReorder(*hlo)) {
+-    return EmitConvolutionReorder(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitConvolutionReorder(custom_call);
++    };
+   }
+   if (IsCustomCallToDnnNorm(*hlo)) {
+-    return EmitNorm(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitNorm(custom_call);
++    };
+   }
+   if (IsCustomCallTofMHA(*hlo) || IsCustomCallTofMHAF8(*hlo) ||
+       IsCustomCallToBlockScaledDot(*hlo)) {
+-    return EmitCuDnn(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitCuDnn(custom_call);
++    };
+   }
+   if (IsCustomCallToPtxKernel(*hlo)) {
+-    return EmitPtxCustomCall(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitPtxCustomCall(custom_call);
++    };
+   }
+   if (IsCustomCallToTopK(*hlo)) {
+-    return EmitTopKCustomCall(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitTopKCustomCall(custom_call);
++    };
+   }
+   if (IsCustomCallToDnnConvolution(*hlo)) {
+-    return EmitConvolution(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitConvolution(custom_call);
++    };
+   }
+   if (IsTriangularSolve(*hlo)) {
+-    return EmitTriangularSolveCustomCall(hlo);
++    return [this, hlo]() -> Future<ThunkSequence> {
++      return EmitTriangularSolveCustomCall(hlo);
++    };
+   }
+   if (hlo->custom_call_target() == "PadToStatic") {
+-    return EmitPadToStatic(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitPadToStatic(custom_call);
++    };
+   }
+   if (hlo->custom_call_target() == "SliceToDynamic") {
+-    return EmitSliceToDynamic(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitSliceToDynamic(custom_call);
++    };
+   }
+   if (hlo->custom_call_target() == "__gpu$xla.gpu.triton") {
+     // TODO(slebedev): Remove this after June 15th 2025.
+-    return EmitTritonCustomCall(custom_call);
++    return [this, custom_call]() -> Future<ThunkSequence> {
++      return EmitTritonCustomCall(custom_call);
++    };
+   }
+   if (EmitsNoThunks(*hlo)) {
+-    return ThunkSequence::Empty();
++    return []() -> Future<ThunkSequence> { return ThunkSequence::Empty(); };
+   }
+   if (hlo->custom_call_target() == "GetRngSeed") {
+-    return EmitRngSeed(hlo);
++    return [this, hlo]() -> Future<ThunkSequence> {
++      return EmitRngSeed(hlo);
++    };
+   }
+   // Custom calls that have registered a thunk-folding handler (e.g.,
+   // xla.gpu.ext.cub_sort_{keys,pairs} registered by nvptx_compiler_impl on
+@@ -566,16 +655,31 @@ Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
+             NativeCustomCallHandlerRegistry::GetGlobal().Lookup(
+                 hlo->custom_call_target());
+         handler.has_value()) {
+-      return EmitNativeCustomCallThunks(custom_call, *handler);
++      return [this, custom_call, handler = *handler]() -> Future<ThunkSequence> {
++        return EmitNativeCustomCallThunks(custom_call, handler);
++      };
+     }
+   }
+   if (is_cub_sort && is_cuda) {
+-    return Internal(
+-        "CUDA CUB sort custom call '%s' requires the native custom-call "
+-        "handler (cub_sort_thunk_emitter_registration) to be linked; "
+-        "falling back to legacy FFI is incompatible with planner-sized "
+-        "scratch buffers.",
+-        hlo->custom_call_target());
++    return [target = std::string(hlo->custom_call_target())]()
++               -> Future<ThunkSequence> {
++      return Internal(
++          "CUDA CUB sort custom call '%s' requires the native custom-call "
++          "handler (cub_sort_thunk_emitter_registration) to be linked; "
++          "falling back to legacy FFI is incompatible with planner-sized "
++          "scratch buffers.",
++          target);
++    };
++  }
++  return nullptr;
++}
++
++Future<ThunkSequence> ThunkEmitter::DispatchCustomCall(
++    const HloInstruction* hlo) {
++  auto* custom_call = Cast<HloCustomCallInstruction>(hlo);
++  if (std::function<Future<ThunkSequence>()> emit =
++          SpecializedCustomCall(custom_call)) {
++    return emit();
+   }
+   return EmitGenericCustomCall(custom_call);
+ }
+@@ -1413,15 +1517,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitNativeCustomCallThunks(
+   return handler(*instr, ctx);
+ }
+ 
+-absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
+-    const HloCustomCallInstruction* instr) {
+-  const std::string& call_target_name = instr->custom_call_target();
+-
+-  // Typed FFI custom calls is a replacement for legacy custom calls
+-  // with a rich type safe API.
+-  bool is_ffi_custom_call =
+-      instr->api_version() == CustomCallApiVersion::API_VERSION_TYPED_FFI;
+-
++absl::StatusOr<std::pair<std::vector<NullableShapedSlice>,
++                         std::vector<NullableShapedSlice>>>
++ThunkEmitter::CustomCallSlices(const HloCustomCallInstruction* instr) const {
+   using Slices = std::vector<NullableShapedSlice>;
+ 
+   Slices operands;
+@@ -1455,11 +1553,125 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
+         results.push_back(ShapedSlice{slice, subshape});
+         return absl::OkStatus();
+       }));
++  return std::make_pair(std::move(operands), std::move(results));
++}
+ 
+-  // For XLA FFI handlers we decode opaque backend config into
+-  // attributes map at IR emission time, so that we do not need to
+-  // parse MLIR at run time. For FFI handlers backend config must be
+-  // a compatible MLIR dictionary.
++absl::StatusOr<ffi::AttributesMap> ThunkEmitter::FfiAttributes(
++    const HloCustomCallInstruction* instr) const {
++  // For XLA FFI handlers we decode opaque backend config into attributes map
++  // at IR emission time, so that we do not need to parse MLIR at run time. For
++  // FFI handlers backend config must be a compatible MLIR dictionary.
++  auto backend_config = instr->backend_config<GpuBackendConfig>();
++  const std::string& backend_config_str =
++      backend_config.ok()
++          ? backend_config->custom_call_backend_config().attributes()
++          : instr->raw_backend_config_string();
++  if (backend_config_str.empty()) {
++    return ffi::AttributesMap();
++  }
++  mlir::Attribute attr = mlir::parseAttribute(
++      backend_config_str, thunk_emitter_context_->mlir_context());
++  auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
++  if (dict == nullptr) {
++    return absl::InternalError(
++        "Unsupported backend config. Expected a string "
++        "parsable into "
++        "dictionary attribute");
++  }
++  return xla::ffi::BuildAttributesMap(dict);
++}
++
++absl::Status ThunkEmitter::InstantiateConcurrently(const HloModule& module) {
++  struct Call {
++    const HloCustomCallInstruction* instr;
++    XLA_FFI_Handler_Bundle bundle;
++    std::vector<NullableShapedSlice> operands;
++    std::vector<NullableShapedSlice> results;
++    ffi::AttributesMap attributes;
++    absl::StatusOr<std::unique_ptr<ffi::ExecutionState>> state;
++  };
++  // A call the AOT allowlist refuses is refused as its thunk is emitted.
++  const auto& allowlist =
++      thunk_emitter_context_->debug_options().xla_gpu_hlo_custom_call_allowlist();
++  std::vector<Call> calls;
++  for (const HloComputation* computation :
++       module.MakeNonfusionComputations()) {
++    for (const HloInstruction* instruction : computation->instructions()) {
++      auto* instr = DynCast<HloCustomCallInstruction>(instruction);
++      if (instr == nullptr ||
++          instr->api_version() != CustomCallApiVersion::API_VERSION_TYPED_FFI) {
++        continue;
++      }
++      // Only a call the generic emitter takes consumes the state.
++      if (SpecializedCustomCall(instr)) {
++        continue;
++      }
++      absl::StatusOr<ffi::HandlerRegistration> registration =
++          ffi::FindHandler(instr->custom_call_target(), platform_name());
++      if (!registration.ok() || registration->bundle.instantiate == nullptr ||
++          !(registration->metadata.traits &
++            XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY) ||
++          (!allowlist.empty() &&
++           !IsInternalAotAllowlistedCustomCall(instr->custom_call_target()) &&
++           !absl::c_linear_search(allowlist, instr->custom_call_target()))) {
++        continue;
++      }
++      ABSL_ASSIGN_OR_RETURN(auto slices, CustomCallSlices(instr));
++      ABSL_ASSIGN_OR_RETURN(ffi::AttributesMap attributes,
++                            FfiAttributes(instr));
++      calls.push_back(Call{instr, registration->bundle,
++                           std::move(slices.first), std::move(slices.second),
++                           std::move(attributes),
++                           absl::UnknownError("not instantiated")});
++    }
++  }
++  if (calls.empty()) {
++    return absl::OkStatus();
++  }
++  {
++    // Foreign code instantiating may call into LLVM with its own options.
++    auto released_lock_keeper = llvm_options_lock_->TemporarilyReleaseLock();
++    auto instantiate = [&](int64_t i) {
++      Call& call = calls[i];
++      call.state = CustomCallThunk::Instantiated(
++          call.bundle, call.operands, call.results, call.attributes,
++          thunk_emitter_context_->gpu_compute_capability(),
++          thunk_emitter_context_->cpu_target_machine_options());
++    };
++    // Where the compile runs on one thread, so do its instantiations.
++    if (thunk_emitter_context_->debug_options()
++            .xla_gpu_force_compilation_parallelism() == 1) {
++      for (int64_t i = 0; i < static_cast<int64_t>(calls.size()); ++i) {
++        instantiate(i);
++      }
++    } else {
++      RunConcurrently(static_cast<int64_t>(calls.size()), instantiate);
++    }
++  }
++  for (Call& call : calls) {
++    ABSL_ASSIGN_OR_RETURN(instantiated_[call.instr], std::move(call.state));
++  }
++  return absl::OkStatus();
++}
++
++std::unique_ptr<ffi::ExecutionState> ThunkEmitter::TakeInstantiated(
++    const HloInstruction* instr) {
++  auto found = instantiated_.extract(instr);
++  return found.empty() ? nullptr : std::move(found.mapped());
++}
++
++absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
++    const HloCustomCallInstruction* instr) {
++  const std::string& call_target_name = instr->custom_call_target();
++
++  // Typed FFI custom calls is a replacement for legacy custom calls
++  // with a rich type safe API.
++  bool is_ffi_custom_call =
++      instr->api_version() == CustomCallApiVersion::API_VERSION_TYPED_FFI;
++
++  ABSL_ASSIGN_OR_RETURN(auto slices, CustomCallSlices(instr));
++  std::vector<NullableShapedSlice> operands = std::move(slices.first);
++  std::vector<NullableShapedSlice> results = std::move(slices.second);
+   ffi::AttributesMap attributes;
+ 
+   auto backend_config = instr->backend_config<GpuBackendConfig>();
+@@ -1486,22 +1698,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
+                        "(--xla_gpu_hlo_custom_call_allowlist). "));
+     }
+     auto& called_computations = instr->called_computations();
+-    auto& backend_config_str =
+-        backend_config.ok()
+-            ? backend_config->custom_call_backend_config().attributes()
+-            : instr->raw_backend_config_string();
+-    if (!backend_config_str.empty()) {
+-      mlir::Attribute attr = mlir::parseAttribute(
+-          backend_config_str, thunk_emitter_context_->mlir_context());
+-      auto dict = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(attr);
+-      if (dict == nullptr) {
+-        return absl::InternalError(
+-            "Unsupported backend config. Expected a string "
+-            "parsable into "
+-            "dictionary attribute");
+-      }
+-      ABSL_ASSIGN_OR_RETURN(attributes, xla::ffi::BuildAttributesMap(dict));
+-    }
++    ABSL_ASSIGN_OR_RETURN(attributes, FfiAttributes(instr));
+     const bool enable_pdl =
+         IsPdlEnabled(thunk_emitter_context_->debug_options(),
+                      thunk_emitter_context_->gpu_compute_capability());
+@@ -1514,7 +1711,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitGenericCustomCall(
+         called_computations.empty() ? nullptr : called_computations[0],
+         thunk_emitter_context_->platform_name(),
+         thunk_emitter_context_->gpu_compute_capability(),
+-        /*execution_state=*/nullptr,
++        /*execution_state=*/TakeInstantiated(instr),
+         thunk_emitter_context_->cpu_target_machine_options(), enable_pdl);
+   };
+ 
+@@ -3069,6 +3266,12 @@ Future<ThunkSequence> ThunkEmitter::EmitHloInstruction(
+ 
+ Future<ThunkSequence> ThunkEmitter::EmitHloEntryComputation(
+     const HloModule* module) {
++  // Handlers instantiating concurrently are instantiated together first, on a
++  // pool of their own, each call's thunk then taking its state.
++  if (absl::Status instantiated = InstantiateConcurrently(*module);
++      !instantiated.ok()) {
++    return instantiated;
++  }
+   return EmitHloComputation(module->entry_computation());
+ }
+ 
+@@ -3371,10 +3574,23 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+     VLOG(2) << "Constants LLVM module is empty; skipping target compilation.";
+   }
+ 
+-  absl::StatusOr<ThunkSequence> thunks = std::move(future_thunks).Await();
++  absl::StatusOr<ThunkSequence> thunks;
++  absl::StatusOr<std::vector<uint8_t>> constants_binary;
++  {
++    // Backend tasks on the shared compile thread pool acquire their own
++    // LLVMCommandLineOptionsLock before compiling to target code. Holding this
++    // thread's lock across Await() deadlocks when every compile-pool worker is
++    // blocked acquiring the lock with another compile's options ahead of these
++    // queued futures.
++    auto released_lock_keeper = llvm_options_lock.TemporarilyReleaseLock();
++    thunks = std::move(future_thunks).Await();
++    if (has_constants_module) {
++      constants_binary = std::move(future_constants_binary).Await();
++    }
++  }
+   if (has_constants_module) {
+     ABSL_ASSIGN_OR_RETURN(results.constants_binary,
+-                          std::move(future_constants_binary).Await());
++                          std::move(constants_binary));
+   }
+   ABSL_RETURN_IF_ERROR(thunks.status());
+   results.executable =
+diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.h b/xla/backends/gpu/thunk_emitter/thunk_emitter.h
+index 2c55ba43..64aa503e 100644
+--- a/xla/backends/gpu/thunk_emitter/thunk_emitter.h
++++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.h
+@@ -17,6 +17,7 @@ limitations under the License.
+ #define XLA_BACKENDS_GPU_THUNK_EMITTER_THUNK_EMITTER_H_
+ 
+ #include <cstdint>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -47,6 +48,8 @@ limitations under the License.
+ #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+ #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
+ #include "xla/codegen/llvm_kernel_source.h"
++#include "xla/ffi/attribute_map.h"
++#include "xla/ffi/execution_state.h"
+ #include "xla/future.h"
+ #include "xla/hlo/ir/hlo_computation.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
+@@ -152,6 +155,10 @@ class ThunkEmitter {
+   // Dispatches a custom call to specialized thunk emission when supported and
+   // falls back to generic custom-call emission.
+   Future<ThunkSequence> DispatchCustomCall(const HloInstruction* hlo);
++  // The emitter DispatchCustomCall gives a custom call another than the generic
++  // one claims; empty where the generic one emits it.
++  std::function<Future<ThunkSequence>()> SpecializedCustomCall(
++      const HloCustomCallInstruction* custom_call);
+ 
+   // Dispatches a legacy collective-start to synchronous collective emission or
+   // generic async execution.
+@@ -264,6 +271,28 @@ class ThunkEmitter {
+   absl::StatusOr<ThunkSequence> EmitCublasLtMatmulMx(
+       const HloCustomCallInstruction* instr);
+ 
++  // The buffers a custom call's operands and results are assigned, each array
++  // its slice, a token none.
++  absl::StatusOr<std::pair<std::vector<NullableShapedSlice>,
++                           std::vector<NullableShapedSlice>>>
++  CustomCallSlices(const HloCustomCallInstruction* instr) const;
++
++  // An FFI custom call's attributes, decoded from its backend config.
++  absl::StatusOr<ffi::AttributesMap> FfiAttributes(
++      const HloCustomCallInstruction* instr) const;
++
++  // Instantiates every FFI custom call of `module` whose handler instantiates
++  // concurrently (`XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY`), together
++  // on a pool of their own beside the emitting thread, never the compile
++  // threads (whose compiles a handler may wait on), outside the
++  // LLVM options lock, each call's state kept for its thunk
++  // (`TakeInstantiated`); an instantiation's error is the compile's.
++  absl::Status InstantiateConcurrently(const HloModule& module);
++
++  // The state `InstantiateConcurrently` made for `instr`, or null.
++  std::unique_ptr<ffi::ExecutionState> TakeInstantiated(
++      const HloInstruction* instr);
++
+   absl::StatusOr<ThunkSequence> EmitGenericCustomCall(
+       const HloCustomCallInstruction* instr);
+ 
+@@ -406,6 +435,12 @@ class ThunkEmitter {
+   }
+   AllocationOverrides allocation_overrides_;
+ 
++  // Each FFI custom call's state `InstantiateConcurrently` made, which its
++  // thunk takes.
++  absl::flat_hash_map<const HloInstruction*,
++                      std::unique_ptr<ffi::ExecutionState>>
++      instantiated_;
++
+   // Stores HloFusionAnalysis objects to ensure they outlive any asynchronous
+   // operations that may hold references to them.
+   std::vector<std::unique_ptr<HloFusionAnalysis>> analysis_garbage_collector_;
+diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc
+index ea643e74..2519b238 100644
+--- a/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc
++++ b/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc
+@@ -35,6 +35,7 @@ limitations under the License.
+ #include "absl/types/span.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Module.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/TargetParser/Triple.h"
+ #include "xla/backends/core/mlir_context_pool.h"
+ #include "xla/backends/cpu/target_machine_options.h"
+@@ -76,6 +77,13 @@ using ::testing::ElementsAre;
+ using ::testing::HasSubstr;
+ using ::testing::IsEmpty;
+ 
++llvm::cl::opt<int>& GetTestLlvmOption() {
++  static llvm::cl::opt<int>* option = new llvm::cl::opt<int>(
++      "xla-thunk-emitter-test-llvm-cl-opt", llvm::cl::init(0),
++      llvm::cl::Hidden);
++  return *option;
++}
++
+ constexpr absl::string_view kScheduledHloWithConstantAndFusion = R"hlo(
+ HloModule test, is_scheduled=true
+ 
+@@ -470,5 +478,72 @@ ENTRY main {
+     EXPECT_THAT(collect_custom_call_targets(results), IsEmpty());
+   }
+ }
++
++TEST_F(CompileModuleToLlvmIrTest,
++       ReleasesLlvmOptionsLockWhileAwaitingCompilePoolFutures) {
++  llvm::cl::opt<int>& test_option = GetTestLlvmOption();
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<VerifiedHloModule> module,
++      ParseAndReturnVerifiedModule(kScheduledHloWithConstantAndFusion));
++  ASSERT_OK_AND_ASSIGN(
++      GpuTopology gpu_topology,
++      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
++                                /*num_hosts_per_partition=*/1,
++                                /*num_devices_per_host=*/1));
++
++  // Acquire LLVMCommandLineOptionsLock with distinct options inside both the
++  // fusion and constants compile tasks on the single-threaded compile pool.
++  // Holding the caller's lock across either Await() deadlocks deterministically.
++  std::atomic<int> fusion_opt = 0;
++  std::atomic<int> constants_opt = 0;
++  auto llvm_compiler =
++      [&](llvm::Module& llvm_module,
++          absl::optional_ref<const GpuKernelSpec> spec,
++          absl::string_view kernel_fingerprint,
++          const se::DeviceDescription& descr,
++          const DebugOptions& opts) -> absl::StatusOr<std::vector<uint8_t>> {
++    llvm_ir::LLVMCommandLineOptionsLock other_options(
++        {"-xla-thunk-emitter-test-llvm-cl-opt=3"});
++    if (llvm_module.empty()) {
++      constants_opt.store(test_option.getValue(), std::memory_order_seq_cst);
++    } else {
++      fusion_opt.store(test_option.getValue(), std::memory_order_seq_cst);
++    }
++    return std::vector<uint8_t>{1};
++  };
++
++  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 1);
++  CubinCustomKernelCompiler kernel_compiler(
++      std::move(llvm_compiler),
++      gpu_topology.gpu_target_config().device_description,
++      module->config().debug_options(), gpu_topology,
++      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
++
++  llvm::LLVMContext llvm_context;
++  GpuAliasInfo alias_info(gpu_topology.gpu_target_config().device_description);
++  BufferValue::SizeFunction buffer_size_bytes_function =
++      [](const BufferValue& buffer_value) {
++        return ShapeUtil::ByteSizeOf(buffer_value.shape(), /*pointer_size=*/8);
++      };
++  llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock(
++      {"-xla-thunk-emitter-test-llvm-cl-opt=2"});
++  ASSERT_EQ(test_option.getValue(), 2);
++  MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
++
++  ASSERT_OK_AND_ASSIGN(
++      CompileModuleResults results,
++      CompileModuleToThunks(
++          module.get(), &llvm_context, nvptx::TargetTriple(),
++          nvptx::DataLayout(), se::cuda::kCudaPlatformId, gpu_topology,
++          &alias_info, std::move(buffer_size_bytes_function), llvm_options_lock,
++          &kernel_compiler, xla::cpu::TargetMachineOptions{},
++          &mlir_context_pool));
++  EXPECT_NE(results.executable, nullptr);
++  EXPECT_EQ(fusion_opt.load(std::memory_order_seq_cst), 3);
++  EXPECT_EQ(constants_opt.load(std::memory_order_seq_cst), 3);
++  EXPECT_TRUE(llvm_options_lock.IsLocked());
++  EXPECT_EQ(test_option.getValue(), 2);
++}
++
+ }  // namespace
+ }  // namespace xla::gpu
+diff --git a/xla/ffi/api/api.h b/xla/ffi/api/api.h
+index 7ee6b47e..5d26a4c2 100644
+--- a/xla/ffi/api/api.h
++++ b/xla/ffi/api/api.h
+@@ -272,6 +272,12 @@ enum class Traits : uint32_t {
+   // Handler bundles that provide a `record` stage implementation are
+   // automatically marked as command-buffer compatible at registration time.
+   kCmdBufferCompatible = XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE,
++
++  // Indicates that calls to the handler's instantiate stage may run
++  // concurrently, with each other and with other handlers'. XLA:GPU then
++  // instantiates them in parallel on its compile threads, outside the LLVM
++  // options lock, before it emits a program's thunks.
++  kInstantiateConcurrently = XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY,
+ };
+ 
+ // Forward declare template defined below.
+diff --git a/xla/ffi/api/c_api.h b/xla/ffi/api/c_api.h
+index 5c78eb94..7dbdedd0 100644
+--- a/xla/ffi/api/c_api.h
++++ b/xla/ffi/api/c_api.h
+@@ -531,6 +531,11 @@ enum XLA_FFI_Handler_TraitsBits {
+   // that calls to FFI handler always launch exactly the same device operations
+   // (can depend on attribute values) that can be captured and then replayed.
+   XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE = 1u << 0,
++
++  // Calls to the handler's instantiate stage may run concurrently, with each
++  // other and with other handlers': XLA:GPU instantiates them in parallel on
++  // its compile threads before it emits a program's thunks.
++  XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY = 1u << 1,
+ };
+ 
+ typedef uint32_t XLA_FFI_Handler_Traits;
+diff --git a/xla/ffi/ffi_registry.h b/xla/ffi/ffi_registry.h
+index 517f6fd9..15fd9da6 100644
+--- a/xla/ffi/ffi_registry.h
++++ b/xla/ffi/ffi_registry.h
+@@ -89,6 +89,9 @@ inline std::vector<Traits> DecodeTraits(XLA_FFI_Handler_Traits traits) {
+   if (traits & XLA_FFI_HANDLER_TRAITS_COMMAND_BUFFER_COMPATIBLE) {
+     result.push_back(Traits::kCmdBufferCompatible);
+   }
++  if (traits & XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY) {
++    result.push_back(Traits::kInstantiateConcurrently);
++  }
+   return result;
+ }
+ 
+@@ -102,6 +105,9 @@ static void AbslStringify(Sink& sink, Traits traits) {
+     case Traits::kCmdBufferCompatible:
+       absl::Format(&sink, "cmd_buffer_compatible");
+       break;
++    case Traits::kInstantiateConcurrently:
++      absl::Format(&sink, "instantiate_concurrently");
++      break;
+   }
+ }
+ 
+diff --git a/xla/service/gpu/BUILD b/xla/service/gpu/BUILD
+index 9b944ebd..8d23a573 100644
+--- a/xla/service/gpu/BUILD
++++ b/xla/service/gpu/BUILD
+@@ -742,3 +742,39 @@ cc_library(
+         "//xla/service:symbol_repository",
+     ],
+ )
++
++xla_test(
++    name = "instantiate_concurrently_test",
++    srcs = ["instantiate_concurrently_test.cc"],
++    # The build hides a shared object's symbols (-fvisibility=hidden), so a test linked against its
++    # libraries' shared objects finds none of their functions.
++    linkstatic = True,
++    backends = ["nvgpu_any"],
++    deps = [
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registration",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
++        "//xla/backends/gpu/runtime:thunk",
++        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
++        "//xla/ffi",
++        "//xla/ffi:ffi_api",
++        "//xla/ffi/api:c_api",
++        "//xla/hlo/ir:hlo",
++        "//xla/service:compiler",
++        "//xla/service:executable",
++        "//xla/service:gpu_topology",
++        "//xla/service:hlo_module_config",
++        "//xla/service/llvm_ir:llvm_command_line_options",
++        "//xla/tsl/lib/core:status_test_util",
++        "//xla/tsl/platform:env",
++        "//xla/tsl/platform:statusor",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_matchers",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings:string_view",
++        "@com_google_absl//absl/synchronization",
++        "@com_google_absl//absl/time",
++        "@com_google_googletest//:gtest_main",
++        "@tsl//tsl/platform:platform_port",
++    ],
++)
+diff --git a/xla/service/gpu/instantiate_concurrently_test.cc b/xla/service/gpu/instantiate_concurrently_test.cc
+new file mode 100644
+index 00000000..0ba4bb40
+--- /dev/null
++++ b/xla/service/gpu/instantiate_concurrently_test.cc
+@@ -0,0 +1,276 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include <atomic>
++#include <memory>
++#include <optional>
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++#include "absl/status/status.h"
++#include "absl/status/status_matchers.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/string_view.h"
++#include "absl/synchronization/notification.h"
++#include "absl/time/clock.h"
++#include "absl/time/time.h"
++#include "tsl/platform/cpu_info.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registration.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
++#include "xla/backends/gpu/runtime/thunk.h"
++#include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
++#include "xla/ffi/api/c_api.h"
++#include "xla/ffi/ffi.h"
++#include "xla/ffi/ffi_api.h"
++#include "xla/hlo/ir/hlo_instructions.h"
++#include "xla/hlo/ir/hlo_module.h"
++#include "xla/service/compiler.h"
++#include "xla/service/executable.h"
++#include "xla/service/gpu_topology.h"
++#include "xla/service/hlo_module_config.h"
++#include "xla/service/llvm_ir/llvm_command_line_options.h"
++#include "xla/tsl/lib/core/status_test_util.h"
++#include "xla/tsl/platform/env.h"
++#include "xla/tsl/platform/statusor.h"
++#include "xla/tsl/platform/threadpool.h"
++
++namespace xla::gpu {
++namespace {
++
++using ::testing::HasSubstr;
++
++// Calls arrived at the instantiate stage of `xla.gpu.instantiate_together`.
++static std::atomic<int> instantiate_together_arrived = 0;
++
++// An instantiate stage that holds until two calls have arrived at it, so calls
++// instantiated one at a time fail; a call whose `fail` is set fails at once.
++XLA_FFI_DEFINE_HANDLER(
++    kInstantiateTogether,
++    [](bool fail) -> absl::Status {
++      if (fail) {
++        return absl::InvalidArgumentError("instantiation refused");
++      }
++      instantiate_together_arrived.fetch_add(1);
++      absl::Time deadline = absl::Now() + absl::Seconds(60);
++      while (instantiate_together_arrived.load() < 2) {
++        if (absl::Now() > deadline) {
++          return absl::DeadlineExceededError("instantiated alone");
++        }
++        absl::SleepFor(absl::Milliseconds(1));
++      }
++      return absl::OkStatus();
++    },
++    ffi::Ffi::BindInstantiate().Attr<bool>("fail"));
++XLA_FFI_DEFINE_HANDLER(kInstantiateTogetherExecute,
++                       []() { return absl::OkStatus(); }, ffi::Ffi::Bind());
++
++// A target whose calls a native handler folds (no CustomCallThunk), which
++// also has an FFI registration opting into concurrent instantiation whose
++// instantiate always fails: dispatch never reaches its FFI handler.
++XLA_GPU_REGISTER_NATIVE_CUSTOM_CALL_HANDLER(
++    "xla.gpu.instantiate_folded",
++    [](const HloCustomCallInstruction&, const NativeCustomCallEmitterContext&)
++        -> absl::StatusOr<ThunkSequence> { return ThunkSequence::Empty(); });
++XLA_FFI_DEFINE_HANDLER(kInstantiateRefused,
++                       []() -> absl::Status {
++                         return absl::InvalidArgumentError(
++                             "instantiated though another emitter claims it");
++                       },
++                       ffi::Ffi::BindInstantiate());
++
++static std::atomic<int> own_options_arrived = 0;
++static absl::Notification* own_options_gate = nullptr;
++
++// An instantiation that compiles with LLVM options of its own, as Mosaic GPU's
++// does: it takes the LLVM options lock with them once the test lets it.
++XLA_FFI_DEFINE_HANDLER(
++    kInstantiateWithOwnLlvmOptions,
++    []() -> absl::Status {
++      own_options_arrived.fetch_add(1);
++      own_options_gate->WaitForNotification();
++      llvm_ir::LLVMCommandLineOptionsLock lock({"-bonus-inst-threshold=3"});
++      return absl::OkStatus();
++    },
++    ffi::Ffi::BindInstantiate());
++
++class InstantiateConcurrentlyTest : public HloPjRtGpuTestBase {
++ protected:
++  void SetUp() override {
++    HloPjRtGpuTestBase::SetUp();
++    XLA_FFI_Handler_Bundle bundle = {
++        /*instantiate=*/kInstantiateTogether,
++        /*prepare=*/nullptr,
++        /*initialize=*/nullptr,
++        /*execute=*/kInstantiateTogetherExecute,
++    };
++    XLA_FFI_Handler_Bundle refused = {
++        /*instantiate=*/kInstantiateRefused,
++        /*prepare=*/nullptr,
++        /*initialize=*/nullptr,
++        /*execute=*/kInstantiateTogetherExecute,
++    };
++    XLA_FFI_Handler_Bundle own_options = {
++        /*instantiate=*/kInstantiateWithOwnLlvmOptions,
++        /*prepare=*/nullptr,
++        /*initialize=*/nullptr,
++        /*execute=*/kInstantiateTogetherExecute,
++    };
++    for (absl::string_view platform : {"CUDA", "ROCM"}) {
++      xla::ffi::Ffi::RegisterStaticHandler(
++          ffi::GetXlaFfiApi(), "xla.gpu.instantiate_together", platform,
++          bundle, XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY);
++      xla::ffi::Ffi::RegisterStaticHandler(
++          ffi::GetXlaFfiApi(), "xla.gpu.instantiate_folded", platform, refused,
++          XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY);
++      xla::ffi::Ffi::RegisterStaticHandler(
++          ffi::GetXlaFfiApi(), "xla.gpu.instantiate_with_own_llvm_options",
++          platform, own_options,
++          XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY);
++    }
++    instantiate_together_arrived = 0;
++    own_options_arrived = 0;
++  }
++
++  // `hlo_text` compiled on two compile threads of its own, or on the shared
++  // `compile_threads` where given, as a client's compiles share its pool (no
++  // parallelism forced, which would make them the compile's own).
++  absl::StatusOr<std::unique_ptr<Executable>> Compiled(
++      absl::string_view hlo_text,
++      tsl::thread::ThreadPool* compile_threads = nullptr) {
++    HloModuleConfig config = GetModuleConfigForTest();
++    config.mutable_debug_options().set_xla_gpu_force_compilation_parallelism(
++        compile_threads == nullptr ? 2 : 0);
++    TF_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
++                        ParseAndReturnVerifiedModule(hlo_text, config));
++    Compiler::CompileOptions compile_options;
++    compile_options.gpu_topology = GetSingleDeviceGpuTopology(
++        /*platform_version=*/"", gpu_target_config());
++    compile_options.thread_pool = compile_threads;
++    return compiler()->RunBackend(std::move(module), /*executor=*/nullptr,
++                                  compile_options);
++  }
++};
++
++TEST_F(InstantiateConcurrentlyTest,
++       HandlersInstantiatingConcurrentlyAreInstantiatedTogether) {
++  TF_ASSERT_OK(Compiled(R"(
++    HloModule m
++    ENTRY main {
++      p0 = f32[8] parameter(0)
++      p1 = f32[8] parameter(1)
++      a = f32[8] custom-call(p0), custom_call_target="xla.gpu.instantiate_together",
++        api_version=API_VERSION_TYPED_FFI, backend_config="{fail = false}"
++      b = f32[8] custom-call(p1), custom_call_target="xla.gpu.instantiate_together",
++        api_version=API_VERSION_TYPED_FFI, backend_config="{fail = false}"
++      ROOT t = (f32[8], f32[8]) tuple(a, b)
++    })").status());
++  EXPECT_EQ(instantiate_together_arrived.load(), 2);
++}
++
++TEST_F(InstantiateConcurrentlyTest,
++       AConcurrentInstantiationsErrorIsTheCompiles) {
++  EXPECT_THAT(Compiled(R"(
++    HloModule m
++    ENTRY main {
++      p0 = f32[8] parameter(0)
++      ROOT a = f32[8] custom-call(p0), custom_call_target="xla.gpu.instantiate_together",
++        api_version=API_VERSION_TYPED_FFI, backend_config="{fail = true}"
++    })").status(),
++              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
++                                     HasSubstr("instantiation refused")));
++}
++
++
++TEST_F(InstantiateConcurrentlyTest,
++       ACallAnotherEmitterClaimsIsNeverInstantiated) {
++  // The scan follows the emitter's dispatch: a call a native handler folds
++  // consumes no instantiated state, so its registration's failing
++  // instantiate is never asked and the compile succeeds.
++  TF_ASSERT_OK(Compiled(R"(
++    HloModule m
++
++    ENTRY e {
++      p0 = f32[8] parameter(0)
++      ROOT a = f32[8] custom-call(p0), custom_call_target="xla.gpu.instantiate_folded",
++        api_version=API_VERSION_TYPED_FFI
++    })")
++                   .status());
++}
++
++// Another compile of the process holds the LLVM options lock with options of its
++// own while it waits for a kernel on the compile threads it shares with this
++// one (a client's pool). This compile's instantiations, waiting for the lock
++// with theirs, leave those threads free, so that kernel compiles, the lock is
++// released and they instantiate; on the compile threads they held both, and
++// every compile of the process waited on another.
++TEST_F(InstantiateConcurrentlyTest,
++       InstantiationsWaitingOnTheLlvmOptionsLockLeaveTheCompileThreadsFree) {
++  if (tsl::port::MaxParallelism() < 2) {
++    // The emitting thread and an instantiation pool of one hold two of the
++    // three calls at the gate, never all three.
++    GTEST_SKIP() << "the instantiation pool holds one thread";
++  }
++  tsl::thread::ThreadPool compile_threads(tsl::Env::Default(), "compile", 2);
++  absl::Notification gate;
++  own_options_gate = &gate;
++  std::optional<absl::StatusOr<std::unique_ptr<Executable>>> compiled;
++  std::unique_ptr<tsl::Thread> compiling(tsl::Env::Default()->StartThread(
++      tsl::ThreadOptions(), "compiling", [&] {
++        compiled = Compiled(R"(
++          HloModule m
++          ENTRY main {
++            p0 = f32[8] parameter(0)
++            p1 = f32[8] parameter(1)
++            p2 = f32[8] parameter(2)
++            a = f32[8] custom-call(p0),
++              custom_call_target="xla.gpu.instantiate_with_own_llvm_options",
++              api_version=API_VERSION_TYPED_FFI
++            b = f32[8] custom-call(p1),
++              custom_call_target="xla.gpu.instantiate_with_own_llvm_options",
++              api_version=API_VERSION_TYPED_FFI
++            c = f32[8] custom-call(p2),
++              custom_call_target="xla.gpu.instantiate_with_own_llvm_options",
++              api_version=API_VERSION_TYPED_FFI
++            ROOT t = (f32[8], f32[8], f32[8]) tuple(a, b, c)
++          })",
++                            &compile_threads);
++      }));
++  // Three calls of their own operands (no common subexpression joins them),
++  // each waiting at the gate until all three have arrived.
++  absl::Time deadline = absl::Now() + absl::Seconds(60);
++  while (own_options_arrived.load() < 3 && absl::Now() < deadline) {
++    absl::SleepFor(absl::Milliseconds(1));
++  }
++  EXPECT_EQ(own_options_arrived.load(), 3);
++  absl::Notification kernel_compiled;
++  {
++    // The other compile: the lock held with its options while its kernel
++    // compiles on the shared compile threads.
++    llvm_ir::LLVMCommandLineOptionsLock other_compile(
++        {"-bonus-inst-threshold=2"});
++    gate.Notify();
++    compile_threads.Schedule([&] { kernel_compiled.Notify(); });
++    EXPECT_TRUE(
++        kernel_compiled.WaitForNotificationWithTimeout(absl::Seconds(30)));
++  }
++  kernel_compiled.WaitForNotification();
++  compiling.reset();
++  ASSERT_TRUE(compiled.has_value());
++  TF_EXPECT_OK(compiled->status());
++}
++
++}  // namespace
++}  // namespace xla::gpu
