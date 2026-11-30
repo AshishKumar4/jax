@@ -10,7 +10,7 @@ index d2f9fc297d3..182c528c413 100644
          "@com_google_protobuf//:protobuf",
          "@llvm-project//llvm:AsmParser",
          "@llvm-project//llvm:Core",
-@@ -556,6 +557,32 @@ xla_test(
+@@ -556,6 +557,33 @@ xla_test(
      ],
  )
  
@@ -24,6 +24,7 @@ index d2f9fc297d3..182c528c413 100644
 +    deps = [
 +        "//xla:literal",
 +        "//xla:literal_util",
++        "//xla/backends/gpu/runtime:gpu_executable",
 +        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
 +        "//xla/hlo/ir:hlo",
 +        "//xla/pjrt:compiled_memory_stats",
@@ -197,7 +198,7 @@ new file mode 100644
 index 00000000000..3f1ef963090
 --- /dev/null
 +++ b/xla/backends/gpu/gpu_compiler_memory_limit_test.cc
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,223 @@
 +/* Copyright 2026 The OpenXLA Authors.
 +
 +Licensed under the Apache License, Version 2.0 (the "License");
@@ -225,6 +226,7 @@ index 00000000000..3f1ef963090
 +#include "absl/status/status.h"
 +#include "absl/status/statusor.h"
 +#include "absl/strings/string_view.h"
++#include "xla/backends/gpu/runtime/gpu_executable.h"
 +#include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 +#include "xla/hlo/ir/hlo_module.h"
 +#include "xla/literal.h"

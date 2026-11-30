@@ -16,7 +16,17 @@ diff --git a/xla/service/cpu/BUILD b/xla/service/cpu/BUILD
 index 6a7b4ff8968..061edda7b76 100644
 --- a/xla/service/cpu/BUILD
 +++ b/xla/service/cpu/BUILD
-@@ -448,8 +448,10 @@ xla_test(
+@@ -439,6 +439,9 @@ xla_test(
+         "cpu",
+     ],
+     test_cpu_fast_compile = True,
++    # The build hides a shared object's symbols (-fvisibility=hidden), so a test linked against its
++    # libraries' shared objects finds none of their functions.
++    linkstatic = True,
+     deps = [
+         ":cpu_compiler",
+         "//xla/hlo/ir:hlo",
+@@ -448,8 +451,10 @@ xla_test(
          "//xla/service:hlo_module_config",
          "//xla/tests:hlo_pjrt_test_base",
          "//xla/tests:xla_internal_test_main",
