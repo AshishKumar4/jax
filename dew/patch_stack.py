@@ -419,27 +419,28 @@ def unindexed(pins: dict[str, set[str]], pages: dict[str, str]) -> list[str]:
     return sorted(pin.partition("==")[2] for pin in pins if pin.startswith("jax==")) if missing else []
 
 
-def released(release: str) -> int:
-    """0 where upstream has released `release` (jax-ml/jax holds its tag, or PyPI a jax of it), 1 where both prove it
-    has not (git's exit 2 for no such ref, PyPI's 404), and 2 where either cannot be read: a failed lookup proves
-    nothing, and a build on a commit is waived its release's own wheel only on proof (review: a lookup's failure read
-    as an absent release would let a base build shadow a released stock one)."""
+def released(release: str) -> str:
+    """`released` where upstream has released `release` (jax-ml/jax holds its tag, or PyPI a jax of it),
+    `unreleased` where both prove it has not (git's exit 2 for no such ref, PyPI's 404), and `unknown` where
+    either cannot be read: a failed lookup proves nothing, and a build on a commit is waived its release's own wheel
+    on proof alone (review: a lookup's failure read as an absent release would let a base build shadow a released
+    stock one). Its caller reads the word, never an exit status, which an uncaught error shares."""
     import urllib.error
     import urllib.request
 
     tag = subprocess.run(["git", "ls-remote", "--exit-code", "--tags", UPSTREAM, f"refs/tags/jax-v{release}"],
                          capture_output=True, text=True, check=False)
     if tag.returncode == 0:
-        return 0
+        return "released"
     try:
         with urllib.request.urlopen(f"https://pypi.org/pypi/jax/{release}/json", timeout=60):
-            return 0
+            return "released"
     except urllib.error.HTTPError as answered:
         if answered.code != 404:
-            return 2
-    except (urllib.error.URLError, OSError):
-        return 2
-    return 1 if tag.returncode == 2 else 2
+            return "unknown"
+    except Exception:  # noqa: BLE001 - any failure to read PyPI proves nothing
+        return "unknown"
+    return "unreleased" if tag.returncode == 2 else "unknown"
 
 
 def indexable(pins: dict[str, set[str]], wheels: list[Path], version: str) -> list[Path]:
@@ -560,8 +561,9 @@ def main() -> int:
                           help="each build version built on an upstream commit, and the commit")
     indexing.add_argument("--unreleased", nargs="*", default=[], metavar="RELEASE",
                           help="the releases upstream has proven unreleased (`released`)")
-    commands.add_parser("released", help="exit 0 where upstream has released RELEASE (its tag or PyPI's jax), "
-                        "1 where both prove it has not, 2 where either cannot be read").add_argument("release")
+    commands.add_parser("released", help="say `released` where upstream has released RELEASE (its tag or PyPI's "
+                        "jax), `unreleased` where both prove it has not, `unknown` where either cannot be read"
+                        ).add_argument("release")
     pinning = commands.add_parser("pinned", help="what Dew's locks pin of the staged projects, for `indexable`")
     pinning.add_argument("locks", type=Path, nargs="+")
     missing = commands.add_parser("unindexed", help="the jax versions main pins whose release the index lacks")
@@ -622,7 +624,8 @@ def main() -> int:
               dict(pair.split("=", 1) for pair in args.bases), set(args.unreleased))
         return 0
     if args.command == "released":
-        return released(args.release)
+        print(released(args.release))
+        return 0
     return rebase(args.old, args.new)
 
 
