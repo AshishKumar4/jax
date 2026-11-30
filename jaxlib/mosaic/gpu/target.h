@@ -23,8 +23,8 @@ limitations under the License.
 
 namespace mosaic::gpu {
 
-// Mirrors `--xla_gpu_cuda_data_dir`'s default value.
-constexpr std::string_view kDefaultCudaDataDir = "./cuda_sdk_lib";
+// The toolkit selected by JAX, or XLA's default for callers outside Python.
+std::string CudaDataDir();
 
 absl::StatusOr<std::string> GetSmVersion(int major, int minor);
 absl::StatusOr<int> GetLatestLlvmPtxIsaVersion();
