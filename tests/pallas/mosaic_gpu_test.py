@@ -217,9 +217,14 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
   before it (`unsafe_no_auto_barrier`), the kernel's other barriers kept."""
 
   def _warpgroup_barriers(self, **copy_kwargs):
+    # Lane lowering, where Pallas inserts the barrier (Warpgroup lowering emits
+    # none of its own before a copy).
     @_kernel(
         out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
         scratch_types=[plgpu.SMEM((256,), jnp.float32)],
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Lane
+        ),
     )
     def kernel(x_ref, o_ref, scratch_ref):
       plgpu.copy_gmem_to_smem(
