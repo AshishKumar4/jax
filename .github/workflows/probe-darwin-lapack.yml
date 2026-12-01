@@ -75,7 +75,7 @@ jobs:
         working-directory: jax
         run: |
           mkdir -p dew_probe
-          printf 'cc_binary(\n    name = "solve",\n    srcs = ["solve.c"],\n    deps = ["@lapack//:lapack"],\n)\n' > dew_probe/BUILD
+          printf 'load("@rules_cc//cc:cc_binary.bzl", "cc_binary")\n\ncc_binary(\n    name = "solve",\n    srcs = ["solve.c"],\n    deps = ["@lapack//:lapack"],\n)\n' > dew_probe/BUILD
           cat > dew_probe/solve.c <<'C'
           #include <math.h>
           #include <stdio.h>
