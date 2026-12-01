@@ -52,11 +52,30 @@ index 0000000..702a662
 +   ynn_node* producer = analysis.producer_of(node.inputs[0]);
 +   if (!producer) return false;
 +   if (const auto* unary =
+diff --git a/xla/backends/cpu/tests/BUILD b/xla/backends/cpu/tests/BUILD
+--- a/xla/backends/cpu/tests/BUILD
++++ b/xla/backends/cpu/tests/BUILD
+@@ -54,12 +54,16 @@ xla_test(
+         "//xla:error_spec",
+         "//xla:literal",
+         "//xla:literal_util",
++        "//xla:shape_util",
++        "//xla:types",
+         "//xla:xla_data_proto_cc",
+         "//xla/hlo/ir:hlo",
++        "//xla/service:hlo_module_config",
+         "//xla/tests:hlo_interpreter_reference_mixin",
+         "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
+         "//xla/tests:hlo_pjrt_test_base",
+         "//xla/tests:hlo_test_base",
++        "//xla/tsl/lib/core:status_test_util",
+         "//xla/tsl/platform:statusor",
+         "//xla/tsl/platform:test",
+         "@com_google_absl//absl/base:no_destructor",
 diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/ynn_fusion_test.cc
-index 3dd69d2..b0c4a46 100644
 --- a/xla/backends/cpu/tests/ynn_fusion_test.cc
 +++ b/xla/backends/cpu/tests/ynn_fusion_test.cc
-@@ -36,6 +36,9 @@ limitations under the License.
+@@ -36,14 +36,28 @@ limitations under the License.
  #include "xla/hlo/ir/hlo_opcode.h"
  #include "xla/literal.h"
  #include "xla/literal_util.h"
@@ -66,7 +85,26 @@ index 3dd69d2..b0c4a46 100644
  #include "xla/tests/hlo_interpreter_reference_mixin.h"
  #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
  #include "xla/tests/hlo_pjrt_test_base.h"
-@@ -69,6 +72,54 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
+ #include "xla/tests/hlo_test_base.h"
++#include "xla/tsl/lib/core/status_test_util.h"
+ #include "xla/tsl/platform/statusor.h"
+ #include "xla/tsl/platform/test.h"
+ #include "xla/xla_data.pb.h"
+ 
++// XLA's own googletest carries ASSERT_OK and ASSERT_OK_AND_ASSIGN (its
++// third_party patch); a build that takes googletest unpatched (JAX's) has
++// tsl's of the same meaning.
++#ifndef ASSERT_OK_AND_ASSIGN
++#define ASSERT_OK_AND_ASSIGN TF_ASSERT_OK_AND_ASSIGN
++#endif
++#ifndef ASSERT_OK
++#define ASSERT_OK TF_ASSERT_OK
++#endif
++
+ namespace xla::cpu {
+ namespace {
+ 
+@@ -69,6 +83,54 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
    EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
  }
  
