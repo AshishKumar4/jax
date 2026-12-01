@@ -27,31 +27,58 @@ index a294ffb..beb3dae 100644
          urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip"),
 diff --git a/third_party/xnnpack/ynn_strict_bf16_widening.patch b/third_party/xnnpack/ynn_strict_bf16_widening.patch
 new file mode 100644
-index 0000000..702a662
+index 0000000..c71860b
 --- /dev/null
 +++ b/third_party/xnnpack/ynn_strict_bf16_widening.patch
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,48 @@
 +diff --git a/ynnpack/subgraph/fusion.cc b/ynnpack/subgraph/fusion.cc
 +--- a/ynnpack/subgraph/fusion.cc
 ++++ b/ynnpack/subgraph/fusion.cc
-+@@ -527,6 +527,17 @@ bool rewrite_convert_elementwise(ynn_subgraph& subgraph, ynn_node& node,
++@@ -70,6 +70,21 @@ bool is_elidable_convert(const ynn_subgraph& subgraph, const ynn_node& node) {
++          (output.flags & YNN_VALUE_FLAG_NO_EXCESS_PRECISION) == 0;
++ }
++ 
+++// Returns true if a rewrite that makes a convert's producer write the
+++// convert's output type instead would skip a rounding the program states: the
+++// producer stores a narrower float (bf16 or fp16, `stored`) that the convert
+++// widens to fp32, with excess precision off for the graph or the stored value.
+++// The convert itself is lossless, but the producer's store is not; a rewrite
+++// that changes a producer's output type asks this, unlike a consumer reading
+++// through a lossless convert (is_elidable_convert).
+++bool skips_stated_rounding(const ynn_subgraph& subgraph,
+++                           const ynn_value& stored, const ynn_value& output) {
+++  return (stored.type == ynn_type_bf16 || stored.type == ynn_type_fp16) &&
+++         output.type == ynn_type_fp32 &&
+++         ((subgraph.flags & YNN_FLAG_NO_EXCESS_PRECISION) != 0 ||
+++          (stored.flags & YNN_VALUE_FLAG_NO_EXCESS_PRECISION) != 0);
+++}
+++
++ bool is_square_node(const ynn_node& node) {
++   if (is_unary_node(node, ynn_unary_square)) {
++     return true;
++@@ -527,6 +542,11 @@ bool rewrite_convert_elementwise(ynn_subgraph& subgraph, ynn_node& node,
 +                                  subgraph_analysis& analysis) {
 +   if (!is_unary_node(node, ynn_unary_convert)) return false;
 + 
-++  const ynn_value& intermediate = subgraph.value(node.inputs[0]);
-++  const ynn_value& output = subgraph.value(node.outputs[0]);
-++  // We are changing the producer's output type, not just removing a
-++  // consumer-side conversion. Widening a bf16 producer can bypass the
-++  // rounding in its store even though the convert itself is lossless.
-++  if (intermediate.type == ynn_type_bf16 && output.type == ynn_type_fp32 &&
-++      ((subgraph.flags & YNN_FLAG_NO_EXCESS_PRECISION) != 0 ||
-++       (intermediate.flags & YNN_VALUE_FLAG_NO_EXCESS_PRECISION) != 0)) {
+++  if (skips_stated_rounding(subgraph, subgraph.value(node.inputs[0]),
+++                            subgraph.value(node.outputs[0]))) {
 ++    return false;
 ++  }
 ++
 +   ynn_node* producer = analysis.producer_of(node.inputs[0]);
 +   if (!producer) return false;
 +   if (const auto* unary =
++@@ -1482,6 +1502,10 @@ bool rewrite_dequantize_dot_convert(ynn_subgraph& subgraph, ynn_node& node,
++   }
++ 
++   const ynn_value& output = subgraph.value(node.outputs[0]);
+++  if (skips_stated_rounding(subgraph, subgraph.value(dequantize_dot_output_id),
+++                            output)) {
+++    return false;
+++  }
++ 
++   // Check if we have a dequantize_dot kernel for the target type.
++   dequantize_dot_kernel_fn kernel = get_dequantize_dot_kernel(output.type);
 diff --git a/xla/backends/cpu/tests/BUILD b/xla/backends/cpu/tests/BUILD
 --- a/xla/backends/cpu/tests/BUILD
 +++ b/xla/backends/cpu/tests/BUILD
@@ -104,7 +131,7 @@ diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/
  namespace xla::cpu {
  namespace {
  
-@@ -69,6 +83,54 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
+@@ -69,6 +83,98 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
    EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
  }
  
@@ -154,6 +181,50 @@ diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/
 +  b.PopulateWithValue(bfloat16(1.0078125f));
 +  ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&a, &b}));
 +  EXPECT_EQ(result.Get<float>({}), 5152.0f);
++}
++
++TEST_F(YnnFusionStrictPrecisionTest, F16RoundingHeldWithoutExcessPrecision) {
++  // The fp16 case of the bf16 one above: (1 + 2^-10)^2 = 1 + 2^-9 + 2^-20,
++  // whose fp16 is 1 + 2^-9; 4096 of them sum to 4104 exactly, and to more
++  // where a rewrite widens the fp16 producer (YNNPACK's skips_stated_rounding).
++  // Where XLA's fusion never reaches that rewrite for fp16, both pass.
++  constexpr absl::string_view kHlo = R"hlo(
++    HloModule strict_f16_round_trip
++
++    add {
++      lhs = f32[] parameter(0)
++      rhs = f32[] parameter(1)
++      ROOT sum = f32[] add(lhs, rhs)
++    }
++
++    fused {
++      a = f16[64,64] parameter(0)
++      b = f16[64,64] parameter(1)
++      a32 = f32[64,64] convert(a)
++      b32 = f32[64,64] convert(b)
++      product = f32[64,64] multiply(a32, b32)
++      narrow = f16[64,64] convert(product)
++      wide = f32[64,64] convert(narrow)
++      zero = f32[] constant(0)
++      ROOT sum = f32[] reduce(wide, zero), dimensions={0,1}, to_apply=add
++    }
++
++    ENTRY main {
++      a = f16[64,64] parameter(0)
++      b = f16[64,64] parameter(1)
++      ROOT fusion = f32[] fusion(a, b), kind=kCustom, calls=fused,
++        backend_config={"fusion_config":{"kind":"__ynn_fusion"}}
++    }
++  )hlo";
++  HloModuleConfig config = GetModuleConfigForTest();
++  config.mutable_debug_options().set_xla_allow_excess_precision(false);
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo, config));
++  Literal a(ShapeUtil::MakeShape(F16, {64, 64}));
++  Literal b(ShapeUtil::MakeShape(F16, {64, 64}));
++  a.PopulateWithValue(Eigen::half(1.0009765625f));
++  b.PopulateWithValue(Eigen::half(1.0009765625f));
++  ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&a, &b}));
++  EXPECT_EQ(result.Get<float>({}), 4104.0f);
 +}
 +
  struct YnnFusionTestParams {
