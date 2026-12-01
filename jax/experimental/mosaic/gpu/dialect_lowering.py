@@ -1244,7 +1244,7 @@ def _mgpu_async_load_op_lowering_rule(
   # flatten -> async_copy -> unflatted here, as long as flattened size is a
   # multiple of 16.
 
-  if _auto_barrier_before(ctx, load_op):
+  if _auto_barrier_for(ctx, load_op) and not _warpgroup_synced_before(load_op):
     utils.warpgroup_barrier()  # Make sure the writes have completed.
 
   # TODO(dasenov): Add support for the remaining op properties.
@@ -1288,7 +1288,7 @@ if hasattr(mgpu, "AsyncLoadIm2colOp"):
     if load_op.predicate is not None:
       predicate = arith.andi(predicate, load_op.predicate)
 
-    if _auto_barrier_before(ctx, load_op):
+    if _auto_barrier_for(ctx, load_op):
       utils.warpgroup_barrier()  # Make sure the reads have completed.
 
     index = ir.IndexType.get()
@@ -1374,16 +1374,14 @@ destination before it, so its lowering inserts no warpgroup barrier before it
 copy's kept."""
 
 
-def _auto_barrier_before(ctx: LoweringContext, op: ir.OpView) -> bool:
-  """Whether `op`'s lowering inserts a warpgroup barrier before it: auto
-  barriers on, warpgroup semantics, its caller not opting out of it
-  (`UNSAFE_NO_AUTO_BARRIER`), and none already preceding it
-  (`_warpgroup_synced_before`)."""
+def _auto_barrier_for(ctx: LoweringContext, op: ir.OpView) -> bool:
+  """Whether an async load `op` takes the warpgroup barrier auto barriers put
+  before it: auto barriers on, warpgroup semantics, and its caller not opting
+  out of it (`UNSAFE_NO_AUTO_BARRIER`). Its lowering may elide it further."""
   return (
       ctx.auto_barriers
       and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP
       and UNSAFE_NO_AUTO_BARRIER not in op.attributes
-      and not _warpgroup_synced_before(op)
   )
 
 
