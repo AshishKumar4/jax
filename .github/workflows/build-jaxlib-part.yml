@@ -1,0 +1,212 @@
+# One part of build-jaxlib.yml's build of the fork's jaxlib on a GitHub-hosted macOS or Windows runner: an earlier
+# part's wheels and Bazel disk cache restored, each Python's wheel in `pythons` not yet built is built, by jax's own
+# configuration of the machine (measure-jaxlib.yml's: macOS clang_local; Windows clang-cl from LLVM 21.1.8 on the
+# runner's MSVC and SDK) and JAX's public read-only cache, until the part's deadline; then the wheels, and where any
+# is left the disk cache, kept for the next part. A cold build on a hosted runner's few cores outlasts one job's six
+# hours (measure-jaxlib.yml: Windows, one Python, 20,710 s), and no part repeats an action an earlier one finished.
+# No secret reaches the job (Dew's remote cache is off while ledger row 6204 holds its token as leaked).
+name: build jaxlib part
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      pythons:
+        type: string
+        required: true
+      part:
+        type: number
+        required: true
+    outputs:
+      done:
+        description: "true where every Python's wheel is built"
+        value: ${{ jobs.build.outputs.done }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    env:
+      REF: ${{ inputs.ref }}
+      VERSION: ${{ inputs.version }}
+      RUNNER: ${{ inputs.runner }}
+      PYTHONS: ${{ inputs.pythons }}
+      PART: ${{ inputs.part }}
+    steps:
+      - name: The inputs are of their forms
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+\.post[0-9]+$ ]] || { echo "::error::version"; exit 1; }
+          [[ "$RUNNER" =~ ^(macos-1[5-9]|windows-2025|windows-latest)$ ]] || { echo "::error::runner"; exit 1; }
+          [[ "$PYTHONS" =~ ^(3\.1[0-9])( 3\.1[0-9])*$ ]] || { echo "::error::pythons"; exit 1; }
+          [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
+      - name: Where the wheels and the disk cache are
+        # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml).
+        run: |
+          case "$RUNNER_OS" in
+            Windows) printf 'DISK=C:/d\nDIST=C:/w\n' >> "$GITHUB_ENV" ;;
+            *) printf 'DISK=%s/disk\nDIST=%s/dist\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV" ;;
+          esac
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        if: inputs.part > 1
+        # An earlier part its deadline cut within its first Python's build kept no wheel.
+        continue-on-error: true
+        with:
+          name: jaxlib-${{ inputs.runner }}-${{ inputs.part - 1 }}
+          path: ${{ env.DIST }}
+      - uses: actions/download-artifact@v4
+        if: inputs.part > 1
+        continue-on-error: true
+        with:
+          name: disk-${{ inputs.runner }}-${{ inputs.part - 1 }}
+          path: ${{ env.DISK }}
+      - name: Build
+        id: build
+        run: |
+          case "$RUNNER_OS" in
+            macOS) config=(--bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0)
+                   base="$RUNNER_TEMP/base" ;;
+            # measure-jaxlib.yml's (44232626590, the fork's jaxlib built in 20,710 s): ci_windows_amd64's clang-cl
+            # names the paths of Google's image, none of which this runner holds; win_clang's toolchain is Bazel's
+            # own from the runner's MSVC and the LLVM build.py compiles with (BAZEL_LLVM), COMPILER_MSVC stated as
+            # Google's toolchains state it, and LLVM 21, whose builtin _m_prefetchw the runner's SDK needs.
+            Windows) config=(--bazel_options=--config=clang_local --bazel_options=--compiler=clang-cl
+                             --bazel_options=--extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
+                             --bazel_options=--extra_execution_platforms=//jax/tools/toolchains:x64_windows-clang-cl
+                             --bazel_options=--copt=-Werror=mismatched-tags
+                             --bazel_options=--copt=-DCOMPILER_MSVC --bazel_options=--host_copt=-DCOMPILER_MSVC
+                             --bazel_options=--linkopt=/FORCE:MULTIPLE --bazel_options=--host_linkopt=/FORCE:MULTIPLE
+                             "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security")
+                     choco install llvm --version=21.1.8 --allow-downgrade -y --no-progress > "$RUNNER_TEMP/llvm.log"
+                     llvm=$(clang --version)
+                     [[ $llvm == *"clang version 21.1.8"* ]] || { echo "::error::clang is not LLVM 21.1.8"; exit 1; }
+                     BAZEL_LLVM=$(cygpath -w "$(dirname "$(dirname "$(command -v clang)")")")
+                     export BAZEL_LLVM
+                     base="C:/b" ;;
+            *) echo "a runner of macOS or Windows" >&2; exit 2 ;;
+          esac
+          mkdir -p "$DIST" "$DISK"
+          # The wheel's version the release's, as dew/build_plugin.sh names it: its suffix past jax's _version given
+          # to Bazel and the wheel builder alike, the tree's _release_version unset.
+          suffix=$(python - "$VERSION" <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path("jax/version.py")
+          text = path.read_text()
+          base = re.search(r'^_version = "(.*)"$', text, re.M).group(1)
+          version = sys.argv[1]
+          assert version.startswith(base) and version != base, f"{version} is not {base} with a suffix"
+          text, count = re.subn(r"^_release_version: str \| None = .*$", "_release_version: str | None = None",
+                                text, count=1, flags=re.M)
+          assert count == 1, "jax/version.py states no _release_version"
+          path.write_text(text)
+          print(version[len(base):])
+          PY
+          )
+          # Each Python's wheel in turn until 300 minutes from now, so the part's wheels and disk cache are kept
+          # within its job's 355; a build its deadline cuts is interrupted (its process tree's, Bazel's client
+          # with it) and its server shut down, every action it finished in the disk cache.
+          python - "$base" "$suffix" "${config[@]}" <<'PY'
+          import glob, os, signal, subprocess, sys, time
+          base, suffix, config = sys.argv[1], sys.argv[2], sys.argv[3:]
+          deadline = time.time() + 300 * 60
+          windows = os.name == "nt"
+          dist, disk, version = os.environ["DIST"], os.environ["DISK"], os.environ["VERSION"]
+          done = True
+          for python in os.environ["PYTHONS"].split():
+              tag = "cp" + python.replace(".", "")
+              if glob.glob(f"{dist}/jaxlib-{version}-{tag}-{tag}-*.whl"):
+                  continue
+              left = deadline - time.time()
+              if left < 600:
+                  done = False
+                  break
+              started = time.time()
+              with open(os.path.join(os.environ["RUNNER_TEMP"], f"build-{python}.log"), "w") as log:
+                  process = subprocess.Popen(
+                      [sys.executable, "build/build.py", "build", "--wheels=jaxlib", f"--python_version={python}",
+                       *config, "--bazel_options=--config=public_cache", f"--bazel_options=--disk_cache={disk}",
+                       "--bazel_options=--repo_env=ML_WHEEL_TYPE=release",
+                       f"--bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX={suffix}",
+                       f"--bazel_startup_options=--output_base={base}", f"--output_path={dist}"],
+                      stdout=log, stderr=subprocess.STDOUT,
+                      creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
+                      start_new_session=not windows)
+                  try:
+                      code = process.wait(timeout=left)
+                  except subprocess.TimeoutExpired:
+                      if windows:
+                          subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False)
+                      else:
+                          os.killpg(process.pid, signal.SIGINT)
+                          try:
+                              process.wait(timeout=600)
+                          except subprocess.TimeoutExpired:
+                              os.killpg(process.pid, signal.SIGKILL)
+                      process.wait()
+                      code = "deadline"
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(f"| {os.environ['RUNNER']} | part {os.environ['PART']} | cp{python} | "
+                                f"{time.time() - started:.0f} s | exit {code} |\n")
+              # Bazel's summary and errors alone, never its option or target echoes.
+              with open(os.path.join(os.environ["RUNNER_TEMP"], f"build-{python}.log"), errors="replace") as log:
+                  said = [line for line in log if line.startswith(("ERROR: ", "INFO: Elapsed", "INFO: Build completed"))
+                          or " processes: " in line]
+              print("".join(said[-30:]))
+              if code == "deadline":
+                  done = False
+                  break
+              if code != 0:
+                  # A build that failed fails the part: no later part runs it again.
+                  sys.exit(f"cp{python}: the build exited {code}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"done={'true' if done else 'false'}\n")
+          PY
+          # Bazel's server stopped, so the disk cache is still as the next part reads it.
+          bazel --output_base="$base" shutdown || true
+          ls -la "$DIST"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jaxlib-${{ inputs.runner }}-${{ inputs.part }}
+          path: ${{ env.DIST }}/*.whl
+          retention-days: 3
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.build.outputs.done == 'false'
+        with:
+          name: disk-${{ inputs.runner }}-${{ inputs.part }}
+          path: ${{ env.DISK }}
+          compression-level: 1
+          retention-days: 3
+          include-hidden-files: true
+      - uses: actions/upload-artifact@v4
+        # A failed build's log, for its cause: the job holds no secret, so its log may leave the runner.
+        if: failure()
+        with:
+          name: log-${{ inputs.runner }}-${{ inputs.part }}
+          path: ${{ runner.temp }}/build-*.log
+          retention-days: 7
