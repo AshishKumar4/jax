@@ -7,15 +7,23 @@
 name: bootstrap darwin flang
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tree:
+        description: "resume: the artifact ID of a build tree an earlier run kept (its flang-tree-N); empty, from source"
+        default: ""
+      tree_run:
+        description: "resume: the run that tree is of"
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   part1:
     uses: ./.github/workflows/bootstrap-darwin-flang-part.yml
-    with: {part: 1}
+    with: {part: 1, tree: "${{ inputs.tree }}", tree_run: "${{ inputs.tree_run }}"}
   part2:
     needs: part1
     if: needs.part1.outputs.done == 'false'
