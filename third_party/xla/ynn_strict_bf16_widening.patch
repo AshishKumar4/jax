@@ -1,0 +1,123 @@
+diff --git a/third_party/xnnpack/BUILD b/third_party/xnnpack/BUILD
+index f68df4c..a83678e 100644
+--- a/third_party/xnnpack/BUILD
++++ b/third_party/xnnpack/BUILD
+@@ -2,5 +2,6 @@ licenses(["notice"])
+ 
+ exports_files([
+     "cl_clang.patch",
++    "ynn_strict_bf16_widening.patch",
+     "ynn_unary_strided.patch",
+ ])
+diff --git a/third_party/xnnpack/workspace.bzl b/third_party/xnnpack/workspace.bzl
+index a294ffb..beb3dae 100644
+--- a/third_party/xnnpack/workspace.bzl
++++ b/third_party/xnnpack/workspace.bzl
+@@ -21,7 +21,10 @@ def repo():
+     # LINT.IfChange
+     tf_http_archive(
+         name = "XNNPACK",
+-        patch_file = ["//third_party/xnnpack:ynn_unary_strided.patch"],
++        patch_file = [
++            "//third_party/xnnpack:ynn_unary_strided.patch",
++            "//third_party/xnnpack:ynn_strict_bf16_widening.patch",
++        ],
+         sha256 = "3dd175888ce02e283673d483e7458790ca258148f0c2558b1a7f1fc6cb8da83c",
+         strip_prefix = "XNNPACK-edecd8af5e45bde84a36fa8220c80d6878824de2",
+         urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.zip"),
+diff --git a/third_party/xnnpack/ynn_strict_bf16_widening.patch b/third_party/xnnpack/ynn_strict_bf16_widening.patch
+new file mode 100644
+index 0000000..702a662
+--- /dev/null
++++ b/third_party/xnnpack/ynn_strict_bf16_widening.patch
+@@ -0,0 +1,21 @@
++diff --git a/ynnpack/subgraph/fusion.cc b/ynnpack/subgraph/fusion.cc
++--- a/ynnpack/subgraph/fusion.cc
+++++ b/ynnpack/subgraph/fusion.cc
++@@ -527,6 +527,17 @@ bool rewrite_convert_elementwise(ynn_subgraph& subgraph, ynn_node& node,
++                                  subgraph_analysis& analysis) {
++   if (!is_unary_node(node, ynn_unary_convert)) return false;
++ 
+++  const ynn_value& intermediate = subgraph.value(node.inputs[0]);
+++  const ynn_value& output = subgraph.value(node.outputs[0]);
+++  // We are changing the producer's output type, not just removing a
+++  // consumer-side conversion. Widening a bf16 producer can bypass the
+++  // rounding in its store even though the convert itself is lossless.
+++  if (intermediate.type == ynn_type_bf16 && output.type == ynn_type_fp32 &&
+++      ((subgraph.flags & YNN_FLAG_NO_EXCESS_PRECISION) != 0 ||
+++       (intermediate.flags & YNN_VALUE_FLAG_NO_EXCESS_PRECISION) != 0)) {
+++    return false;
+++  }
+++
++   ynn_node* producer = analysis.producer_of(node.inputs[0]);
++   if (!producer) return false;
++   if (const auto* unary =
+diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/ynn_fusion_test.cc
+index 3dd69d2..b0c4a46 100644
+--- a/xla/backends/cpu/tests/ynn_fusion_test.cc
++++ b/xla/backends/cpu/tests/ynn_fusion_test.cc
+@@ -36,6 +36,9 @@ limitations under the License.
+ #include "xla/hlo/ir/hlo_opcode.h"
+ #include "xla/literal.h"
+ #include "xla/literal_util.h"
++#include "xla/service/hlo_module_config.h"
++#include "xla/shape_util.h"
++#include "xla/types.h"
+ #include "xla/tests/hlo_interpreter_reference_mixin.h"
+ #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
+ #include "xla/tests/hlo_pjrt_test_base.h"
+@@ -69,6 +72,54 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
+   EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
+ }
+ 
++using YnnFusionStrictPrecisionTest = HloTestBase;
++
++TEST_F(YnnFusionStrictPrecisionTest, Bf16RoundingHeldWithoutExcessPrecision) {
++  // A product narrowed to bf16 and widened again, then summed: without excess
++  // precision the sum reads each product rounded to bf16. YNNPACK's
++  // rewrite_convert_elementwise moved the narrowing into the multiply's output
++  // and, on its next pass, widened that bf16 producer back to f32, so the sum
++  // read the unrounded products (1.25 * 1.0078125 = 1.259765625, whose bf16 is
++  // 1.2578125: 4096 of them sum to 5152, unrounded to 5160).
++  constexpr absl::string_view kHlo = R"hlo(
++    HloModule strict_bf16_round_trip
++
++    add {
++      lhs = f32[] parameter(0)
++      rhs = f32[] parameter(1)
++      ROOT sum = f32[] add(lhs, rhs)
++    }
++
++    fused {
++      a = bf16[64,64] parameter(0)
++      b = bf16[64,64] parameter(1)
++      a32 = f32[64,64] convert(a)
++      b32 = f32[64,64] convert(b)
++      product = f32[64,64] multiply(a32, b32)
++      narrow = bf16[64,64] convert(product)
++      wide = f32[64,64] convert(narrow)
++      zero = f32[] constant(0)
++      ROOT sum = f32[] reduce(wide, zero), dimensions={0,1}, to_apply=add
++    }
++
++    ENTRY main {
++      a = bf16[64,64] parameter(0)
++      b = bf16[64,64] parameter(1)
++      ROOT fusion = f32[] fusion(a, b), kind=kCustom, calls=fused,
++        backend_config={"fusion_config":{"kind":"__ynn_fusion"}}
++    }
++  )hlo";
++  HloModuleConfig config = GetModuleConfigForTest();
++  config.mutable_debug_options().set_xla_allow_excess_precision(false);
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo, config));
++  Literal a(ShapeUtil::MakeShape(BF16, {64, 64}));
++  Literal b(ShapeUtil::MakeShape(BF16, {64, 64}));
++  a.PopulateWithValue(bfloat16(1.25f));
++  b.PopulateWithValue(bfloat16(1.0078125f));
++  ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&a, &b}));
++  EXPECT_EQ(result.Get<float>({}), 5152.0f);
++}
++
+ struct YnnFusionTestParams {
+   std::string in_dtype;
+   std::string out_dtype;  // Only used for mixed input/output types.

@@ -93,6 +93,11 @@ archive_override(
         # them, gathering it into a buffer of the call's own: a bf16 convert of a broadcast scalar read past it
         # (row 5495), where writing the stride on the shared input crashed (row 6829).
         "//third_party:xla/ynn_unary_strided.patch",
+        # YNNPACK keeps a bf16 rounding the program states when excess precision is off: its convert rewrite moved
+        # a narrowing into its producer's output and, on its next pass, widened that producer back to f32, so a
+        # SiLU-times-up product read its activation unrounded (Dew row 14606: 79.2479 where the rounded program is
+        # 79.7788).
+        "//third_party:xla/ynn_strict_bf16_widening.patch",
         # Triton's combine keeps a float add of a dot's result apart from its accumulator: a residual r + x @ w
         # fused into a nested GEMM took r as the accumulator's start and rounded 1.7 times as far from float64
         # as the add kept apart (row 6759).
