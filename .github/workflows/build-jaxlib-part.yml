@@ -162,11 +162,13 @@ jobs:
               tag = "cp" + python.replace(".", "")
               return glob.glob(os.path.join(dist, f"jaxlib-{version}-{tag}-{tag}-*.whl"))
 
-          def alive(pid):
+          def alive(pid, left):
+              """Whether process `pid` still runs, asked within `left` seconds: a query that fails or passes them
+              raises, never read as the process gone."""
               if windows:
-                  listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
-                                          timeout=60, check=False).stdout
-                  return str(pid) in listed.split()
+                  listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                          capture_output=True, text=True, timeout=max(left, 1), check=True).stdout
+                  return f'"{pid}"' in listed
               try:
                   os.kill(pid, 0)
               except ProcessLookupError:
@@ -186,16 +188,22 @@ jobs:
               if not os.path.exists(recorded):
                   return
               pid = int(open(recorded).read().strip())
-              if alive(pid):
+              # One deadline for the whole wait, each probe given only what is left of it.
+              until = time.monotonic() + 120
+              if alive(pid, until - time.monotonic()):
                   print(f"Bazel's server {pid} outlived its shutdown: killed")
                   if windows:
-                      subprocess.run(["taskkill", "/F", "/PID", str(pid)], timeout=60, check=False)
+                      subprocess.run(["taskkill", "/F", "/PID", str(pid)], timeout=max(until - time.monotonic(), 1),
+                                     check=False)
                   else:
-                      os.kill(pid, signal.SIGKILL)
-              for _ in range(60):
-                  if not alive(pid):
+                      try:
+                          os.kill(pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+              while (left := until - time.monotonic()) > 0:
+                  if not alive(pid, left):
                       return
-                  time.sleep(2)
+                  time.sleep(min(2, max(until - time.monotonic(), 0)))
               raise SystemExit(f"Bazel's server {pid} still runs: no disk cache is kept")
 
           for python in pythons:
