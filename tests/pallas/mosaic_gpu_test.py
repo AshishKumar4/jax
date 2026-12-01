@@ -213,12 +213,13 @@ class CtaBarrierLoweringTest(jtu.JaxTestCase):
 
 
 class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
-  """CPU-runnable: a copy's own opt-out of the warpgroup barrier Pallas inserts
-  before it (`unsafe_no_auto_barrier`), the kernel's other barriers kept."""
+  """CPU-runnable: a copy's own opt-out of the warpgroup barrier inserted before
+  it (`unsafe_no_auto_barrier`), by Pallas under Lane semantics and by the
+  dialect lowering under Warpgroup semantics, the kernel's other barriers
+  kept."""
 
   def _warpgroup_barriers(self, **copy_kwargs):
-    # Lane lowering, where Pallas inserts the barrier (Warpgroup lowering emits
-    # none of its own before a copy).
+    # Lane lowering, where Pallas inserts the barrier.
     @_kernel(
         out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
         scratch_types=[plgpu.SMEM((256,), jnp.float32)],
@@ -255,6 +256,67 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
     self.assertGreaterEqual(kept, 1)
     self.assertEqual(
         self._warpgroup_barriers(unsafe_no_auto_barrier=True), kept - 1
+    )
+
+  def _dialect_barriers(self, device_kind, capability, **copy_kwargs):
+    # Warpgroup lowering, where the dialect lowering inserts the barrier before
+    # each async load: an A100's copies are cp.async ones, an H100's TMA ones.
+    tma = capability != "8.0"
+    @_kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        scratch_types=[
+            plgpu.SMEM((256,), jnp.float32),
+            *([plgpu.Barrier()] if tma else []),
+        ],
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup
+        ),
+    )
+    def kernel(x_ref, o_ref, scratch_ref, *barrier):
+      for _ in range(2):
+        plgpu.copy_gmem_to_smem(
+            x_ref,
+            scratch_ref,
+            barrier[0] if tma else None,
+            oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+            **copy_kwargs,
+        )
+        if tma:
+          plgpu.barrier_wait(barrier[0])
+        else:
+          plgpu.wait_gmem_to_smem(0)
+        o_ref[...] = scratch_ref[...] + 1
+
+    device = jax.sharding.AbstractDevice(
+        device_kind=device_kind, platform="gpu", num_cores=108,
+        compute_capability=capability,
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with mock.patch.object(
+        mgpu.utils, "warpgroup_barrier", wraps=mgpu.utils.warpgroup_barrier
+    ) as barrier, jax.sharding.use_abstract_mesh(mesh):
+      jax.jit(kernel).trace(
+          jax.ShapeDtypeStruct((256,), jnp.float32)
+      ).lower(lowering_platforms=("cuda",))
+    return barrier.call_count
+
+  @parameterized.named_parameters(
+      ("cp_async", "NVIDIA A100-SXM4-80GB", "8.0"),
+      ("tma", "NVIDIA H100 80GB HBM3", "9.0"),
+  )
+  def test_warpgroup_semantics_opted_out_copies_drop_only_their_barriers(
+      self, device_kind, capability
+  ):
+    # Each of the kernel's two copies follows its destination's reads, so the
+    # dialect lowering puts a warpgroup barrier before each; opted out, both
+    # go and every other barrier of the kernel stays.
+    kept = self._dialect_barriers(device_kind, capability)
+    self.assertGreaterEqual(kept, 2)
+    self.assertEqual(
+        self._dialect_barriers(
+            device_kind, capability, unsafe_no_auto_barrier=True
+        ),
+        kept - 2,
     )
 
 
