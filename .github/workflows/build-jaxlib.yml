@@ -22,7 +22,7 @@ on:
         description: "the hosted runner, whose machine the wheels are for: macos-15 or windows-latest"
         required: true
       pythons:
-        description: "the Pythons, as Dew's Linux wheels are built for"
+        description: "the Pythons, a free-threaded one as its version and t (3.14t)"
         required: true
         default: "3.12 3.13 3.14"
 
@@ -115,8 +115,10 @@ jobs:
           # Exactly one wheel of this machine and version for each Python, each stating that version, and no other file.
           wheels=()
           for python in $PYTHONS; do
-            tag="cp${python/./}"
-            found=$(compgen -G "jaxlib-$VERSION-$tag-$tag-$platform.whl" || true)
+            # A free-threaded Python's wheel is its interpreter's tag and its ABI's: 3.14t's cp314-cp314t.
+            interpreter="cp${python%t}" interpreter="${interpreter/./}" abi="cp${python/./}"
+            tag="$interpreter-$abi"
+            found=$(compgen -G "jaxlib-$VERSION-$tag-$platform.whl" || true)
             [ "$(wc -w <<< "$found")" = 1 ] || { echo "::error::$tag: ${found:-no wheel}"; exit 1; }
             wheels+=("$found")
           done

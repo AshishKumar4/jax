@@ -77,7 +77,8 @@ jobs:
           [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+\.post[0-9]+$ ]] || { echo "::error::version"; exit 1; }
           [[ "$RUNNER" =~ ^(macos-1[5-9]|windows-2025|windows-latest)$ ]] || { echo "::error::runner"; exit 1; }
-          [[ "$PYTHONS" =~ ^(3\.1[0-9])( 3\.1[0-9])*$ ]] || { echo "::error::pythons"; exit 1; }
+          # A free-threaded Python is its version and `t` (build.py's --python_version=3.14t; its wheel cp314-cp314t).
+          [[ "$PYTHONS" =~ ^(3\.1[0-9]t?)( 3\.1[0-9]t?)*$ ]] || { echo "::error::pythons"; exit 1; }
           [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
           [[ "$PART" == 1 || -n "$DISK_ID" ]] || { echo "::error::part $PART continues no disk cache"; exit 1; }
           # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml).
@@ -158,9 +159,13 @@ jobs:
                      if option.startswith("--bazel_startup_options=")] + [f"--output_base={base}"]
           bazel = shutil.which("bazel")
 
+          def tags(python):
+              """A Python's wheel tags, its interpreter's and its ABI's: 3.14t's cp314 and cp314t."""
+              interpreter = "cp" + python.removesuffix("t").replace(".", "")
+              return interpreter, interpreter + ("t" if python.endswith("t") else "")
+
           def built(python):
-              tag = "cp" + python.replace(".", "")
-              return glob.glob(os.path.join(dist, f"jaxlib-{version}-{tag}-{tag}-*.whl"))
+              return glob.glob(os.path.join(dist, f"jaxlib-{version}-{'-'.join(tags(python))}-*.whl"))
 
           def alive(pid, left):
               """Whether process `pid` still runs, asked within `left` seconds: a query that fails or passes them
@@ -255,10 +260,9 @@ jobs:
                   # A build that failed fails the part: no later part runs it again.
                   sys.exit(f"cp{python}: the build exited {code}")
               # Its wheel kept only once its build and the builder's copy of it ended: exactly one, of its name.
-              tag = "cp" + python.replace(".", "")
               made = glob.glob(os.path.join(out, "*.whl"))
-              if len(made) != 1 or not os.path.basename(made[0]).startswith(f"jaxlib-{version}-{tag}-{tag}-"):
-                  sys.exit(f"cp{python}: the build made {made}, not one jaxlib {version} {tag} wheel")
+              if len(made) != 1 or not os.path.basename(made[0]).startswith(f"jaxlib-{version}-{'-'.join(tags(python))}-"):
+                  sys.exit(f"{python}: the build made {made}, not one jaxlib {version} {'-'.join(tags(python))} wheel")
               shutil.move(made[0], dist)
           stopped()
           done = all(built(python) for python in pythons)
