@@ -56,9 +56,9 @@ jobs:
           persist-credentials: false
       - name: The overriding LLVM repository, its Flang the attached one
         run: bash jax-dew/.github/scripts/darwin_llvm_flang.sh "$ROOT" "$FLANG_SHA256"
-      # The compile that crashed in 46630915027 (std::bad_cast, its process holding the release's libc++ beside
-      # the system's): one with each process's loads printed, which must name the system's libc++ alone.
-      - name: The attached Flang's compile loads the system's libc++ alone
+      # The compile that crashed in 46630915027 (std::bad_cast, its process holding the release's libc++ dylib
+      # beside the system's): one with each process's loads printed, which must name no libc++ of the release's.
+      - name: The attached Flang's compile loads no libc++ of the release's
         run: |
           set -euo pipefail
           cd "$ROOT"
@@ -66,8 +66,8 @@ jobs:
           DYLD_PRINT_LIBRARIES=1 llvm22/bin/flang -isysroot "$(xcrun --show-sdk-path)" -c t.F -o t.o 2> loads.txt ||
             { grep -v "^dyld\[" loads.txt | tail -n 30; echo "::error::Flang's compile failed"; exit 1; }
           grep -E "libc\+\+" loads.txt | sed 's/^dyld\[[0-9]*\]: //' | sort | uniq -c
-          ! grep -E "libc\+\+(abi)?\.1\.0\.dylib" loads.txt || { echo "::error::Flang loaded the release's libc++"; exit 1; }
-          grep -qE "/usr/lib/libc\+\+\.1\.dylib" loads.txt || { echo "::error::no system libc++ loaded"; exit 1; }
+          ! grep -E "libc\+\+(abi)?\.1\.0\.dylib|llvm22/lib/libc\+\+" loads.txt ||
+            { echo "::error::Flang loaded the release's libc++"; exit 1; }
       - name: LAPACK and jaxlib's LAPACK extension built with it, as build-jaxlib-part.yml configures macOS
         working-directory: jax
         run: |

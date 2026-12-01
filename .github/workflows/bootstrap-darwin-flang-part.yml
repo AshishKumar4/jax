@@ -103,13 +103,15 @@ jobs:
           common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
                   -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_C_COMPILER="$ROOT/llvm/bin/clang"
                   -DCMAKE_CXX_COMPILER="$ROOT/llvm/bin/clang++" -DLLVM_DIR="$ROOT/llvm/lib/cmake/llvm")
-          # The C++ runtime a link takes: the system's alone (the SDK's libc++, which carries its ABI), as the
-          # release's own libraries were linked against. The driver's own -lc++ would find the release's libc++
-          # first under LLVM's -L: its static one alone left operator new undefined (46587857395), and with its
-          # libc++abi beside it flang loaded the release's libc++ dylib as well as the system's, and the two
-          # runtimes' locales threw std::bad_cast in its first compile (46630915027: fir::NameUniquer's
-          # replaceSpecialSymbols, under std::locale::operator==, from libc++.1.0.dylib).
-          cxx="-nostdlib++ $sdk/usr/lib/libc++.tbd"
+          # The C++ runtime a link takes: the release's own libc++ and libc++abi, static, named by their paths, as
+          # its headers are what Flang and the release's libraries compile against. Not the release's dylibs,
+          # which the driver's -lc++ and -lc++abi find first under LLVM's -L: flang then loaded the release's
+          # libc++ dylib beside the system's, and its first compile threw std::bad_cast under
+          # std::locale::operator== (46630915027, from libc++.1.0.dylib). Nor the system's, which lacks what
+          # LLVM 22's headers call (46647770536: std::__1::__hash_memory undefined).
+          cxx="-nostdlib++ $ROOT/llvm/lib/libc++.a $ROOT/llvm/lib/libc++abi.a"
+          [ -f "$ROOT/llvm/lib/libc++.a" ] && [ -f "$ROOT/llvm/lib/libc++abi.a" ] ||
+            { echo "::error::the release holds no static libc++ and libc++abi"; ls "$ROOT/llvm/lib" | grep -i "c++"; exit 1; }
           echo "C++ runtime: $cxx"
           common+=(-DCMAKE_EXE_LINKER_FLAGS="$cxx" -DCMAKE_SHARED_LINKER_FLAGS="$cxx" -DCMAKE_MODULE_LINKER_FLAGS="$cxx")
           export CXX_RUNTIME="$cxx"
