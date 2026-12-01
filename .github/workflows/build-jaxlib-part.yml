@@ -337,10 +337,14 @@ jobs:
                   with open(env["GITHUB_OUTPUT"], "a") as output:
                       output.write("failed=true\n")
                   sys.exit(f"cp{python}: the build exited {code}")
-              # Its wheel kept only once its build and the builder's copy of it ended: exactly one, of its name.
-              made = glob.glob(os.path.join(out, "*.whl"))
-              if len(made) != 1 or not os.path.basename(made[0]).startswith(f"jaxlib-{version}-{'-'.join(tags(python))}-"):
-                  sys.exit(f"{python}: the build made {made}, not one jaxlib {version} {'-'.join(tags(python))} wheel")
+              # Its wheel kept only once its build and the builder's copy of it ended: exactly one of its tags.
+              # build.py copies every wheel Bazel's dist directory holds, an earlier Python's of this part among
+              # them, already kept (46676689192: cp3.13's output held cp3.12's too).
+              made = [path for path in glob.glob(os.path.join(out, "*.whl"))
+                      if os.path.basename(path).startswith(f"jaxlib-{version}-{'-'.join(tags(python))}-")]
+              if len(made) != 1:
+                  sys.exit(f"{python}: the build made {os.listdir(out)}, not one jaxlib {version} "
+                           f"{'-'.join(tags(python))} wheel")
               shutil.move(made[0], dist)
           stopped()
           done = all(built(python) for python in pythons)
@@ -350,8 +354,11 @@ jobs:
               output.write(f"short={'true' if not done and env['LAST'] == 'true' else 'false'}\n")
           PY
           ls -la "$DIST"
+      # The part's finished wheels, kept however it ends: each is moved here only once its own build passed
+      # (46676689192's failed part 2 lost its finished cp3.12 wheel).
       - uses: actions/upload-artifact@v4
         id: wheels
+        if: ${{ !cancelled() }}
         with:
           name: jaxlib-${{ inputs.runner }}-${{ inputs.part }}
           path: ${{ env.DIST }}/*.whl
