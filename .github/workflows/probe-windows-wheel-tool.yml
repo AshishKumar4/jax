@@ -1,0 +1,87 @@
+# The jaxlib wheel builder (//jaxlib/tools:build_wheel_tool) built and run on GitHub's Windows runner, as
+# build-jaxlib-part.yml configures Windows, once for each runfiles setting: 46710150931's Windows jaxlib built its
+# native code and failed in the builder itself, `from jaxlib.tools import platform_tags` raising ImportError
+# (jaxlib.tools a namespace package with no platform_tags in it). platform_tags.py is a genrule's output beside
+# build_utils.py; upstream's own Windows release build states --enable_runfiles and --nobuild_python_zip
+# (.bazelrc's rbe_windows_amd64), which this build does not. Each setting builds the builder alone, runs it
+# (`--help`: build_wheel.py imports build_utils, which imports platform_tags, at its load), and lists what its
+# runfiles hold of jaxlib/tools: the setting under which it imports is the one the build takes.
+name: probe-windows-wheel-tool
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "the commit whose jaxlib/tools to build, its full sha"
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        setting: ["", "--enable_runfiles", "--enable_runfiles --nobuild_python_zip"]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      REF: ${{ inputs.ref }}
+      SETTING: ${{ matrix.setting }}
+    steps:
+      - name: Inputs
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: jax
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The builder built and run
+        working-directory: jax
+        run: |
+          set -uo pipefail
+          # build-jaxlib-part.yml's Windows configuration, its LLVM 22.1.8 and its short output base.
+          choco install llvm --version=22.1.8 --allow-downgrade -y --no-progress > "$RUNNER_TEMP/llvm.log"
+          BAZEL_LLVM=$(cygpath -w "$(dirname "$(dirname "$(command -v clang)")")")
+          export BAZEL_LLVM
+          config=(--bazel_options=--config=clang_local --bazel_options=--compiler=clang-cl
+                  --bazel_options=--extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
+                  --bazel_options=--extra_execution_platforms=//jax/tools/toolchains:x64_windows-clang-cl
+                  --bazel_options=--copt=-Werror=mismatched-tags
+                  --bazel_options=--copt=-DCOMPILER_MSVC --bazel_options=--host_copt=-DCOMPILER_MSVC
+                  --bazel_options=--linkopt=/FORCE:MULTIPLE --bazel_options=--host_linkopt=/FORCE:MULTIPLE
+                  --bazel_options=--repo_env=LLVM_VERSION=22
+                  "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security"
+                  --bazel_startup_options=--output_base=D:/b)
+          for option in $SETTING; do config+=("--bazel_options=$option"); done
+          echo "setting: ${SETTING:-none}"
+          python build/build.py build --wheels=jaxlib --python_version=3.12 --dry_run "${config[@]}" > dry.txt 2>&1
+          python - <<'PY'
+          import shlex, subprocess, sys
+          line = next(l for l in open("dry.txt") if "[DRY RUN]" in l and " build " in l)
+          command = shlex.split(line.split("[DRY RUN]", 1)[1], posix=False)
+          command = [t for t in command if not (t.startswith("//") or (t.startswith("@") and not t.startswith("@@")))]
+          command.append("//jaxlib/tools:build_wheel_tool")
+          print(" ".join(command), flush=True)
+          sys.exit(subprocess.run(command).returncode)
+          PY
+          echo "build exit $?"
+          tool=bazel-bin/jaxlib/tools/build_wheel_tool.exe
+          ls -la "$tool" bazel-bin/jaxlib/tools/build_wheel_tool* 2>&1 | head
+          "$tool" --help > help.txt 2>&1
+          code=$?
+          tail -n 12 help.txt
+          echo "PROBE setting=${SETTING:-none} builder --help exit $code"
+          echo "-- its runfiles' jaxlib/tools:"
+          ls -la "$tool.runfiles/_main/jaxlib/tools" 2>&1 | head -20
+          grep -n "jaxlib/tools/\(platform_tags\|build_utils\)" "$tool.runfiles_manifest" 2>/dev/null | head -5
+          exit $code
