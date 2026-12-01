@@ -1,7 +1,7 @@
 # One part of build-jaxlib.yml's build of the fork's jaxlib on a GitHub-hosted macOS or Windows runner: the earlier
 # part's wheels and Bazel disk cache restored (by their artifact IDs, a failed restore failing the part), each
 # Python's wheel in `pythons` not yet built is built, by jax's own configuration of the machine (measure-jaxlib.yml's:
-# macOS clang_local; Windows clang-cl from LLVM 21.1.8 on the runner's MSVC and SDK) and JAX's public read-only
+# macOS clang_local; Windows clang-cl from LLVM 22.1.8 on the runner's MSVC and SDK) and JAX's public read-only
 # cache, until the part's deadline; then its wheels, and where any is left its disk cache, kept for the next part. A
 # cold build on a hosted runner's few cores outlasts one job's six hours (measure-jaxlib.yml: Windows, one Python,
 # 20,710 s), and no part repeats an action an earlier one finished. The last part (`last`) left short fails. No
@@ -110,21 +110,27 @@ jobs:
         id: build
         run: |
           case "$RUNNER_OS" in
-            macOS) config=(--bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0) ;;
+            # LLVM_VERSION: rules_ml_toolchain's hermetic Fortran toolchain, which this jaxlib builds with, takes LLVM
+            # 20 or newer (46571918775: "Hermetic Fortran toolchain requires LLVM 20 or newer"); Linux's 22, as
+            # .bazelrc's common:linux states it.
+            macOS) config=(--bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0
+                           --bazel_options=--repo_env=LLVM_VERSION=22) ;;
             # measure-jaxlib.yml's (44232626590, the fork's jaxlib built in 20,710 s): ci_windows_amd64's clang-cl
             # names the paths of Google's image, none of which this runner holds; win_clang's toolchain is Bazel's
             # own from the runner's MSVC and the LLVM build.py compiles with (BAZEL_LLVM), COMPILER_MSVC stated as
-            # Google's toolchains state it, and LLVM 21, whose builtin _m_prefetchw the runner's SDK needs.
+            # Google's toolchains state it, and LLVM 22: its builtin _m_prefetchw the runner's SDK needs (21 on),
+            # and the runner's STL now asks Clang 22 or newer (46571922240: STL1000 under 21.1.8).
             Windows) config=(--bazel_options=--config=clang_local --bazel_options=--compiler=clang-cl
                              --bazel_options=--extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
                              --bazel_options=--extra_execution_platforms=//jax/tools/toolchains:x64_windows-clang-cl
                              --bazel_options=--copt=-Werror=mismatched-tags
                              --bazel_options=--copt=-DCOMPILER_MSVC --bazel_options=--host_copt=-DCOMPILER_MSVC
                              --bazel_options=--linkopt=/FORCE:MULTIPLE --bazel_options=--host_linkopt=/FORCE:MULTIPLE
+                             --bazel_options=--repo_env=LLVM_VERSION=22
                              "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security")
-                     choco install llvm --version=21.1.8 --allow-downgrade -y --no-progress > "$RUNNER_TEMP/llvm.log"
+                     choco install llvm --version=22.1.8 --allow-downgrade -y --no-progress > "$RUNNER_TEMP/llvm.log"
                      llvm=$(clang --version)
-                     [[ $llvm == *"clang version 21.1.8"* ]] || { echo "::error::clang is not LLVM 21.1.8"; exit 1; }
+                     [[ $llvm == *"clang version 22.1.8"* ]] || { echo "::error::clang is not LLVM 22.1.8"; exit 1; }
                      BAZEL_LLVM=$(cygpath -w "$(dirname "$(dirname "$(command -v clang)")")")
                      export BAZEL_LLVM ;;
             *) echo "a runner of macOS or Windows" >&2; exit 2 ;;
