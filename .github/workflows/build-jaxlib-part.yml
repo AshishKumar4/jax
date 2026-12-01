@@ -81,9 +81,16 @@ jobs:
           [[ "$PYTHONS" =~ ^(3\.1[0-9]t?)( 3\.1[0-9]t?)*$ ]] || { echo "::error::pythons"; exit 1; }
           [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
           [[ "$PART" == 1 || -n "$DISK_ID" ]] || { echo "::error::part $PART continues no disk cache"; exit 1; }
-          # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml).
+          # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml), and on
+          # the drive with the most room: the runner's C: filled 2 h 15 m into 46626527161's first part, its own
+          # log writes failing ("There is not enough space on the disk").
           case "$RUNNER_OS" in
-            Windows) printf 'DISK=C:/d\nDIST=C:/w\nSCRATCH=C:/s\nBASE=C:/b\n' >> "$GITHUB_ENV" ;;
+            Windows)
+              powershell -NoProfile -Command 'Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free'
+              drive=$(powershell -NoProfile -Command '(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in "C", "D" } | Sort-Object Free -Descending | Select-Object -First 1).Name' | tr -d '\r')
+              [[ "$drive" =~ ^[CD]$ ]] || { echo "::error::no drive C: or D: read: $drive"; exit 1; }
+              echo "Bazel's trees on $drive:"
+              printf 'DISK=%s:/d\nDIST=%s:/w\nSCRATCH=%s:/s\nBASE=%s:/b\n' "$drive" "$drive" "$drive" "$drive" >> "$GITHUB_ENV" ;;
             *) printf 'DISK=%s/disk\nDIST=%s/dist\nSCRATCH=%s/scratch\nBASE=%s/base\n' "$RUNNER_TEMP" "$RUNNER_TEMP" \
                  "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV" ;;
           esac
