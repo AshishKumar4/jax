@@ -103,17 +103,19 @@ jobs:
           common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
                   -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_C_COMPILER="$ROOT/llvm/bin/clang"
                   -DCMAKE_CXX_COMPILER="$ROOT/llvm/bin/clang++" -DLLVM_DIR="$ROOT/llvm/lib/cmake/llvm")
-          # The C++ runtime a link takes: the release's libc++ is static with its ABI library apart, and the driver's
-          # own -lc++ finds it first under LLVM's -L (-search_paths_first), so libc++abi.a is linked beside it
-          # (46587857395: operator new and __cxa_guard_acquire undefined linking flang-22); a release without one
-          # links the SDK's libc++, which carries its ABI.
-          cxx="-lc++abi"
-          [ -f "$ROOT/llvm/lib/libc++abi.a" ] || cxx="-nostdlib++ $sdk/usr/lib/libc++.tbd"
+          # The C++ runtime a link takes: the system's alone (the SDK's libc++, which carries its ABI), as the
+          # release's own libraries were linked against. The driver's own -lc++ would find the release's libc++
+          # first under LLVM's -L: its static one alone left operator new undefined (46587857395), and with its
+          # libc++abi beside it flang loaded the release's libc++ dylib as well as the system's, and the two
+          # runtimes' locales threw std::bad_cast in its first compile (46630915027: fir::NameUniquer's
+          # replaceSpecialSymbols, under std::locale::operator==, from libc++.1.0.dylib).
+          cxx="-nostdlib++ $sdk/usr/lib/libc++.tbd"
           echo "C++ runtime: $cxx"
           common+=(-DCMAKE_EXE_LINKER_FLAGS="$cxx" -DCMAKE_SHARED_LINKER_FLAGS="$cxx" -DCMAKE_MODULE_LINKER_FLAGS="$cxx")
           export CXX_RUNTIME="$cxx"
-          # Flang's compiles take up to some GB each: two at once in the runner's 7 GiB, its links one.
-          [ -f build/build.ninja ] || cmake -S src/flang -B build "${common[@]}" \
+          # Flang's compiles take up to some GB each: two at once in the runner's 7 GiB, its links one. Configured
+          # on a kept tree too, so a resumed run's flags reach it: a link flag changed relinks, its objects kept.
+          cmake -S src/flang -B build "${common[@]}" \
             -DMLIR_DIR="$ROOT/llvm/lib/cmake/mlir" -DCLANG_DIR="$ROOT/llvm/lib/cmake/clang" \
             -DFLANG_INCLUDE_TESTS=OFF -DLLVM_RAM_PER_COMPILE_JOB=3000 -DLLVM_RAM_PER_LINK_JOB=7000 \
             -DCMAKE_INSTALL_PREFIX="$ROOT/out" > configure.log 2>&1 || { tail -n 60 configure.log; exit 1; }
@@ -210,6 +212,9 @@ jobs:
           cd "$ROOT"
           out="$ROOT/out" sdk=$(xcrun --show-sdk-path)
           file "$out/bin/flang"; otool -L "$out/bin/flang"
+          # Flang itself loads the system's runtimes alone (no libc++ of the release's beside the system's).
+          ! otool -L "$out/bin/flang" | tail -n +2 | grep -v -E '^\s*/usr/lib/|^\s*/System/|@rpath/libflang' ||
+            { echo "::error::flang loads a non-system library"; exit 1; }
           "$out/bin/flang" --version
           runtime=$(find "$out/lib" -name 'libflang_rt.runtime.a' | head -1)
           [ -n "$runtime" ] || { echo "::error::no libflang_rt.runtime.a under $out/lib"; find "$out/lib" | head -40; exit 1; }
