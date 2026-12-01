@@ -1,0 +1,51 @@
+# Whether LLVM's own macOS arm64 release, the archive rules_ml_toolchain's darwin LLVM 22 repository is
+# (llvm22_darwin_aarch64: LLVM-22.1.8-macOS-ARM64.tar.xz, its Fortran targets declared empty), holds a working Flang
+# for jaxlib's LAPACK: the pinned archive verified, its Flang driver, runtime and module files named, and where they
+# exist a Fortran program compiled, linked against the runtime and run, its deployment target read. Reads no secret.
+name: probe darwin flang
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-macOS-ARM64.tar.xz
+      SHA256: f260f4f7c0d430828a81ae8a3826a1d63fc0963ec2459489308cc23b1f7eab4f
+    steps:
+      - name: The archive, verified
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" "$URL"
+          echo "$SHA256  $RUNNER_TEMP/llvm.tar.xz" | shasum -a 256 -c -
+          ls -l "$RUNNER_TEMP/llvm.tar.xz"
+      - name: Its Fortran members
+        run: |
+          tar -tJf "$RUNNER_TEMP/llvm.tar.xz" > "$RUNNER_TEMP/members.txt"
+          echo "members: $(wc -l < "$RUNNER_TEMP/members.txt")"
+          grep -E '/bin/(flang|flang-new|bbc|fir-opt)$|libflang|flang_rt|FortranRuntime|Fortran_main|/include/flang/' "$RUNNER_TEMP/members.txt" \
+            | sed -E 's#^[^/]+/##' | sort | awk -F/ '{print $1"/"$2"/"$3}' | uniq -c | head -n 40 || echo "no Fortran member"
+          grep -cE '/bin/flang(-new)?$' "$RUNNER_TEMP/members.txt" || true
+      - name: A Fortran program through it, where it has a driver
+        run: |
+          if ! grep -qE '/bin/flang$' "$RUNNER_TEMP/members.txt"; then echo "no bin/flang in the archive"; exit 0; fi
+          mkdir -p "$RUNNER_TEMP/llvm" && tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          root="$RUNNER_TEMP/llvm"
+          file "$root/bin/flang"; otool -L "$root/bin/flang" | head
+          "$root/bin/flang" --version
+          find "$root/lib" -name '*flang_rt*' -o -name '*FortranRuntime*' | head
+          cat > "$RUNNER_TEMP/t.f90" <<'F'
+          program t
+            use iso_c_binding
+            real(c_double) :: a(3) = [1d0, 2d0, 3d0]
+            print *, 'sum', sum(a), 'norm', norm2(a)
+          end program
+          F
+          sdk=$(xcrun --show-sdk-path)
+          "$root/bin/flang" -isysroot "$sdk" -mmacosx-version-min=11.0 -o "$RUNNER_TEMP/t" "$RUNNER_TEMP/t.f90"
+          "$RUNNER_TEMP/t"
+          otool -L "$RUNNER_TEMP/t"; otool -l "$RUNNER_TEMP/t" | grep -A4 LC_BUILD_VERSION | head
