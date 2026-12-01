@@ -966,17 +966,6 @@ def _copy_gmem_to_smem_pp_eqn(
 jax_core.pp_eqn_rules[copy_gmem_to_smem_p] = _copy_gmem_to_smem_pp_eqn
 
 
-@lowering.register_lowering_rule(
-    copy_gmem_to_smem_p, mgpu.LoweringSemantics.Lane)
-@lowering.register_lowering_rule(
-    copy_gmem_to_smem_p, *gpu_core.LANExWARP_SEMANTICS
-)
-@lowering.register_lowering_rule(
-    copy_gmem_to_smem_p, mgpu.LoweringSemantics.Warpgroup
-)
-@lowering.register_lowering_rule(
-    copy_gmem_to_smem_p, *gpu_core.WGxWARP_SEMANTICS
-)
 def _opted_out(load: Any, unsafe_no_auto_barrier: bool) -> None:
   """Under Warpgroup semantics, a copy whose caller opts out of the warpgroup
   barrier before it marks its async load so the dialect lowering inserts none
@@ -988,6 +977,17 @@ def _opted_out(load: Any, unsafe_no_auto_barrier: bool) -> None:
     ] = ir.UnitAttr.get()
 
 
+@lowering.register_lowering_rule(
+    copy_gmem_to_smem_p, mgpu.LoweringSemantics.Lane)
+@lowering.register_lowering_rule(
+    copy_gmem_to_smem_p, *gpu_core.LANExWARP_SEMANTICS
+)
+@lowering.register_lowering_rule(
+    copy_gmem_to_smem_p, mgpu.LoweringSemantics.Warpgroup
+)
+@lowering.register_lowering_rule(
+    copy_gmem_to_smem_p, *gpu_core.WGxWARP_SEMANTICS
+)
 def _copy_gmem_to_smem_lowering(
     ctx: lowering.LoweringRuleContext,
     src,
