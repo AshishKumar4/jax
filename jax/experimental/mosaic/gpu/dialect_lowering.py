@@ -1244,11 +1244,7 @@ def _mgpu_async_load_op_lowering_rule(
   # flatten -> async_copy -> unflatted here, as long as flattened size is a
   # multiple of 16.
 
-  if (
-      ctx.auto_barriers
-      and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP
-      and not _warpgroup_synced_before(load_op)
-  ):
+  if _auto_barrier_before(ctx, load_op):
     utils.warpgroup_barrier()  # Make sure the writes have completed.
 
   # TODO(dasenov): Add support for the remaining op properties.
@@ -1292,7 +1288,7 @@ if hasattr(mgpu, "AsyncLoadIm2colOp"):
     if load_op.predicate is not None:
       predicate = arith.andi(predicate, load_op.predicate)
 
-    if ctx.auto_barriers and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP:
+    if _auto_barrier_before(ctx, load_op):
       utils.warpgroup_barrier()  # Make sure the reads have completed.
 
     index = ir.IndexType.get()
@@ -1369,6 +1365,26 @@ def _is_warpgroup_barrier(op: ir.Operation) -> bool:
   # Its operands by segment: barrierId, then numberOfThreads (each optional).
   segments = list(ir.DenseI32ArrayAttr(op.attributes["operandSegmentSizes"]))
   return segments[1] == 0 or utils.WARPGROUP_BARRIER in op.attributes
+
+
+UNSAFE_NO_AUTO_BARRIER = "mosaic_gpu.unsafe_no_auto_barrier"
+"""An async load's unit attribute: its caller orders every read of its
+destination before it, so its lowering inserts no warpgroup barrier before it
+(Pallas's `copy_gmem_to_smem(unsafe_no_auto_barrier=True)`), every other
+copy's kept."""
+
+
+def _auto_barrier_before(ctx: LoweringContext, op: ir.OpView) -> bool:
+  """Whether `op`'s lowering inserts a warpgroup barrier before it: auto
+  barriers on, warpgroup semantics, its caller not opting out of it
+  (`UNSAFE_NO_AUTO_BARRIER`), and none already preceding it
+  (`_warpgroup_synced_before`)."""
+  return (
+      ctx.auto_barriers
+      and ctx.thread_semantics == utils.ThreadSubset.WARPGROUP
+      and UNSAFE_NO_AUTO_BARRIER not in op.attributes
+      and not _warpgroup_synced_before(op)
+  )
 
 
 def _warpgroup_synced_before(op: ir.OpView) -> bool:

@@ -54,6 +54,7 @@ from jax._src.state import discharge
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax.experimental.mosaic import gpu as mgpu
+from jax.experimental.mosaic.gpu import dialect_lowering as mgpu_dialect_lowering
 from jax.experimental.mosaic.gpu import layouts as mgpu_layouts
 from jax.experimental.mosaic.gpu.mma import M_WARPS_ATTRIBUTE as MMA_M_WARPS_ATTRIBUTE
 from jax.experimental.mosaic.gpu import tcgen05
@@ -976,6 +977,17 @@ jax_core.pp_eqn_rules[copy_gmem_to_smem_p] = _copy_gmem_to_smem_pp_eqn
 @lowering.register_lowering_rule(
     copy_gmem_to_smem_p, *gpu_core.WGxWARP_SEMANTICS
 )
+def _opted_out(load: Any, unsafe_no_auto_barrier: bool) -> None:
+  """Under Warpgroup semantics, a copy whose caller opts out of the warpgroup
+  barrier before it marks its async load so the dialect lowering inserts none
+  (`dialect_lowering.UNSAFE_NO_AUTO_BARRIER`), as Lane lowering skips its
+  own."""
+  if unsafe_no_auto_barrier:
+    getattr(load, "operation", load).attributes[
+        mgpu_dialect_lowering.UNSAFE_NO_AUTO_BARRIER
+    ] = ir.UnitAttr.get()
+
+
 def _copy_gmem_to_smem_lowering(
     ctx: lowering.LoweringRuleContext,
     src,
@@ -1278,7 +1290,7 @@ def _copy_gmem_to_smem_lowering(
   assert not gmem_transforms
 
   if is_cp_async:
-    mgpu.dialect.async_load(
+    load = mgpu.dialect.async_load(
         src,
         dst,
         barrier=None,
@@ -1288,6 +1300,7 @@ def _copy_gmem_to_smem_lowering(
         predicate=predicate,
         oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
     )
+    _opted_out(load, unsafe_no_auto_barrier)
     return ()
 
   match leader_tracked:
@@ -1315,7 +1328,7 @@ def _copy_gmem_to_smem_lowering(
         *im2col_params["window_start_bounds"], strict=True
     )
     # TODO(slebedev): Remove the ignore once the minimum jaxlib is >0.12.0.
-    mgpu.dialect.async_load_im2col(  # pyrefly: ignore[missing-attribute]
+    load = mgpu.dialect.async_load_im2col(  # pyrefly: ignore[missing-attribute]
         src,
         dst,
         barrier_ref,
@@ -1332,9 +1345,10 @@ def _copy_gmem_to_smem_lowering(
         window_strides=[1] * len(window_lower_bounds),
         predicate=predicate,
     )
+    _opted_out(load, unsafe_no_auto_barrier)
     return ()
 
-  mgpu.dialect.async_load(
+  load = mgpu.dialect.async_load(
       src,
       dst,
       indices,
@@ -1348,6 +1362,7 @@ def _copy_gmem_to_smem_lowering(
       oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
       gmem_peer_id=copy_params.get("gmem_peer_id"),
   )
+  _opted_out(load, unsafe_no_auto_barrier)
   return ()
 
 def copy_gmem_to_smem(
