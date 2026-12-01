@@ -925,6 +925,8 @@ def _copy_gmem_to_smem_pp_eqn(
   pp_params = {}
   if collective_axes := eqn.params["collective_axes"]:
     pp_params["collective_axes"] = collective_axes
+  if eqn.params.get("unsafe_no_auto_barrier"):
+    pp_params["unsafe_no_auto_barrier"] = True
   if eqn.params["has_user_predicate"]:
     flat_args, user_predicate = flat_args[:-1], flat_args[-1]
     pp_params["user_predicate"] = user_predicate.pretty_print(context)
@@ -987,6 +989,7 @@ def _copy_gmem_to_smem_lowering(
     oob_mode,
     has_barrier,
     has_user_predicate,
+    unsafe_no_auto_barrier=False,
 ):
   if has_barrier:
     barrier, *flat_args = flat_args
@@ -1172,6 +1175,7 @@ def _copy_gmem_to_smem_lowering(
     if (
         ctx.module_ctx.primitive_semantics == gpu_core.PrimitiveSemantics.Warpgroup
         and ctx.module_ctx.auto_barriers
+        and not unsafe_no_auto_barrier
     ):
       mgpu.warpgroup_barrier()  # Make sure all reads have completed.
 
@@ -1355,6 +1359,7 @@ def copy_gmem_to_smem(
     leader_tracked: CopyPartition | None = None,
     oob_mode: OOBFillMode | None = None,
     predicate: bool | jax.Array | None = None,
+    unsafe_no_auto_barrier: bool = False,
 ) -> None:
   """Asynchronously copies a GMEM reference to a SMEM reference.
 
@@ -1408,6 +1413,14 @@ def copy_gmem_to_smem(
     predicate: A boolean indicating whether the copy should be performed. If
       ``None``, the copy is always performed. If ``False``, neither the copy nor
       the barrier arrival is performed.
+    unsafe_no_auto_barrier: If True, this copy is issued without the warpgroup
+      barrier Pallas otherwise inserts before it (see
+      ``CompilerParams.unsafe_no_auto_barriers``, which drops every such
+      barrier in the kernel) to make sure every read of ``dst`` has completed.
+      The caller asserts that they have: a pipeline whose own synchronization
+      already orders every read of the slot before its refill, issuing a slot's
+      copies in pieces, pays that synchronization once rather than a barrier per
+      piece. Every other copy keeps its barrier.
 
   See also:
     :func:`jax.experimental.pallas.mosaic_gpu.barrier_arrive`
@@ -1460,6 +1473,7 @@ def copy_gmem_to_smem(
       oob_mode=oob_mode,
       has_barrier=has_barrier,
       has_user_predicate=predicate is not None,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
   return None
 

@@ -212,6 +212,47 @@ class CtaBarrierLoweringTest(jtu.JaxTestCase):
         jax.jit(kernel).trace().lower(lowering_platforms=("cuda",))
 
 
+class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
+  """CPU-runnable: a copy's own opt-out of the warpgroup barrier Pallas inserts
+  before it (`unsafe_no_auto_barrier`), the kernel's other barriers kept."""
+
+  def _warpgroup_barriers(self, **copy_kwargs):
+    @_kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        scratch_types=[plgpu.SMEM((256,), jnp.float32)],
+    )
+    def kernel(x_ref, o_ref, scratch_ref):
+      plgpu.copy_gmem_to_smem(
+          x_ref,
+          scratch_ref,
+          None,
+          oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+          **copy_kwargs,
+      )
+      plgpu.wait_gmem_to_smem(0)
+      o_ref[...] = scratch_ref[...] + 1
+
+    device = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA A100-SXM4-80GB", platform="gpu", num_cores=108,
+        compute_capability="8.0",
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with mock.patch.object(
+        mgpu, "warpgroup_barrier", wraps=mgpu.warpgroup_barrier
+    ) as barrier, jax.sharding.use_abstract_mesh(mesh):
+      jax.jit(kernel).trace(
+          jax.ShapeDtypeStruct((256,), jnp.float32)
+      ).lower(lowering_platforms=("cuda",))
+    return barrier.call_count
+
+  def test_a_copy_opted_out_drops_only_its_own_leading_barrier(self):
+    kept = self._warpgroup_barriers()
+    self.assertGreaterEqual(kept, 1)
+    self.assertEqual(
+        self._warpgroup_barriers(unsafe_no_auto_barrier=True), kept - 1
+    )
+
+
 class PredicateReductionLoweringTest(jtu.JaxTestCase):
 
   @parameterized.product(
