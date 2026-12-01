@@ -109,9 +109,15 @@ jobs:
           # libc++ dylib beside the system's, and its first compile threw std::bad_cast under
           # std::locale::operator== (46630915027, from libc++.1.0.dylib). Nor the system's, which lacks what
           # LLVM 22's headers call (46647770536: std::__1::__hash_memory undefined).
-          cxx="-nostdlib++ $ROOT/llvm/lib/libc++.a $ROOT/llvm/lib/libc++abi.a"
-          [ -f "$ROOT/llvm/lib/libc++.a" ] && [ -f "$ROOT/llvm/lib/libc++abi.a" ] ||
-            { echo "::error::the release holds no static libc++ and libc++abi"; ls "$ROOT/llvm/lib" | grep -i "c++"; exit 1; }
+          # Its unwinder static too, and any dylib no symbol is taken from dropped: with the static pair alone,
+          # flang still named the release's @rpath/libunwind.1.dylib, which no install of it carries
+          # (46652864543).
+          cxx="-nostdlib++ $ROOT/llvm/lib/libc++.a $ROOT/llvm/lib/libc++abi.a $ROOT/llvm/lib/libunwind.a"
+          cxx="$cxx -Wl,-dead_strip_dylibs"
+          for each in libc++.a libc++abi.a libunwind.a; do
+            [ -f "$ROOT/llvm/lib/$each" ] ||
+              { echo "::error::the release holds no $each"; ls "$ROOT/llvm/lib" | grep -iE "c\+\+|unwind"; exit 1; }
+          done
           echo "C++ runtime: $cxx"
           common+=(-DCMAKE_EXE_LINKER_FLAGS="$cxx" -DCMAKE_SHARED_LINKER_FLAGS="$cxx" -DCMAKE_MODULE_LINKER_FLAGS="$cxx")
           export CXX_RUNTIME="$cxx"
