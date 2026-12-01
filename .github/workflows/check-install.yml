@@ -1,0 +1,89 @@
+# A requirement set installed natively on hosted macOS and Windows runners, each cell its own machine and Python (a
+# free-threaded one among them, `3.14t`), from PyPI and the indexes named, then a small program run on the CPU: which
+# tags a Dew pin installs on today (Main, 2026-12-01: preserve every currently installable macOS and Windows tag, by
+# complete resolution, not by jaxlib's wheels alone), and a release's own jax and jaxlib (`version`) installing and
+# computing on each before Dew's pin moves to it. The indexes take priority over PyPI in their order, and a project
+# one serves comes from it alone (uv's first-index strategy). Reads no secret.
+name: check install
+run-name: check install ${{ inputs.label }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "what the set is, for the run's name"
+        required: true
+      requirements:
+        description: "the requirements file's text, base64"
+        required: true
+      indexes:
+        description: "the indexes before PyPI, space-separated, the first first"
+        required: true
+      cells:
+        description: 'a JSON list of {"runner": "macos-15" or "windows-latest", "python": e.g. "3.14t"}'
+        required: true
+      version:
+        description: "where set, the version jax and jaxlib must both be"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.cells) }}
+    name: ${{ matrix.runner }} ${{ matrix.python }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      REQUIREMENTS: ${{ inputs.requirements }}
+      INDEXES: ${{ inputs.indexes }}
+      VERSION: ${{ inputs.version }}
+      CELL: ${{ matrix.runner }} ${{ matrix.python }}
+    steps:
+      - name: The inputs are of their forms
+        run: |
+          [[ "$INDEXES" =~ ^https://[A-Za-z0-9./_-]+/simple/( https://[A-Za-z0-9./_-]+/simple/)*$ ]] || { echo "::error::indexes"; exit 1; }
+          [[ -z "$VERSION" || "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(\.post[0-9]+)?$ ]] || { echo "::error::version"; exit 1; }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          base64 -d <<< "$REQUIREMENTS" > "$RUNNER_TEMP/requirements.txt"
+          python -m pip install -q uv
+          extra=()
+          for index in $INDEXES; do extra+=(--extra-index-url "$index"); done
+          if python -m uv pip install --python "$(python -c 'import sys; print(sys.executable)')" \
+              --index-url https://pypi.org/simple "${extra[@]}" -r "$RUNNER_TEMP/requirements.txt" > "$RUNNER_TEMP/install.log" 2>&1; then
+            echo "| $CELL | installs |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            tail -n 25 "$RUNNER_TEMP/install.log"
+            echo "| $CELL | does not install: $(grep -m1 -E '^ *(error|×|╰─▶|hint|Because)' "$RUNNER_TEMP/install.log" | tr '|' '/' | cut -c1-300) |" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: A program on the CPU
+        run: |
+          python - <<'PY'
+          import os, sys, sysconfig
+          import jax
+          import jax.numpy as jnp
+          import jaxlib
+          import flax
+          version = os.environ["VERSION"]
+          assert not version or (jax.__version__, jaxlib.__version__) == (version, version), (jax.__version__, jaxlib.__version__)
+          assert jax.default_backend() == "cpu", jax.default_backend()
+          x = jnp.arange(8.0)
+          assert float(jax.jit(lambda v: (v * v).sum())(x)) == 140.0
+          assert float(jax.grad(lambda v: (v ** 3).sum())(x)[2]) == 12.0
+          print(sys.version, "free-threaded" if sysconfig.get_config_var("Py_GIL_DISABLED") else "GIL",
+                jax.__version__, jaxlib.__version__, flax.__version__)
+          PY
