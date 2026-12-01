@@ -457,7 +457,7 @@ def _dot_product_attention_fwd(
     cudnn_version, return_residual):
   # check if flash attention is supported for this attention pattern
   check_is_flash_attention(
-      query, key, value, layout, cudnn_version, bias is not None, False,
+      query, key, value, layout, cudnn_version, variadic_args[0], False,
       get_max_seg_per_batch(q_offsets) > 1, check_is_paged_attention(page_table_k),
       is_score_mod=score_mod is not None)
   outputs = _dot_product_attention_fwd_p_wrapper.bind(
@@ -478,7 +478,7 @@ def _dot_product_attention_fwd_rule(
     score_mod, cudnn_version, return_residual):
   # check if flash attention is supported for this attention pattern
   check_is_flash_attention(
-      query, key, value, layout, cudnn_version, bias is not None, True,
+      query, key, value, layout, cudnn_version, variadic_args[0], True,
       get_max_seg_per_batch(q_offsets) > 1, is_score_mod=score_mod is not None)
   outputs = _dot_product_attention_fwd_p_wrapper.bind(
       query, key, value, bias, q_seqlen, kv_seqlen, q_offsets, kv_offsets,

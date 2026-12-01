@@ -283,6 +283,17 @@ class DotProductAttentionTest(jtu.JaxTestCase):
         category=DeprecationWarning, message='`with mesh:` context manager'))
 
   @jtu.run_on_devices("cuda")
+  def test_sdpa_odd_lengths_without_bias(self):
+    q_shape, kv_shape = (2, 1, 2, 64), (2, 17, 2, 64)
+    shapes = (q_shape, kv_shape, kv_shape, q_shape)
+    operands = [jax.random.normal(k, shape, dtype=jnp.bfloat16)
+                for k, shape in zip(jax.random.split(jax.random.key(0), 4), shapes)]
+    def train(fn):
+      return jax.jit(partial(fn, scale=0.125, dropout_rate=0))(*operands)
+
+    self.assertAllClose(train(sdpa_train_ref), train(sdpa_train), atol=1e-2, rtol=1e-2)
+
+  @jtu.run_on_devices("cuda")
   def test_sdpa_large_head_size(self):
     if not jtu.is_cuda_compute_capability_equal("9.0"):
       self.skipTest("Requires Hopper arch")
