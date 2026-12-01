@@ -3,9 +3,9 @@
 # on it. rules_ml_toolchain's darwin Fortran toolchain reads Flang from its LLVM 22 repository, LLVM's macOS release,
 # which holds none (46581136525: its fortran_toolchain's analysis failed); here that repository is overridden, for this
 # build alone, by the same release with the attached Flang laid over it and its BUILD's empty Fortran targets filled
-# (the commit's own source unchanged). Bazel then builds the LAPACK (@lapack//:lapack) and jaxlib's LAPACK extension
-# (//jaxlib/cpu:_lapack) as build-jaxlib-part.yml configures macOS, and a process loads the extension and solves a
-# system through its LAPACK.
+# (the commit's own source unchanged). Bazel then builds the LAPACK (@lapack//:lapack), jaxlib's LAPACK extension
+# (//jaxlib/cpu:_lapack) and a C program linked against that LAPACK (written beside the source for this build alone)
+# as build-jaxlib-part.yml configures macOS, and the program solves a system through it, its loads printed.
 name: probe darwin lapack
 
 on:
@@ -68,6 +68,29 @@ jobs:
           grep -E "libc\+\+" loads.txt | sed 's/^dyld\[[0-9]*\]: //' | sort | uniq -c
           ! grep -E "libc\+\+(abi)?\.1\.0\.dylib|llvm22/lib/libc\+\+" loads.txt ||
             { echo "::error::Flang loaded the release's libc++"; exit 1; }
+      # An executable, not the extension: a Python extension links with its undefined symbols left to its loader
+      # (and exports none of LAPACK's), so only a program shows the link and the run (46665967898: ctypes could not
+      # load _lapack.so outside its Python).
+      - name: A C program that solves through the LAPACK, beside the source for this build alone
+        working-directory: jax
+        run: |
+          mkdir -p dew_probe
+          printf 'cc_binary(\n    name = "solve",\n    srcs = ["solve.c"],\n    deps = ["@lapack//:lapack"],\n)\n' > dew_probe/BUILD
+          cat > dew_probe/solve.c <<'C'
+          #include <math.h>
+          #include <stdio.h>
+          void dgesv_(const int *n, const int *nrhs, double *a, const int *lda, int *ipiv, double *b, const int *ldb,
+                      int *info);
+          int main(void) {
+            double a[9] = {4, 2, 0, 2, 5, 1, 0, 1, 3}; /* column-major, symmetric */
+            double b[3] = {2, 3, 1};
+            int n = 3, nrhs = 1, ipiv[3], info = -1;
+            dgesv_(&n, &nrhs, a, &n, ipiv, b, &n, &info);
+            double r[3] = {4 * b[0] + 2 * b[1] - 2, 2 * b[0] + 5 * b[1] + b[2] - 3, b[1] + 3 * b[2] - 1};
+            printf("info %d x %.17g %.17g %.17g residual %g %g %g\n", info, b[0], b[1], b[2], r[0], r[1], r[2]);
+            return info == 0 && fabs(r[0]) < 1e-12 && fabs(r[1]) < 1e-12 && fabs(r[2]) < 1e-12 ? 0 : 1;
+          }
+          C
       - name: LAPACK and jaxlib's LAPACK extension built with it, as build-jaxlib-part.yml configures macOS
         working-directory: jax
         run: |
@@ -82,7 +105,8 @@ jobs:
           command = shlex.split(line.split("[DRY RUN]", 1)[1])
           targets = [t for t in command if t.startswith("//") or (t.startswith("@") and not t.startswith("@@"))]
           print("build.py's targets:", targets)
-          command = [t for t in command if t not in targets] + ["@lapack//:lapack", "//jaxlib/cpu:_lapack"]
+          command = [t for t in command if t not in targets] + ["@lapack//:lapack", "//jaxlib/cpu:_lapack",
+                                                                "//dew_probe:solve"]
           print(shlex.join(command), flush=True)
           subprocess.run(command, check=True)
           base = subprocess.run([command[0], "info", "output_base"], capture_output=True, text=True, check=True).stdout.strip()
@@ -91,28 +115,13 @@ jobs:
           sys.exit(0 if kept == os.path.realpath(f"{os.environ['ROOT']}/llvm22") else "the override was not in force")
           PY
           ls -l bazel-bin/jaxlib/cpu/ | grep -i lapack
-      - name: The extension loaded and a system solved through its LAPACK
+      - name: The program linked and run, a system solved through the LAPACK, its loads printed
         working-directory: jax
         run: |
           set -euo pipefail
-          extension=$(ls bazel-bin/jaxlib/cpu/_lapack*.so | head -1)
-          otool -L "$extension"
-          nm -gU "$extension" | grep -E " _dgesv_$" || echo "dgesv_ not exported"
-          # The process's loads printed: which C++ and Fortran runtimes the built extension actually loads.
-          DYLD_PRINT_LIBRARIES=1 python3 - "$extension" 2> loads.txt <<'PY' || { cat loads.txt | grep -v "^dyld\[" | tail -n 30; exit 1; }
-          import ctypes, sys
-          lib = ctypes.CDLL(sys.argv[1])
-          a = (ctypes.c_double * 9)(4, 2, 0, 2, 5, 1, 0, 1, 3)  # column-major, symmetric
-          b = (ctypes.c_double * 3)(2, 3, 1)
-          n, nrhs, lda, ldb, info = (ctypes.c_int(3), ctypes.c_int(1), ctypes.c_int(3), ctypes.c_int(3), ctypes.c_int(0))
-          ipiv = (ctypes.c_int * 3)()
-          lib.dgesv_(ctypes.byref(n), ctypes.byref(nrhs), a, ctypes.byref(lda), ipiv, b, ctypes.byref(ldb), ctypes.byref(info))
-          x = list(b)
-          residual = [4 * x[0] + 2 * x[1] - 2, 2 * x[0] + 5 * x[1] + x[2] - 3, x[1] + 3 * x[2] - 1]
-          print("info", info.value, "x", x, "residual", residual)
-          sys.exit(0 if info.value == 0 and max(map(abs, residual)) < 1e-12 else 1)
-          PY
-          grep -E "libc\+\+|flang|Fortran|gfortran" loads.txt | sed 's/^dyld\[[0-9]*\]: //' | sort | uniq -c
-          grep -q "^dyld\[" loads.txt || echo "no loads printed (DYLD_PRINT_LIBRARIES not honoured by this python)"
-          ! grep -E "libc\+\+(abi)?\.1\.0\.dylib|llvm22/lib/" loads.txt ||
-            { echo "::error::the extension loaded a runtime of the release's"; exit 1; }
+          otool -L bazel-bin/jaxlib/cpu/_lapack.so
+          otool -L bazel-bin/dew_probe/solve
+          DYLD_PRINT_LIBRARIES=1 bazel-bin/dew_probe/solve 2> loads.txt
+          sed 's/^dyld\[[0-9]*\]: //' loads.txt | sort | uniq -c
+          ! grep -E "libc\+\+(abi)?\.1\.0\.dylib|llvm22/lib/|libgfortran" loads.txt ||
+            { echo "::error::the program loaded a runtime of the release's or GNU's"; exit 1; }
