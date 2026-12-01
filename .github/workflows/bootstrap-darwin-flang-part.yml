@@ -93,6 +93,15 @@ jobs:
           common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
                   -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_C_COMPILER="$ROOT/llvm/bin/clang"
                   -DCMAKE_CXX_COMPILER="$ROOT/llvm/bin/clang++" -DLLVM_DIR="$ROOT/llvm/lib/cmake/llvm")
+          # The C++ runtime a link takes: the release's libc++ is static with its ABI library apart, and the driver's
+          # own -lc++ finds it first under LLVM's -L (-search_paths_first), so libc++abi.a is linked beside it
+          # (46587857395: operator new and __cxa_guard_acquire undefined linking flang-22); a release without one
+          # links the SDK's libc++, which carries its ABI.
+          cxx="-lc++abi"
+          [ -f "$ROOT/llvm/lib/libc++abi.a" ] || cxx="-nostdlib++ $sdk/usr/lib/libc++.tbd"
+          echo "C++ runtime: $cxx"
+          common+=(-DCMAKE_EXE_LINKER_FLAGS="$cxx" -DCMAKE_SHARED_LINKER_FLAGS="$cxx" -DCMAKE_MODULE_LINKER_FLAGS="$cxx")
+          export CXX_RUNTIME="$cxx"
           # Flang's compiles take up to some GB each: two at once in the runner's 7 GiB, its links one.
           [ -f build/build.ninja ] || cmake -S src/flang -B build "${common[@]}" \
             -DMLIR_DIR="$ROOT/llvm/lib/cmake/mlir" -DCLANG_DIR="$ROOT/llvm/lib/cmake/clang" \
@@ -140,6 +149,7 @@ jobs:
                       "cmake", "-S", f"{root}/src/runtimes", "-B", f"{root}/build-rt", "-G", "Ninja",
                       "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_OSX_DEPLOYMENT_TARGET={env['MACOSX_DEPLOYMENT_TARGET']}",
                       f"-DCMAKE_OSX_SYSROOT={sdk}", f"-DCMAKE_C_COMPILER={root}/llvm/bin/clang",
+                      f"-DCMAKE_EXE_LINKER_FLAGS={env['CXX_RUNTIME']}", f"-DCMAKE_SHARED_LINKER_FLAGS={env['CXX_RUNTIME']}",
                       f"-DCMAKE_CXX_COMPILER={root}/llvm/bin/clang++", f"-DLLVM_DIR={root}/llvm/lib/cmake/llvm",
                       f"-DCMAKE_Fortran_COMPILER={root}/out/bin/flang", "-DCMAKE_Fortran_COMPILER_WORKS=ON",
                       "-DLLVM_ENABLE_RUNTIMES=flang-rt", "-DFLANG_RT_ENABLE_STATIC=ON", "-DFLANG_RT_ENABLE_SHARED=OFF",
