@@ -163,8 +163,13 @@ jobs:
             # names the paths of Google's image, none of which this runner holds; win_clang's toolchain is Bazel's
             # own from the runner's MSVC and the LLVM build.py compiles with (BAZEL_LLVM), COMPILER_MSVC stated as
             # Google's toolchains state it, and LLVM 22: its builtin _m_prefetchw the runner's SDK needs (21 on),
-            # and the runner's STL now asks Clang 22 or newer (46571922240: STL1000 under 21.1.8).
+            # and the runner's STL now asks Clang 22 or newer (46571922240: STL1000 under 21.1.8). Its Python tools'
+            # runfiles a tree and no zip, as upstream's Windows release build states them (.bazelrc's
+            # rbe_windows_amd64): with neither, the wheel builder run as a tool from a disk cache's outputs found no
+            # platform_tags (46710150931; probe-windows-wheel-tool.yml, 46743621935: reproduced under the default
+            # from that cache, gone under these).
             Windows) config=(--bazel_options=--config=clang_local --bazel_options=--compiler=clang-cl
+                             --bazel_options=--enable_runfiles --bazel_options=--nobuild_python_zip
                              --bazel_options=--extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
                              --bazel_options=--extra_execution_platforms=//jax/tools/toolchains:x64_windows-clang-cl
                              --bazel_options=--copt=-Werror=mismatched-tags
@@ -325,7 +330,12 @@ jobs:
               if code == "the disk":
                   sys.exit(f"cp{python}: stopped with {free:.1f} GiB left on {volume}, short of the build's room")
               if code != 0:
-                  # A build that failed fails the part: no later part runs it again.
+                  # A build that failed fails the part: no later part runs it again. Its disk cache is kept
+                  # (`failed`), Bazel's server stopped first, so a run resumed from it after a fix rebuilds only
+                  # what the fix changed (46710150931 failed in its wheel's last action and kept none).
+                  stopped()
+                  with open(env["GITHUB_OUTPUT"], "a") as output:
+                      output.write("failed=true\n")
                   sys.exit(f"cp{python}: the build exited {code}")
               # Its wheel kept only once its build and the builder's copy of it ended: exactly one, of its name.
               made = glob.glob(os.path.join(out, "*.whl"))
@@ -350,7 +360,7 @@ jobs:
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         id: disk
-        if: steps.build.outputs.done == 'false' && !inputs.last
+        if: (steps.build.outputs.done == 'false' && !inputs.last) || (failure() && steps.build.outputs.failed == 'true')
         with:
           name: disk-${{ inputs.runner }}-${{ inputs.part }}
           # Bazel's own scratch (tmp/) left out: only its finished entries are the next part's.
