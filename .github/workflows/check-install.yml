@@ -97,6 +97,14 @@ jobs:
           x = jnp.arange(8.0)
           assert float(jax.jit(lambda v: (v * v).sum())(x)) == 140.0
           assert float(jax.grad(lambda v: (v ** 3).sum())(x)[2]) == 12.0
+          # Through jaxlib's LAPACK extension (getrf and getrs on the CPU), its ABI the installed Python's.
+          a = jnp.array([[4.0, 2.0, 0.0], [2.0, 5.0, 1.0], [0.0, 1.0, 3.0]])
+          b = jnp.array([2.0, 3.0, 1.0])
+          solved = jax.jit(jnp.linalg.solve)(a, b)
+          residual = float(jnp.abs(a @ solved - b).max())
+          assert residual < 1e-5, residual
+          lu = jax.jit(jax.scipy.linalg.lu_factor)(a)
+          print("LAPACK solve residual", residual, "lu pivots", lu[1].tolist())
           print(sys.version, "free-threaded" if sysconfig.get_config_var("Py_GIL_DISABLED") else "GIL",
                 jax.__version__, jaxlib.__version__, flax.__version__)
           PY
