@@ -274,6 +274,9 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
     )
     def kernel(x_ref, o_ref, scratch_ref, *barrier):
       for _ in range(2):
+        # The slot read, then refilled with no barrier between them but the
+        # one its copy's lowering inserts.
+        held = scratch_ref[...]
         plgpu.copy_gmem_to_smem(
             x_ref,
             scratch_ref,
@@ -285,7 +288,7 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
           plgpu.barrier_wait(barrier[0])
         else:
           plgpu.wait_gmem_to_smem(0)
-        o_ref[...] = scratch_ref[...] + 1
+        o_ref[...] = held + scratch_ref[...]
 
     device = jax.sharding.AbstractDevice(
         device_kind=device_kind, platform="gpu", num_cores=108,
@@ -307,9 +310,9 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
   def test_warpgroup_semantics_opted_out_copies_drop_only_their_barriers(
       self, device_kind, capability
   ):
-    # Each of the kernel's two copies follows its destination's reads, so the
-    # dialect lowering puts a warpgroup barrier before each; opted out, both
-    # go and every other barrier of the kernel stays.
+    # Each of the kernel's two copies follows a read of its destination with no
+    # barrier between, so the dialect lowering puts a warpgroup barrier before
+    # each; opted out, both go and every other barrier of the kernel stays.
     kept = self._dialect_barriers(device_kind, capability)
     self.assertGreaterEqual(kept, 2)
     self.assertEqual(
