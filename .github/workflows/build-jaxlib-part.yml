@@ -224,6 +224,10 @@ jobs:
                   time.sleep(min(2, max(until - time.monotonic(), 0)))
               raise SystemExit(f"Bazel's server {pid} still runs: no disk cache is kept")
 
+          # The volume the build's trees are on (`BASE`), and the room below which a build is stopped.
+          volume = (os.path.splitdrive(base)[0] + os.sep) if windows else env["RUNNER_TEMP"]
+          ROOM_FLOOR = 4 * 2**30
+          print(f"{volume}: {shutil.disk_usage(volume).free / 2**30:.1f} GiB free before the build")
           for python in pythons:
               if built(python):
                   continue
@@ -244,24 +248,36 @@ jobs:
                       stdout=log, stderr=subprocess.STDOUT,
                       creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
                       start_new_session=not windows)
-                  try:
-                      code = process.wait(timeout=left)
-                  except subprocess.TimeoutExpired:
-                      # The client's tree interrupted (on macOS its Bazel client cancels the build), then the
-                      # server stopped below.
-                      if windows:
-                          subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], timeout=120, check=False)
-                      else:
-                          os.killpg(process.pid, signal.SIGINT)
-                          try:
-                              process.wait(timeout=300)
-                          except subprocess.TimeoutExpired:
-                              os.killpg(process.pid, signal.SIGKILL)
-                      process.wait(timeout=120)
-                      code = "the deadline"
+                  # Waited on a minute at a time, the volume's room read each time: a build stops at the deadline,
+                  # or where its volume nears full, so its errors and the runner's own log are still written
+                  # (46626527161: C: filled, the job's log lost with it).
+                  code = None
+                  while code is None:
+                      try:
+                          code = process.wait(timeout=max(1.0, min(60.0, left - (time.time() - started))))
+                      except subprocess.TimeoutExpired:
+                          stop = ("the deadline" if time.time() - started >= left else
+                                  "the disk" if shutil.disk_usage(volume).free < ROOM_FLOOR else None)
+                          if stop is None:
+                              continue
+                          # The client's tree interrupted (on macOS its Bazel client cancels the build), then the
+                          # server stopped below.
+                          if windows:
+                              subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], timeout=120,
+                                             check=False)
+                          else:
+                              os.killpg(process.pid, signal.SIGINT)
+                              try:
+                                  process.wait(timeout=300)
+                              except subprocess.TimeoutExpired:
+                                  os.killpg(process.pid, signal.SIGKILL)
+                          process.wait(timeout=120)
+                          code = stop
+              free = shutil.disk_usage(volume).free / 2**30
+              print(f"cp{python}: exit {code} after {time.time() - started:.0f} s; {volume} {free:.1f} GiB free")
               with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
                   summary.write(f"| {env['RUNNER']} | part {env['PART']} | cp{python} | "
-                                f"{time.time() - started:.0f} s | exit {code} |\n")
+                                f"{time.time() - started:.0f} s | exit {code} | {free:.1f} GiB free |\n")
               # Bazel's summary and errors alone, never its option or target echoes.
               with open(log_path, errors="replace") as log:
                   said = [line for line in log if line.startswith(("ERROR: ", "INFO: Elapsed", "INFO: Build completed"))
@@ -269,6 +285,8 @@ jobs:
               print("".join(said[-30:]))
               if code == "the deadline":
                   break
+              if code == "the disk":
+                  sys.exit(f"cp{python}: stopped with {free:.1f} GiB left on {volume}, short of the build's room")
               if code != 0:
                   # A build that failed fails the part: no later part runs it again.
                   sys.exit(f"cp{python}: the build exited {code}")

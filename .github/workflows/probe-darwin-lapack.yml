@@ -98,7 +98,8 @@ jobs:
           extension=$(ls bazel-bin/jaxlib/cpu/_lapack*.so | head -1)
           otool -L "$extension"
           nm -gU "$extension" | grep -E " _dgesv_$" || echo "dgesv_ not exported"
-          python3 - "$extension" <<'PY'
+          # The process's loads printed: which C++ and Fortran runtimes the built extension actually loads.
+          DYLD_PRINT_LIBRARIES=1 python3 - "$extension" 2> loads.txt <<'PY' || { cat loads.txt | grep -v "^dyld\[" | tail -n 30; exit 1; }
           import ctypes, sys
           lib = ctypes.CDLL(sys.argv[1])
           a = (ctypes.c_double * 9)(4, 2, 0, 2, 5, 1, 0, 1, 3)  # column-major, symmetric
@@ -111,3 +112,7 @@ jobs:
           print("info", info.value, "x", x, "residual", residual)
           sys.exit(0 if info.value == 0 and max(map(abs, residual)) < 1e-12 else 1)
           PY
+          grep -E "libc\+\+|flang|Fortran|gfortran" loads.txt | sed 's/^dyld\[[0-9]*\]: //' | sort | uniq -c
+          grep -q "^dyld\[" loads.txt || echo "no loads printed (DYLD_PRINT_LIBRARIES not honoured by this python)"
+          ! grep -E "libc\+\+(abi)?\.1\.0\.dylib|llvm22/lib/" loads.txt ||
+            { echo "::error::the extension loaded a runtime of the release's"; exit 1; }
