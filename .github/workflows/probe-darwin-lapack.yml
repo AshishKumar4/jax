@@ -1,0 +1,174 @@
+# Whether the fork's LAPACK compiles, links and runs on GitHub's hosted macOS arm64 runner with the Flang that
+# bootstrap-darwin-flang.yml built and attached (toolchain-flang-22.1.8-darwin-arm64), before a jaxlib build is spent
+# on it. rules_ml_toolchain's darwin Fortran toolchain reads Flang from its LLVM 22 repository, LLVM's macOS release,
+# which holds none (46581136525: its fortran_toolchain's analysis failed); here that repository is overridden, for this
+# build alone, by the same release with the attached Flang laid over it and its BUILD's empty Fortran targets filled
+# (the commit's own source unchanged). Bazel then builds the LAPACK (@lapack//:lapack) and jaxlib's LAPACK extension
+# (//jaxlib/cpu:_lapack) as build-jaxlib-part.yml configures macOS, and a process loads the extension and solves a
+# system through its LAPACK.
+name: probe darwin lapack
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "the fork commit, full sha (release/0.12.2.post4's)"
+        required: true
+      flang_sha256:
+        description: "the attached flang-22.1.8-darwin-arm64.tar.xz's sha256"
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE: toolchain-flang-22.1.8-darwin-arm64
+  PACK: flang-22.1.8-darwin-arm64
+  LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-macOS-ARM64.tar.xz
+  LLVM_SHA256: f260f4f7c0d430828a81ae8a3826a1d63fc0963ec2459489308cc23b1f7eab4f
+  # rules_ml_toolchain as the commit's MODULE.bazel pins it (archive_override), whose darwin LLVM 22 BUILD is filled.
+  RMT_URL: https://github.com/google-ml-infra/rules_ml_toolchain/archive/67e42f8f65bb7717ed1551b5e457af8dd8ea46ed.tar.gz
+  RMT_SHA256: 537ec7cf1cae423ac5526719a8bb4912e805e349ca960a37f24b820ec3a164b5
+  RMT_PREFIX: rules_ml_toolchain-67e42f8f65bb7717ed1551b5e457af8dd8ea46ed
+  # The repository the override replaces, by its canonical name (rules_ml_toolchain's toolchain_ext's).
+  REPO: rules_ml_toolchain++toolchain_ext+llvm22_darwin_aarch64
+  ROOT: /Users/runner/lapack-probe
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      REF: ${{ inputs.ref }}
+      FLANG_SHA256: ${{ inputs.flang_sha256 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The inputs are of their forms
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
+          [[ "$FLANG_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::flang_sha256"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: jax
+          persist-credentials: false
+      - name: The overriding LLVM repository, its Flang the attached one
+        run: |
+          set -euo pipefail
+          mkdir -p "$ROOT" && cd "$ROOT"
+          curl -sSfL --retry 3 -o llvm.tar.xz "$LLVM_URL"
+          echo "$LLVM_SHA256  llvm.tar.xz" | shasum -a 256 -c -
+          mkdir llvm22 && tar -xJf llvm.tar.xz -C llvm22 --strip-components=1 && rm llvm.tar.xz
+          gh release download "$RELEASE" -R "$GITHUB_REPOSITORY" -p "$PACK.tar.xz"
+          echo "$FLANG_SHA256  $PACK.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$PACK.tar.xz" && cp -R "$PACK"/bin "$PACK"/include "$PACK"/lib llvm22/ && rm -rf "$PACK" "$PACK.tar.xz"
+          curl -sSfL --retry 3 -o rmt.tar.gz "$RMT_URL"
+          echo "$RMT_SHA256  rmt.tar.gz" | shasum -a 256 -c -
+          tar -xzf rmt.tar.gz "$RMT_PREFIX/common/config/llvm22_darwin_aarch64.BUILD"
+          cd llvm22
+          runtime=$(find lib -name libflang_rt.runtime.a | head -1)
+          [ -n "$runtime" ] || { echo "::error::no libflang_rt.runtime.a in $PACK"; exit 1; }
+          decimal=$(find lib -name libFortranDecimal.a | head -1)
+          echo "runtime $runtime; decimal ${decimal:-none (in the runtime)}"
+          # The release's BUILD to its Fortran section, which is empty there, then that section filled as the Linux
+          # LLVM 22 repositories fill theirs (llvm22_linux_x86_64.BUILD).
+          build="$ROOT/$RMT_PREFIX/common/config/llvm22_darwin_aarch64.BUILD"
+          line=$(grep -n "^# Fortran (not bundled" "$build" | cut -d: -f1)
+          [ -n "$line" ] || { echo "::error::no Fortran section in $build"; exit 1; }
+          { head -n $((line - 1)) "$build"
+            cat <<EOF
+          # Fortran: the attached $PACK ($FLANG_SHA256), laid over the release by probe-darwin-lapack.yml.
+
+          filegroup(
+              name = "flang",
+              srcs = glob(["bin/flang", "bin/flang-*"]),
+              visibility = ["//visibility:public"],
+          )
+
+          cc_toolchain_import(
+              name = "flang_incs",
+              hdrs = glob(["include/flang/**"]),
+              includes = ["include/flang"],
+              visibility = ["//visibility:public"],
+          )
+
+          cc_toolchain_import(
+              name = "libfortran_runtime",
+              static_library = "$runtime",
+              visibility = ["//visibility:private"],
+          )
+          EOF
+            if [ -n "$decimal" ]; then cat <<EOF
+
+          cc_toolchain_import(
+              name = "libfortran_decimal",
+              static_library = "$decimal",
+              visibility = ["//visibility:private"],
+          )
+          EOF
+            fi
+            cat <<EOF
+
+          cc_toolchain_import(
+              name = "fortran_libs",
+              deps = [":libfortran_runtime"$( [ -n "$decimal" ] && echo ', ":libfortran_decimal"')],
+              visibility = ["//visibility:public"],
+          )
+
+          filegroup(
+              name = "fortran_main",
+              srcs = [],
+              visibility = ["//visibility:public"],
+          )
+          EOF
+          } > BUILD.bazel
+          touch REPO.bazel
+          tail -n 45 BUILD.bazel
+          bin/flang --version | head -1
+      - name: LAPACK and jaxlib's LAPACK extension built with it, as build-jaxlib-part.yml configures macOS
+        working-directory: jax
+        run: |
+          set -euo pipefail
+          # build.py's own command for the macOS jaxlib (its dry run), the override added and its targets replaced.
+          python3 build/build.py build --wheels=jaxlib --python_version=3.12 --dry_run \
+            --bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0 \
+            --bazel_options=--repo_env=LLVM_VERSION=22 "--bazel_options=--override_repository=$REPO=$ROOT/llvm22" 2>&1 | tee dry.txt
+          python3 - <<'PY'
+          import os, shlex, subprocess, sys
+          line = next(l for l in open("dry.txt") if "[DRY RUN]" in l and " build " in l)
+          command = shlex.split(line.split("[DRY RUN]", 1)[1])
+          targets = [t for t in command if t.startswith("//") or (t.startswith("@") and not t.startswith("@@"))]
+          print("build.py's targets:", targets)
+          command = [t for t in command if t not in targets] + ["@lapack//:lapack", "//jaxlib/cpu:_lapack"]
+          print(shlex.join(command), flush=True)
+          subprocess.run(command, check=True)
+          base = subprocess.run([command[0], "info", "output_base"], capture_output=True, text=True, check=True).stdout.strip()
+          kept = os.path.realpath(f"{base}/external/{os.environ['REPO']}")
+          print("the overridden repository:", kept)
+          sys.exit(0 if kept == os.path.realpath(f"{os.environ['ROOT']}/llvm22") else "the override was not in force")
+          PY
+          ls -l bazel-bin/jaxlib/cpu/ | grep -i lapack
+      - name: The extension loaded and a system solved through its LAPACK
+        working-directory: jax
+        run: |
+          set -euo pipefail
+          extension=$(ls bazel-bin/jaxlib/cpu/_lapack*.so | head -1)
+          otool -L "$extension"
+          nm -gU "$extension" | grep -E " _dgesv_$" || echo "dgesv_ not exported"
+          python3 - "$extension" <<'PY'
+          import ctypes, sys
+          lib = ctypes.CDLL(sys.argv[1])
+          a = (ctypes.c_double * 9)(4, 2, 0, 2, 5, 1, 0, 1, 3)  # column-major, symmetric
+          b = (ctypes.c_double * 3)(2, 3, 1)
+          n, nrhs, lda, ldb, info = (ctypes.c_int(3), ctypes.c_int(1), ctypes.c_int(3), ctypes.c_int(3), ctypes.c_int(0))
+          ipiv = (ctypes.c_int * 3)()
+          lib.dgesv_(ctypes.byref(n), ctypes.byref(nrhs), a, ctypes.byref(lda), ipiv, b, ctypes.byref(ldb), ctypes.byref(info))
+          x = list(b)
+          residual = [4 * x[0] + 2 * x[1] - 2, 2 * x[0] + 5 * x[1] + x[2] - 3, x[1] + 3 * x[2] - 1]
+          print("info", info.value, "x", x, "residual", residual)
+          sys.exit(0 if info.value == 0 and max(map(abs, residual)) < 1e-12 else 1)
+          PY
