@@ -1,0 +1,231 @@
+# One part of bootstrap-darwin-flang.yml: Flang 22.1.8 and its Darwin runtime built natively on GitHub's hosted macOS
+# arm64 runner from LLVM's pinned source, apart from LLVM (flang/CMakeLists.txt's standalone mode, as Homebrew's
+# formula builds it) against LLVM's own macOS arm64 release of the same version, whose LLVM, MLIR and Clang CMake
+# packages, libraries and table generators it reads (probe-darwin-flang.yml, 46587040618), and which holds no Flang
+# (46586215535: LLVM's Release.cmake leaves Flang out on Darwin for llvm-project issue 160546's test failures). The
+# earlier part's build tree restored (a tar, so Ninja reads the times it wrote), the build goes on until the part's
+# deadline; the last part's finished Flang and runtime are installed, proved on a Fortran program and packed.
+name: bootstrap darwin flang part
+
+on:
+  workflow_call:
+    inputs:
+      part:
+        type: number
+        required: true
+      last:
+        type: boolean
+        default: false
+      tree:
+        description: "the artifact ID of the earlier part's build tree"
+        type: string
+        default: ""
+    outputs:
+      done:
+        value: ${{ jobs.build.outputs.done }}
+      tree:
+        value: ${{ jobs.build.outputs.tree }}
+      packed:
+        value: ${{ jobs.build.outputs.packed }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  VERSION: 22.1.8
+  RELEASE_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-macOS-ARM64.tar.xz
+  RELEASE_SHA256: f260f4f7c0d430828a81ae8a3826a1d63fc0963ec2459489308cc23b1f7eab4f
+  SOURCE_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/llvm-project-22.1.8.src.tar.xz
+  SOURCE_SHA256: 922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888
+  # The deployment target jaxlib's macOS wheels state (build-jaxlib-part.yml's --macos_minimum_os).
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  ROOT: /Users/runner/fl
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.wanted.outputs.done }}
+      tree: ${{ steps.tree.outputs.artifact-id }}
+      packed: ${{ steps.packed.outputs.artifact-id }}
+    env:
+      PART: ${{ inputs.part }}
+      LAST: ${{ inputs.last }}
+      TREE_ID: ${{ inputs.tree }}
+    steps:
+      - name: The part's clock
+        run: |
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
+          [[ "$PART" == 1 || -n "$TREE_ID" ]] || { echo "::error::part $PART continues no build tree"; exit 1; }
+          mkdir -p "$ROOT"
+          # Ninja and CMake, the build's tools (never its compiler, which is LLVM's release).
+          command -v ninja > /dev/null || brew install ninja
+          ninja --version; cmake --version | head -1
+      - name: LLVM's release and source, verified
+        run: |
+          cd "$ROOT"
+          curl -sSfL --retry 3 -o llvm.tar.xz "$RELEASE_URL"
+          echo "$RELEASE_SHA256  llvm.tar.xz" | shasum -a 256 -c -
+          mkdir llvm && tar -xJf llvm.tar.xz -C llvm --strip-components=1 && rm llvm.tar.xz
+          curl -sSfL --retry 3 -o src.tar.xz "$SOURCE_URL"
+          echo "$SOURCE_SHA256  src.tar.xz" | shasum -a 256 -c -
+          mkdir src && tar -xJf src.tar.xz -C src --strip-components=1 && rm src.tar.xz
+          "$ROOT/llvm/bin/clang" --version | head -1
+          df -h "$ROOT" | tail -1
+      - uses: actions/download-artifact@v4
+        if: inputs.part > 1
+        with:
+          artifact-ids: ${{ inputs.tree }}
+          path: ${{ env.ROOT }}/kept
+          merge-multiple: true
+      - name: Build
+        id: wanted
+        run: |
+          cd "$ROOT"
+          if [ -f kept/tree.tar ]; then tar -xf kept/tree.tar -C "$ROOT" && rm -rf kept; fi
+          sdk=$(xcrun --show-sdk-path)
+          common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
+                  -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_C_COMPILER="$ROOT/llvm/bin/clang"
+                  -DCMAKE_CXX_COMPILER="$ROOT/llvm/bin/clang++" -DLLVM_DIR="$ROOT/llvm/lib/cmake/llvm")
+          # Flang's compiles take up to some GB each: two at once in the runner's 7 GiB, its links one.
+          [ -f build/build.ninja ] || cmake -S src/flang -B build "${common[@]}" \
+            -DMLIR_DIR="$ROOT/llvm/lib/cmake/mlir" -DCLANG_DIR="$ROOT/llvm/lib/cmake/clang" \
+            -DFLANG_INCLUDE_TESTS=OFF -DLLVM_RAM_PER_COMPILE_JOB=3000 -DLLVM_RAM_PER_LINK_JOB=7000 \
+            -DCMAKE_INSTALL_PREFIX="$ROOT/out" > configure.log 2>&1 || { tail -n 60 configure.log; exit 1; }
+          python3 - <<'PY'
+          import os, signal, subprocess, sys, time
+          env = os.environ
+          root = env["ROOT"]
+          # Builds end 290 minutes into the job: its last 65 pack and upload a build tree of some GB.
+          deadline = int(env["STARTED"]) + 290 * 60
+
+          def ninja(directory, log):
+              left = deadline - time.time()
+              if left < 300:
+                  return "the deadline"
+              with open(log, "a") as out:
+                  process = subprocess.Popen(["ninja", "-C", directory], stdout=out, stderr=subprocess.STDOUT,
+                                             start_new_session=True)
+                  try:
+                      return process.wait(timeout=left)
+                  except subprocess.TimeoutExpired:
+                      # Ninja finishes no new edge once interrupted and keeps its log as it stands.
+                      os.killpg(process.pid, signal.SIGINT)
+                      process.wait(timeout=600)
+                      return "the deadline"
+
+          def said(log):
+              with open(log, errors="replace") as lines:
+                  tail = lines.readlines()[-25:]
+              print("".join(tail))
+
+          code = ninja(f"{root}/build", f"{root}/flang.log")
+          said(f"{root}/flang.log")
+          if code not in (0, "the deadline"):
+              sys.exit(f"flang's build exited {code}")
+          done = code == 0
+          if done:
+              # The runtime, by the Flang just built: static, for the wheel's deployment target.
+              if not os.path.exists(f"{root}/build-rt/build.ninja"):
+                  subprocess.run(["cmake", "--install", f"{root}/build"], check=True, stdout=subprocess.DEVNULL)
+                  sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True,
+                                       check=True).stdout.strip()
+                  subprocess.run([
+                      "cmake", "-S", f"{root}/src/runtimes", "-B", f"{root}/build-rt", "-G", "Ninja",
+                      "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_OSX_DEPLOYMENT_TARGET={env['MACOSX_DEPLOYMENT_TARGET']}",
+                      f"-DCMAKE_OSX_SYSROOT={sdk}", f"-DCMAKE_C_COMPILER={root}/llvm/bin/clang",
+                      f"-DCMAKE_CXX_COMPILER={root}/llvm/bin/clang++", f"-DLLVM_DIR={root}/llvm/lib/cmake/llvm",
+                      f"-DCMAKE_Fortran_COMPILER={root}/out/bin/flang", "-DCMAKE_Fortran_COMPILER_WORKS=ON",
+                      "-DLLVM_ENABLE_RUNTIMES=flang-rt", "-DFLANG_RT_ENABLE_STATIC=ON", "-DFLANG_RT_ENABLE_SHARED=OFF",
+                      "-DFLANG_RT_INCLUDE_TESTS=OFF", "-DLLVM_INCLUDE_TESTS=OFF", f"-DLLVM_BINARY_DIR={root}/llvm",
+                      f"-DCMAKE_INSTALL_PREFIX={root}/out"], check=True, stdout=open(f"{root}/rt-configure.log", "w"),
+                      stderr=subprocess.STDOUT)
+              code = ninja(f"{root}/build-rt", f"{root}/rt.log")
+              said(f"{root}/rt.log")
+              if code not in (0, "the deadline"):
+                  sys.exit(f"flang-rt's build exited {code}")
+              done = code == 0
+              if done:
+                  subprocess.run(["cmake", "--install", f"{root}/build-rt"], check=True, stdout=subprocess.DEVNULL)
+          with open(env["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"done={'true' if done else 'false'}\n")
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"| part {env['PART']} | {(time.time() - int(env['STARTED'])) / 60:.0f} min | done {done} |\n")
+          PY
+      - name: The build tree kept for the next part
+        if: steps.wanted.outputs.done == 'false' && !inputs.last
+        run: |
+          cd "$ROOT" && tar -cf tree.tar build $( [ -d build-rt ] && echo build-rt out ) && ls -l tree.tar
+      - uses: actions/upload-artifact@v4
+        id: tree
+        if: steps.wanted.outputs.done == 'false' && !inputs.last
+        with:
+          name: flang-tree-${{ inputs.part }}
+          path: ${{ env.ROOT }}/tree.tar
+          compression-level: 1
+          retention-days: 3
+      - name: Flang and its runtime proved on a Fortran program, and packed
+        if: steps.wanted.outputs.done == 'true'
+        run: |
+          cd "$ROOT"
+          out="$ROOT/out" sdk=$(xcrun --show-sdk-path)
+          file "$out/bin/flang"; otool -L "$out/bin/flang"
+          "$out/bin/flang" --version
+          runtime=$(find "$out/lib" -name 'libflang_rt.runtime.a' | head -1)
+          [ -n "$runtime" ] || { echo "::error::no libflang_rt.runtime.a under $out/lib"; find "$out/lib" | head -40; exit 1; }
+          echo "runtime: ${runtime#$out/}"
+          # Each object of the runtime states the deployment target the wheel does, or an older one.
+          minos=$(otool -l "$runtime" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; b=0}' | sort -uV)
+          echo "runtime minos: $minos"
+          [ "$(printf '%s\n' $minos "$MACOSX_DEPLOYMENT_TARGET" | sort -V | tail -1)" = "$MACOSX_DEPLOYMENT_TARGET" ] ||
+            { echo "::error::runtime objects target past $MACOSX_DEPLOYMENT_TARGET"; exit 1; }
+          cat > t.f90 <<'F'
+          program t
+            use iso_c_binding
+            implicit none
+            real(c_double) :: a(3) = [1d0, 2d0, 3d0]
+            if (abs(norm2(a) - sqrt(14d0)) > 1d-12) stop 1
+            print *, 'sum', sum(a), 'norm', norm2(a)
+          end program
+          F
+          "$out/bin/flang" -isysroot "$sdk" -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -o t t.f90 \
+            -L"$(dirname "$runtime")"
+          ./t
+          otool -L t
+          # Whatever the program loads is the system's: no path of the runner's build or LLVM.
+          ! otool -L t | tail -n +2 | grep -v -E '^\s*/usr/lib/|^\s*/System/' || { echo "::error::t loads a non-system library"; exit 1; }
+          pack="flang-$VERSION-darwin-arm64"
+          mkdir -p "$pack" && cp -R "$out/bin" "$out/include" "$out/lib" "$pack/"
+          tar -cJf "$pack.tar.xz" "$pack"
+          shasum -a 256 "$pack.tar.xz" | tee "$pack.tar.xz.sha256"
+          { echo "LLVM $VERSION source $SOURCE_SHA256, release $RELEASE_SHA256"; echo "deployment target $MACOSX_DEPLOYMENT_TARGET";
+            echo "runtime ${runtime#$out/}"; "$out/bin/flang" --version | head -1; } > "$pack.provenance"
+      - uses: actions/upload-artifact@v4
+        id: packed
+        if: steps.wanted.outputs.done == 'true'
+        with:
+          name: flang-darwin-arm64
+          path: |
+            ${{ env.ROOT }}/flang-*-darwin-arm64.tar.xz
+            ${{ env.ROOT }}/flang-*-darwin-arm64.tar.xz.sha256
+            ${{ env.ROOT }}/flang-*-darwin-arm64.provenance
+          compression-level: 0
+          retention-days: 30
+      - name: The last part left the build unfinished
+        if: steps.wanted.outputs.done == 'false' && inputs.last
+        run: |
+          echo "::error::the last part ended with the build unfinished"
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: flang-logs-${{ inputs.part }}
+          path: |
+            ${{ env.ROOT }}/*.log
+          retention-days: 7

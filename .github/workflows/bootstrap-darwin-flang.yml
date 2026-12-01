@@ -1,0 +1,72 @@
+# Flang 22.1.8 and its Darwin arm64 runtime, bootstrapped natively on GitHub's hosted macOS runner from LLVM's
+# pinned source (bootstrap-darwin-flang-part.yml, in up to three parts that carry the build tree), for jaxlib's
+# LAPACK on macOS: rules_ml_toolchain's darwin LLVM 22 repository is LLVM's macOS release, which holds no Flang. The
+# packed toolchain is attached to the fork's release `toolchain-flang-22.1.8-darwin-arm64` by a job that runs
+# nothing built and alone may write it, an asset never replaced; the darwin Fortran toolchain's override reads it
+# from there by its sha256.
+name: bootstrap darwin flang
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  part1:
+    uses: ./.github/workflows/bootstrap-darwin-flang-part.yml
+    with: {part: 1}
+  part2:
+    needs: part1
+    if: needs.part1.outputs.done == 'false'
+    uses: ./.github/workflows/bootstrap-darwin-flang-part.yml
+    with: {part: 2, tree: "${{ needs.part1.outputs.tree }}"}
+  part3:
+    needs: part2
+    if: needs.part2.outputs.done == 'false'
+    uses: ./.github/workflows/bootstrap-darwin-flang-part.yml
+    with: {part: 3, last: true, tree: "${{ needs.part2.outputs.tree }}"}
+
+  attach:
+    needs: [part1, part2, part3]
+    if: >-
+      !cancelled() && (needs.part1.result == 'success' && needs.part1.outputs.done == 'true'
+      || needs.part2.result == 'success' && needs.part2.outputs.done == 'true'
+      || needs.part3.result == 'success' && needs.part3.outputs.done == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE: toolchain-flang-22.1.8-darwin-arm64
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: >-
+            ${{ needs.part1.outputs.done == 'true' && needs.part1.outputs.packed
+            || (needs.part2.outputs.done == 'true' && needs.part2.outputs.packed || needs.part3.outputs.packed) }}
+          path: made
+          merge-multiple: true
+      - name: Attach
+        run: |
+          set -euo pipefail
+          cd made
+          ls -l
+          shasum -a 256 -c flang-*-darwin-arm64.tar.xz.sha256
+          gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$RELEASE" -R "$GITHUB_REPOSITORY" --target dew --title "$RELEASE" \
+              --notes "Flang 22.1.8 and its static Darwin arm64 runtime, bootstrapped by bootstrap-darwin-flang.yml from LLVM's pinned source (run $GITHUB_RUN_ID); see the .provenance asset."
+          held() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" \
+              --jq ".assets[] | select(.name == \"$1\" and .state == \"uploaded\") | .digest"
+          }
+          for file in flang-*-darwin-arm64.tar.xz flang-*-darwin-arm64.tar.xz.sha256 flang-*-darwin-arm64.provenance; do
+            want="sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)"
+            have=$(held "$file")
+            if [ -z "$have" ] && ! gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" "$file"; then
+              have=$(held "$file")
+              [ -n "$have" ] || { echo "::error::$file: its upload failed"; exit 1; }
+            fi
+            [ -z "$have" ] || [ "$have" = "$want" ] || { echo "::error::$file: $have on $RELEASE, not $want"; exit 1; }
+          done
