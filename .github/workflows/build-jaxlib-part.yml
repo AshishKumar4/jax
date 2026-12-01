@@ -37,6 +37,10 @@ on:
         description: "the artifact ID of the earlier part's disk cache"
         type: string
         default: ""
+      flang_sha256:
+        description: "macOS: the attached Flang's sha256 (darwin_llvm_flang.sh); empty elsewhere"
+        type: string
+        default: ""
     outputs:
       done:
         description: "true where every Python's wheel is built and its artifact uploaded"
@@ -69,6 +73,10 @@ jobs:
       PART: ${{ inputs.part }}
       LAST: ${{ inputs.last }}
       DISK_ID: ${{ inputs.disk }}
+      FLANG_SHA256: ${{ inputs.flang_sha256 }}
+      # rules_ml_toolchain's darwin LLVM 22 repository, by its canonical name, which a macOS build overrides with
+      # the release and the attached Flang (darwin_llvm_flang.sh, probe-darwin-lapack.yml).
+      LLVM_REPOSITORY: rules_ml_toolchain++toolchain_ext+llvm22_darwin_aarch64
     steps:
       - name: The inputs are of their forms, and where the part keeps its wheels and disk cache
         run: |
@@ -81,6 +89,11 @@ jobs:
           [[ "$PYTHONS" =~ ^(3\.1[0-9]t?)( 3\.1[0-9]t?)*$ ]] || { echo "::error::pythons"; exit 1; }
           [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
           [[ "$PART" == 1 || -n "$DISK_ID" ]] || { echo "::error::part $PART continues no disk cache"; exit 1; }
+          # macOS's LAPACK compiles with the attached Flang, by its sha256; no other machine's build reads one.
+          case "$RUNNER_OS" in
+            macOS) [[ "$FLANG_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::flang_sha256: macOS needs it"; exit 1; } ;;
+            *) [ -z "$FLANG_SHA256" ] || { echo "::error::flang_sha256: macOS's alone"; exit 1; } ;;
+          esac
           # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml), and on
           # the drive with the most room: the runner's C: filled 2 h 15 m into 46626527161's first part, its own
           # log writes failing ("There is not enough space on the disk").
@@ -98,6 +111,16 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      # Its script read from this workflow's own commit, outside the source tree Bazel builds.
+      - name: LLVM's release with the attached Flang, the repository a macOS build's LAPACK compiles with
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCRIPTS_AT: ${{ github.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/scripts/darwin_llvm_flang.sh?ref=$SCRIPTS_AT" \
+            -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/darwin_llvm_flang.sh"
+          bash "$RUNNER_TEMP/darwin_llvm_flang.sh" "$RUNNER_TEMP/flang-llvm" "$FLANG_SHA256"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -121,7 +144,8 @@ jobs:
             # 20 or newer (46571918775: "Hermetic Fortran toolchain requires LLVM 20 or newer"); Linux's 22, as
             # .bazelrc's common:linux states it.
             macOS) config=(--bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0
-                           --bazel_options=--repo_env=LLVM_VERSION=22) ;;
+                           --bazel_options=--repo_env=LLVM_VERSION=22
+                           "--bazel_options=--override_repository=$LLVM_REPOSITORY=$RUNNER_TEMP/flang-llvm/llvm22") ;;
             # measure-jaxlib.yml's (44232626590, the fork's jaxlib built in 20,710 s): ci_windows_amd64's clang-cl
             # names the paths of Google's image, none of which this runner holds; win_clang's toolchain is Bazel's
             # own from the runner's MSVC and the LLVM build.py compiles with (BAZEL_LLVM), COMPILER_MSVC stated as

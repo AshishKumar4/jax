@@ -25,6 +25,9 @@ on:
         description: "the Pythons, a free-threaded one as its version and t (3.14t)"
         required: true
         default: "3.12 3.13 3.14"
+      flang_sha256:
+        description: "macOS: the sha256 of toolchain-flang-22.1.8-darwin-arm64's Flang, which its LAPACK compiles with; else empty"
+        default: ""
 
 permissions:
   contents: read
@@ -65,20 +68,22 @@ jobs:
     needs: source
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
-           pythons: "${{ inputs.pythons }}", part: 1}
+           pythons: "${{ inputs.pythons }}", part: 1, flang_sha256: "${{ inputs.flang_sha256 }}"}
   part2:
     needs: part1
     if: needs.part1.outputs.done == 'false'
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
-           pythons: "${{ inputs.pythons }}", part: 2, wheels: "${{ needs.part1.outputs.wheels }}",
+           pythons: "${{ inputs.pythons }}", part: 2, flang_sha256: "${{ inputs.flang_sha256 }}",
+           wheels: "${{ needs.part1.outputs.wheels }}",
            disk: "${{ needs.part1.outputs.disk }}"}
   part3:
     needs: part2
     if: needs.part2.outputs.done == 'false'
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
-           pythons: "${{ inputs.pythons }}", part: 3, last: true, wheels: "${{ needs.part2.outputs.wheels }}",
+           pythons: "${{ inputs.pythons }}", part: 3, last: true, flang_sha256: "${{ inputs.flang_sha256 }}",
+           wheels: "${{ needs.part2.outputs.wheels }}",
            disk: "${{ needs.part2.outputs.disk }}"}
 
   attach:
