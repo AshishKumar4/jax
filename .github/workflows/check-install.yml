@@ -26,6 +26,10 @@ on:
         description: "where set, the version jax and jaxlib must both be"
         required: false
         default: ""
+      package:
+        description: "where set, a URL of a source archive of Dew to install with the set and import (a presigned URL: masked)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -47,6 +51,7 @@ jobs:
       REQUIREMENTS: ${{ inputs.requirements }}
       INDEXES: ${{ inputs.indexes }}
       VERSION: ${{ inputs.version }}
+      PACKAGE_SET: ${{ inputs.package != '' }}
       CELL: ${{ matrix.runner }} ${{ matrix.python }}
     steps:
       - name: The inputs are of their forms
@@ -56,9 +61,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Mask the package's URL
+        # Before any step names it: read from the event's own file, never interpolated into a step.
+        run: jq -r '.inputs.package // ""' "$GITHUB_EVENT_PATH" | while read -r url; do [ -z "$url" ] || echo "::add-mask::$url"; done
       - name: Install
         run: |
           base64 -d <<< "$REQUIREMENTS" > "$RUNNER_TEMP/requirements.txt"
+          package=$(jq -r '.inputs.package // ""' "$GITHUB_EVENT_PATH")
+          [ -z "$package" ] || echo "dewml @ $package" >> "$RUNNER_TEMP/requirements.txt"
           python -m pip install -q uv
           extra=()
           for index in $INDEXES; do extra+=(--extra-index-url "$index"); done
@@ -78,6 +88,9 @@ jobs:
           import jax.numpy as jnp
           import jaxlib
           import flax
+          if os.environ["PACKAGE_SET"] == "true":
+              import dew
+              print("dew from", dew.__file__)
           version = os.environ["VERSION"]
           assert not version or (jax.__version__, jaxlib.__version__) == (version, version), (jax.__version__, jaxlib.__version__)
           assert jax.default_backend() == "cpu", jax.default_backend()
