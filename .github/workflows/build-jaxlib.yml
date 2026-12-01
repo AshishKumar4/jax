@@ -28,9 +28,13 @@ on:
       flang_sha256:
         description: "macOS: the sha256 of toolchain-flang-22.1.8-darwin-arm64's Flang, which its LAPACK compiles with; else empty"
         default: ""
+      disk:
+        description: "resume: the artifact ID of a disk cache an earlier run's part kept (its disk-RUNNER-N), part 1's start; else empty"
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   source:
@@ -68,7 +72,8 @@ jobs:
     needs: source
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
-           pythons: "${{ inputs.pythons }}", part: 1, flang_sha256: "${{ inputs.flang_sha256 }}"}
+           pythons: "${{ inputs.pythons }}", part: 1, flang_sha256: "${{ inputs.flang_sha256 }}",
+           disk: "${{ inputs.disk }}"}
   part2:
     needs: part1
     if: needs.part1.outputs.done == 'false'

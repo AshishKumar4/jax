@@ -52,6 +52,8 @@ on:
 
 permissions:
   contents: read
+  # An earlier part's disk cache read by its artifact ID through the REST API, another run's too.
+  actions: read
 
 defaults:
   run:
@@ -89,6 +91,7 @@ jobs:
           [[ "$PYTHONS" =~ ^(3\.1[0-9]t?)( 3\.1[0-9]t?)*$ ]] || { echo "::error::pythons"; exit 1; }
           [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
           [[ "$PART" == 1 || -n "$DISK_ID" ]] || { echo "::error::part $PART continues no disk cache"; exit 1; }
+          [[ -z "$DISK_ID" || "$DISK_ID" =~ ^[0-9]+$ ]] || { echo "::error::disk: an artifact ID"; exit 1; }
           # macOS's LAPACK compiles with the attached Flang, by its sha256; no other machine's build reads one.
           case "$RUNNER_OS" in
             macOS) [[ "$FLANG_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::flang_sha256: macOS needs it"; exit 1; } ;;
@@ -130,12 +133,22 @@ jobs:
           artifact-ids: ${{ inputs.wheels }}
           path: ${{ env.DIST }}
           merge-multiple: true
-      - uses: actions/download-artifact@v4
-        if: inputs.part > 1
-        with:
-          artifact-ids: ${{ inputs.disk }}
-          path: ${{ env.DISK }}
-          merge-multiple: true
+      # The disk cache as its artifact's zip from the REST API, extracted one file at a time: download-artifact's
+      # own extraction opens many of its files at once, and a Windows part's cache of many small files ran out of
+      # handles (EMFILE, 46649684298's part 2, three times). Its artifact ID is the repository's, so a part 1 given
+      # another run's (`disk`) starts from that run's cache.
+      - name: The earlier part's disk cache
+        if: inputs.disk != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/disk.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$DISK_ID/zip" > "$zip"
+          ls -l "$zip"
+          python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$zip" "$DISK"
+          rm -f "$zip"
+          du -sh "$DISK" | tail -1
       - name: Build
         id: build
         run: |
