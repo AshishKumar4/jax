@@ -6,6 +6,12 @@
 # (.bazelrc's rbe_windows_amd64), which this build does not. Each setting builds the builder alone, runs it
 # (`--help`: build_wheel.py imports build_utils, which imports platform_tags, at its load), and lists what its
 # runfiles hold of jaxlib/tools: the setting under which it imports is the one the build takes.
+#
+# 46740445928: the builder imported under every setting, run directly, in its target configuration, built
+# fresh. BuildJaxWheel runs it otherwise: built in the exec configuration, as an action from the execroot
+# (`cd /d D:/b/execroot/_main`), and in 46710150931 with 18,952 of its actions from part 1's disk cache. Each
+# setting now also runs it as such an action, a genrule taking it as a tool, both fresh and from that run's
+# disk cache (`cache`, its artifact ID), to say which of these the failure follows.
 name: probe-windows-wheel-tool
 
 on:
@@ -17,6 +23,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 defaults:
   run:
@@ -27,12 +34,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        setting: ["", "--enable_runfiles", "--enable_runfiles --nobuild_python_zip"]
+        setting: ["", "--enable_runfiles --nobuild_python_zip"]
+        cache: ["", "15516499195"]
     runs-on: windows-latest
     timeout-minutes: 90
     env:
       REF: ${{ inputs.ref }}
       SETTING: ${{ matrix.setting }}
+      CACHE: ${{ matrix.cache }}
     steps:
       - name: Inputs
         run: |
@@ -45,6 +54,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # As build-jaxlib-part.yml restores a part's disk cache: its artifact's zip, one file at a time.
+      - name: The disk cache
+        if: matrix.cache != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$CACHE/zip" > "$RUNNER_TEMP/disk.zip"
+          python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$RUNNER_TEMP/disk.zip" D:/d
+          rm -f "$RUNNER_TEMP/disk.zip"
       - name: The builder built and run
         working-directory: jax
         run: |
@@ -63,6 +82,10 @@ jobs:
                   "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security"
                   --bazel_startup_options=--output_base=D:/b)
           for option in $SETTING; do config+=("--bazel_options=$option"); done
+          [ -z "$CACHE" ] || config+=(--bazel_options=--config=public_cache --bazel_options=--disk_cache=D:/d)
+          # The builder as BuildJaxWheel runs it: a tool, in the exec configuration, an action from the execroot.
+          mkdir -p dew_probe
+          printf 'genrule(\n    name = "help",\n    outs = ["help.txt"],\n    cmd = "$(execpath //jaxlib/tools:build_wheel_tool) --help > $@ 2>&1 || (cat $@; exit 1)",\n    tools = ["//jaxlib/tools:build_wheel_tool"],\n)\n' > dew_probe/BUILD
           echo "setting: ${SETTING:-none}"
           python build/build.py build --wheels=jaxlib --python_version=3.12 --dry_run "${config[@]}" > dry.txt 2>&1
           python - <<'PY'
@@ -70,17 +93,18 @@ jobs:
           line = next(l for l in open("dry.txt") if "[DRY RUN]" in l and " build " in l)
           command = shlex.split(line.split("[DRY RUN]", 1)[1], posix=False)
           command = [t for t in command if not (t.startswith("//") or (t.startswith("@") and not t.startswith("@@")))]
-          command.append("//jaxlib/tools:build_wheel_tool")
+          command += ["//jaxlib/tools:build_wheel_tool", "//dew_probe:help"]
           print(" ".join(command), flush=True)
           sys.exit(subprocess.run(command).returncode)
           PY
-          echo "build exit $?"
+          code=$?
+          echo "PROBE setting=${SETTING:-none} cache=${CACHE:-none} the builder run as a tool (exit of the build) $code"
           tool=bazel-bin/jaxlib/tools/build_wheel_tool.exe
           ls -la "$tool" bazel-bin/jaxlib/tools/build_wheel_tool* 2>&1 | head
           "$tool" --help > help.txt 2>&1
           code=$?
           tail -n 12 help.txt
-          echo "PROBE setting=${SETTING:-none} builder --help exit $code"
+          echo "PROBE setting=${SETTING:-none} cache=${CACHE:-none} builder run directly --help exit $code"
           echo "-- its runfiles' jaxlib/tools:"
           ls -la "$tool.runfiles/_main/jaxlib/tools" 2>&1 | head -20
           grep -n "jaxlib/tools/\(platform_tags\|build_utils\)" "$tool.runfiles_manifest" 2>/dev/null | head -5
