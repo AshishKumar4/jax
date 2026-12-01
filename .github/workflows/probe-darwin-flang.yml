@@ -30,6 +30,16 @@ jobs:
           grep -E '/bin/(flang|flang-new|bbc|fir-opt)$|libflang|flang_rt|FortranRuntime|Fortran_main|/include/flang/' "$RUNNER_TEMP/members.txt" \
             | sed -E 's#^[^/]+/##' | sort | awk -F/ '{print $1"/"$2"/"$3}' | uniq -c | head -n 40 || echo "no Fortran member"
           grep -cE '/bin/flang(-new)?$' "$RUNNER_TEMP/members.txt" || true
+      - name: What a standalone Flang build against it reads
+        # Flang builds apart from LLVM (flang/CMakeLists.txt's standalone mode, as Homebrew's formula builds it) from
+        # LLVM's, MLIR's and Clang's CMake packages, their libraries and their table generators.
+        run: |
+          m="$RUNNER_TEMP/members.txt"
+          for d in lib/cmake/llvm lib/cmake/mlir lib/cmake/clang; do echo "$d: $(grep -c "^[^/]*/$d/" "$m")"; done
+          echo "bin tblgen: $(grep -E '/bin/[a-z-]*tblgen$' "$m" | sed -E 's#^[^/]+/##' | tr '\n' ' ')"
+          echo "libLLVM*.a: $(grep -cE '/lib/libLLVM[A-Za-z0-9]*\.a$' "$m")  libMLIR*.a: $(grep -cE '/lib/libMLIR[A-Za-z0-9]*\.a$' "$m")  libclang*.a: $(grep -cE '/lib/libclang[A-Za-z0-9]*\.a$' "$m")"
+          echo "include/mlir: $(grep -c '/include/mlir/' "$m")  include/clang: $(grep -c '/include/clang/' "$m")"
+          df -h "$RUNNER_TEMP" | tail -1; sysctl -n hw.ncpu hw.memsize
       - name: A Fortran program through it, where it has a driver
         run: |
           if ! grep -qE '/bin/flang$' "$RUNNER_TEMP/members.txt"; then echo "no bin/flang in the archive"; exit 0; fi
