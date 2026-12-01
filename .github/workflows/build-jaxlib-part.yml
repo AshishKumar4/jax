@@ -1,10 +1,11 @@
-# One part of build-jaxlib.yml's build of the fork's jaxlib on a GitHub-hosted macOS or Windows runner: an earlier
-# part's wheels and Bazel disk cache restored, each Python's wheel in `pythons` not yet built is built, by jax's own
-# configuration of the machine (measure-jaxlib.yml's: macOS clang_local; Windows clang-cl from LLVM 21.1.8 on the
-# runner's MSVC and SDK) and JAX's public read-only cache, until the part's deadline; then the wheels, and where any
-# is left the disk cache, kept for the next part. A cold build on a hosted runner's few cores outlasts one job's six
-# hours (measure-jaxlib.yml: Windows, one Python, 20,710 s), and no part repeats an action an earlier one finished.
-# No secret reaches the job (Dew's remote cache is off while ledger row 6204 holds its token as leaked).
+# One part of build-jaxlib.yml's build of the fork's jaxlib on a GitHub-hosted macOS or Windows runner: the earlier
+# part's wheels and Bazel disk cache restored (by their artifact IDs, a failed restore failing the part), each
+# Python's wheel in `pythons` not yet built is built, by jax's own configuration of the machine (measure-jaxlib.yml's:
+# macOS clang_local; Windows clang-cl from LLVM 21.1.8 on the runner's MSVC and SDK) and JAX's public read-only
+# cache, until the part's deadline; then its wheels, and where any is left its disk cache, kept for the next part. A
+# cold build on a hosted runner's few cores outlasts one job's six hours (measure-jaxlib.yml: Windows, one Python,
+# 20,710 s), and no part repeats an action an earlier one finished. The last part (`last`) left short fails. No
+# secret reaches the job (Dew's remote cache is off while ledger row 6204 holds its token as leaked).
 name: build jaxlib part
 
 on:
@@ -25,10 +26,25 @@ on:
       part:
         type: number
         required: true
+      last:
+        type: boolean
+        default: false
+      wheels:
+        description: "the artifact ID of the earlier part's wheels; none where it kept none"
+        type: string
+        default: ""
+      disk:
+        description: "the artifact ID of the earlier part's disk cache"
+        type: string
+        default: ""
     outputs:
       done:
-        description: "true where every Python's wheel is built"
+        description: "true where every Python's wheel is built and its artifact uploaded"
         value: ${{ jobs.build.outputs.done }}
+      wheels:
+        value: ${{ jobs.build.outputs.wheels }}
+      disk:
+        value: ${{ jobs.build.outputs.disk }}
 
 permissions:
   contents: read
@@ -42,27 +58,33 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 355
     outputs:
-      done: ${{ steps.build.outputs.done }}
+      done: ${{ steps.wheels.outcome == 'success' && steps.build.outputs.done || 'false' }}
+      wheels: ${{ steps.wheels.outputs.artifact-id }}
+      disk: ${{ steps.disk.outputs.artifact-id }}
     env:
       REF: ${{ inputs.ref }}
       VERSION: ${{ inputs.version }}
       RUNNER: ${{ inputs.runner }}
       PYTHONS: ${{ inputs.pythons }}
       PART: ${{ inputs.part }}
+      LAST: ${{ inputs.last }}
+      DISK_ID: ${{ inputs.disk }}
     steps:
-      - name: The inputs are of their forms
+      - name: The inputs are of their forms, and where the part keeps its wheels and disk cache
         run: |
+          # The part's clock from the job's own start: its build ends by it, the uploads after.
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
           [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+\.post[0-9]+$ ]] || { echo "::error::version"; exit 1; }
           [[ "$RUNNER" =~ ^(macos-1[5-9]|windows-2025|windows-latest)$ ]] || { echo "::error::runner"; exit 1; }
           [[ "$PYTHONS" =~ ^(3\.1[0-9])( 3\.1[0-9])*$ ]] || { echo "::error::pythons"; exit 1; }
           [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
-      - name: Where the wheels and the disk cache are
-        # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml).
-        run: |
+          [[ "$PART" == 1 || -n "$DISK_ID" ]] || { echo "::error::part $PART continues no disk cache"; exit 1; }
+          # Short on Windows, whose paths Bazel's output base lengthens past MAX_PATH (measure-jaxlib.yml).
           case "$RUNNER_OS" in
-            Windows) printf 'DISK=C:/d\nDIST=C:/w\n' >> "$GITHUB_ENV" ;;
-            *) printf 'DISK=%s/disk\nDIST=%s/dist\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV" ;;
+            Windows) printf 'DISK=C:/d\nDIST=C:/w\nSCRATCH=C:/s\nBASE=C:/b\n' >> "$GITHUB_ENV" ;;
+            *) printf 'DISK=%s/disk\nDIST=%s/dist\nSCRATCH=%s/scratch\nBASE=%s/base\n' "$RUNNER_TEMP" "$RUNNER_TEMP" \
+                 "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV" ;;
           esac
       - uses: actions/checkout@v4
         with:
@@ -72,24 +94,22 @@ jobs:
         with:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
-        if: inputs.part > 1
-        # An earlier part its deadline cut within its first Python's build kept no wheel.
-        continue-on-error: true
+        if: inputs.wheels != ''
         with:
-          name: jaxlib-${{ inputs.runner }}-${{ inputs.part - 1 }}
+          artifact-ids: ${{ inputs.wheels }}
           path: ${{ env.DIST }}
+          merge-multiple: true
       - uses: actions/download-artifact@v4
         if: inputs.part > 1
-        continue-on-error: true
         with:
-          name: disk-${{ inputs.runner }}-${{ inputs.part - 1 }}
+          artifact-ids: ${{ inputs.disk }}
           path: ${{ env.DISK }}
+          merge-multiple: true
       - name: Build
         id: build
         run: |
           case "$RUNNER_OS" in
-            macOS) config=(--bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0)
-                   base="$RUNNER_TEMP/base" ;;
+            macOS) config=(--bazel_options=--config=clang_local --bazel_options=--macos_minimum_os=11.0) ;;
             # measure-jaxlib.yml's (44232626590, the fork's jaxlib built in 20,710 s): ci_windows_amd64's clang-cl
             # names the paths of Google's image, none of which this runner holds; win_clang's toolchain is Bazel's
             # own from the runner's MSVC and the LLVM build.py compiles with (BAZEL_LLVM), COMPILER_MSVC stated as
@@ -105,11 +125,10 @@ jobs:
                      llvm=$(clang --version)
                      [[ $llvm == *"clang version 21.1.8"* ]] || { echo "::error::clang is not LLVM 21.1.8"; exit 1; }
                      BAZEL_LLVM=$(cygpath -w "$(dirname "$(dirname "$(command -v clang)")")")
-                     export BAZEL_LLVM
-                     base="C:/b" ;;
+                     export BAZEL_LLVM ;;
             *) echo "a runner of macOS or Windows" >&2; exit 2 ;;
           esac
-          mkdir -p "$DIST" "$DISK"
+          mkdir -p "$DIST" "$DISK" "$SCRATCH"
           # The wheel's version the release's, as dew/build_plugin.sh names it: its suffix past jax's _version given
           # to Bazel and the wheel builder alike, the tree's _release_version unset.
           suffix=$(python - "$VERSION" <<'PY'
@@ -126,83 +145,145 @@ jobs:
           print(version[len(base):])
           PY
           )
-          # Each Python's wheel in turn until 300 minutes from now, so the part's wheels and disk cache are kept
-          # within its job's 355; a build its deadline cuts is interrupted (its process tree's, Bazel's client
-          # with it) and its server shut down, every action it finished in the disk cache.
-          python - "$base" "$suffix" "${config[@]}" <<'PY'
-          import glob, os, signal, subprocess, sys, time
-          base, suffix, config = sys.argv[1], sys.argv[2], sys.argv[3:]
-          deadline = time.time() + 300 * 60
+          python - "$suffix" "${config[@]}" <<'PY'
+          import glob, os, shutil, signal, subprocess, sys, time
+          suffix, config = sys.argv[1], sys.argv[2:]
+          env = os.environ
           windows = os.name == "nt"
-          dist, disk, version = os.environ["DIST"], os.environ["DISK"], os.environ["VERSION"]
-          done = True
-          for python in os.environ["PYTHONS"].split():
+          dist, disk, scratch, base, version = env["DIST"], env["DISK"], env["SCRATCH"], env["BASE"], env["VERSION"]
+          pythons = env["PYTHONS"].split()
+          # Builds end 285 minutes into the job: its last 70 stop Bazel and upload a disk cache of some GB.
+          deadline = int(env["STARTED"]) + 285 * 60
+          startup = [option.removeprefix("--bazel_startup_options=") for option in config
+                     if option.startswith("--bazel_startup_options=")] + [f"--output_base={base}"]
+          bazel = shutil.which("bazel")
+
+          def built(python):
               tag = "cp" + python.replace(".", "")
-              if glob.glob(f"{dist}/jaxlib-{version}-{tag}-{tag}-*.whl"):
+              return glob.glob(os.path.join(dist, f"jaxlib-{version}-{tag}-{tag}-*.whl"))
+
+          def alive(pid):
+              if windows:
+                  listed = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
+                                          timeout=60, check=False).stdout
+                  return str(pid) in listed.split()
+              try:
+                  os.kill(pid, 0)
+              except ProcessLookupError:
+                  return False
+              return True
+
+          def stopped():
+              """Bazel's server for the output base stopped, so the disk cache is still and every entry in it a
+              finished one: a shutdown by the binary and startup options build.py used, bounded; then the server its
+              output base records (server/server.pid.txt) killed where it still runs, and its exit waited for, bounded.
+              Raises where it outlives that: no disk cache is kept from a live writer."""
+              try:
+                  subprocess.run([bazel, *startup, "shutdown"], timeout=300, check=False)
+              except subprocess.TimeoutExpired:
+                  print("bazel shutdown passed 300 s")
+              recorded = os.path.join(base, "server", "server.pid.txt")
+              if not os.path.exists(recorded):
+                  return
+              pid = int(open(recorded).read().strip())
+              if alive(pid):
+                  print(f"Bazel's server {pid} outlived its shutdown: killed")
+                  if windows:
+                      subprocess.run(["taskkill", "/F", "/PID", str(pid)], timeout=60, check=False)
+                  else:
+                      os.kill(pid, signal.SIGKILL)
+              for _ in range(60):
+                  if not alive(pid):
+                      return
+                  time.sleep(2)
+              raise SystemExit(f"Bazel's server {pid} still runs: no disk cache is kept")
+
+          for python in pythons:
+              if built(python):
                   continue
               left = deadline - time.time()
               if left < 600:
-                  done = False
                   break
+              out = os.path.join(scratch, python)
+              shutil.rmtree(out, ignore_errors=True)
               started = time.time()
-              with open(os.path.join(os.environ["RUNNER_TEMP"], f"build-{python}.log"), "w") as log:
+              log_path = os.path.join(env["RUNNER_TEMP"], f"build-{python}.log")
+              with open(log_path, "w") as log:
                   process = subprocess.Popen(
                       [sys.executable, "build/build.py", "build", "--wheels=jaxlib", f"--python_version={python}",
                        *config, "--bazel_options=--config=public_cache", f"--bazel_options=--disk_cache={disk}",
                        "--bazel_options=--repo_env=ML_WHEEL_TYPE=release",
                        f"--bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX={suffix}",
-                       f"--bazel_startup_options=--output_base={base}", f"--output_path={dist}"],
+                       f"--bazel_startup_options=--output_base={base}", f"--output_path={out}"],
                       stdout=log, stderr=subprocess.STDOUT,
                       creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0,
                       start_new_session=not windows)
                   try:
                       code = process.wait(timeout=left)
                   except subprocess.TimeoutExpired:
+                      # The client's tree interrupted (on macOS its Bazel client cancels the build), then the
+                      # server stopped below.
                       if windows:
-                          subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False)
+                          subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], timeout=120, check=False)
                       else:
                           os.killpg(process.pid, signal.SIGINT)
                           try:
-                              process.wait(timeout=600)
+                              process.wait(timeout=300)
                           except subprocess.TimeoutExpired:
                               os.killpg(process.pid, signal.SIGKILL)
-                      process.wait()
-                      code = "deadline"
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-                  summary.write(f"| {os.environ['RUNNER']} | part {os.environ['PART']} | cp{python} | "
+                      process.wait(timeout=120)
+                      code = "the deadline"
+              with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(f"| {env['RUNNER']} | part {env['PART']} | cp{python} | "
                                 f"{time.time() - started:.0f} s | exit {code} |\n")
               # Bazel's summary and errors alone, never its option or target echoes.
-              with open(os.path.join(os.environ["RUNNER_TEMP"], f"build-{python}.log"), errors="replace") as log:
+              with open(log_path, errors="replace") as log:
                   said = [line for line in log if line.startswith(("ERROR: ", "INFO: Elapsed", "INFO: Build completed"))
                           or " processes: " in line]
               print("".join(said[-30:]))
-              if code == "deadline":
-                  done = False
+              if code == "the deadline":
                   break
               if code != 0:
                   # A build that failed fails the part: no later part runs it again.
                   sys.exit(f"cp{python}: the build exited {code}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              # Its wheel kept only once its build and the builder's copy of it ended: exactly one, of its name.
+              tag = "cp" + python.replace(".", "")
+              made = glob.glob(os.path.join(out, "*.whl"))
+              if len(made) != 1 or not os.path.basename(made[0]).startswith(f"jaxlib-{version}-{tag}-{tag}-"):
+                  sys.exit(f"cp{python}: the build made {made}, not one jaxlib {version} {tag} wheel")
+              shutil.move(made[0], dist)
+          stopped()
+          done = all(built(python) for python in pythons)
+          with open(env["GITHUB_OUTPUT"], "a") as output:
               output.write(f"done={'true' if done else 'false'}\n")
+              # The last part left short fails, after its finished wheels are kept (below).
+              output.write(f"short={'true' if not done and env['LAST'] == 'true' else 'false'}\n")
           PY
-          # Bazel's server stopped, so the disk cache is still as the next part reads it.
-          bazel --output_base="$base" shutdown || true
           ls -la "$DIST"
       - uses: actions/upload-artifact@v4
-        if: always()
+        id: wheels
         with:
           name: jaxlib-${{ inputs.runner }}-${{ inputs.part }}
           path: ${{ env.DIST }}/*.whl
+          compression-level: 0
           retention-days: 3
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
-        if: always() && steps.build.outputs.done == 'false'
+        id: disk
+        if: steps.build.outputs.done == 'false' && !inputs.last
         with:
           name: disk-${{ inputs.runner }}-${{ inputs.part }}
-          path: ${{ env.DISK }}
+          # Bazel's own scratch (tmp/) left out: only its finished entries are the next part's.
+          path: |
+            ${{ env.DISK }}
+            !${{ env.DISK }}/tmp
           compression-level: 1
           retention-days: 3
-          include-hidden-files: true
+      - name: The last part left Pythons unbuilt
+        if: steps.build.outputs.short == 'true'
+        run: |
+          echo "::error::the last part ended with Pythons unbuilt; its finished wheels are its artifact"
+          exit 1
       - uses: actions/upload-artifact@v4
         # A failed build's log, for its cause: the job holds no secret, so its log may leave the runner.
         if: failure()

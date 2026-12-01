@@ -1,9 +1,11 @@
 # Dew's jaxlib for macOS arm64 or Windows x86_64 (upstream's non-Linux wheels: Dew's pyproject.toml took stock jaxlib
-# there until these, BIBLE §2), built on GitHub's hosted runner of that machine from the commit the release's Linux
-# natives were built at, in up to three parts (build-jaxlib-part.yml: each carries the last's Bazel disk cache, so a
-# cold build longer than one job finishes), then attached to the release beside the Linux wheels, each with its core
-# metadata (attach-plugin.yml's FILE.metadata), by a job that runs nothing built and alone may write the release. A
-# release's staging index then lists them as it lists the Linux ones (patch_stack.py's `staged`).
+# there until these, BIBLE §2), built on GitHub's hosted runner of that machine from a commit whose native code is
+# the release branch's (`source`: release/VERSION differs from it in patch_stack.py's PYTHON_ONLY paths alone, as
+# the release's Linux natives were built), in up to three parts (build-jaxlib-part.yml: each carries the last's
+# Bazel disk cache, so a cold build longer than one job finishes), then attached to the release beside the Linux
+# wheels with their core metadata (attach-plugin.yml's FILE.metadata) and checksums, by a job that runs nothing built
+# and alone may write the release. A release's staging index then lists them as it lists the Linux ones
+# (patch_stack.py's `staged`).
 name: build jaxlib
 run-name: build jaxlib ${{ inputs.version }} ${{ inputs.runner }}
 
@@ -14,10 +16,10 @@ on:
         description: "the full sha of the commit the release's Linux natives were built at"
         required: true
       version:
-        description: "every wheel's version, e.g. 0.12.2.post3; the release is plugin-VERSION"
+        description: "every wheel's version, e.g. 0.12.2.post3: the release is plugin-VERSION, its branch release/VERSION"
         required: true
       runner:
-        description: "the hosted runner, whose machine the wheels are for: macos-15 or windows-2025"
+        description: "the hosted runner, whose machine the wheels are for: macos-15 or windows-latest"
         required: true
       pythons:
         description: "the Pythons, as Dew's Linux wheels are built for"
@@ -28,7 +30,39 @@ permissions:
   contents: read
 
 jobs:
+  source:
+    runs-on: ubuntu-latest
+    env:
+      REF: ${{ inputs.ref }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: The inputs are of their forms
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+\.post[0-9]+$ ]] || { echo "::error::version"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: release/${{ inputs.version }}
+          fetch-depth: 0
+          path: jax
+          persist-credentials: false
+      - name: The commit's native code is the release branch's
+        working-directory: jax
+        run: |
+          git merge-base --is-ancestor "$REF" HEAD || { echo "::error::$REF is not on release/$VERSION"; exit 1; }
+          # What the branch changed past the commit: jax's Python modules (never jax/version.py, which the wheels'
+          # version is read from, nor jax/tools/, whose build helpers and Windows platform a build reads, nor any
+          # BUILD or .bzl file), the tests, the docs, the schema generators and the commit hooks, which no jaxlib
+          # build reads; any other path is native code the release's Linux wheels hold and this commit may lack.
+          changed=$(git diff --name-only "$REF" HEAD)
+          others=$(grep -vE '^(jax/.*\.py|tests/.*|docs/.*|build/generate_(xla|mosaic_gpu)_protos\.py|\.pre-commit-config\.yaml)$' \
+                     <<< "$changed" || true)
+          others+=$(grep -E '^(jax/version\.py|jax/tools/.*)$' <<< "$changed" || true)
+          [ -z "$others" ] || { echo "::error::release/$VERSION changes what a build reads past $REF: $others"; exit 1; }
+          echo "release/$VERSION ($(git rev-parse HEAD)) differs from $REF in Python modules, tests and docs alone"
+
   part1:
+    needs: source
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
            pythons: "${{ inputs.pythons }}", part: 1}
@@ -37,20 +71,23 @@ jobs:
     if: needs.part1.outputs.done == 'false'
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
-           pythons: "${{ inputs.pythons }}", part: 2}
+           pythons: "${{ inputs.pythons }}", part: 2, wheels: "${{ needs.part1.outputs.wheels }}",
+           disk: "${{ needs.part1.outputs.disk }}"}
   part3:
     needs: part2
     if: needs.part2.outputs.done == 'false'
     uses: ./.github/workflows/build-jaxlib-part.yml
     with: {ref: "${{ inputs.ref }}", version: "${{ inputs.version }}", runner: "${{ inputs.runner }}",
-           pythons: "${{ inputs.pythons }}", part: 3}
+           pythons: "${{ inputs.pythons }}", part: 3, last: true, wheels: "${{ needs.part2.outputs.wheels }}",
+           disk: "${{ needs.part2.outputs.disk }}"}
 
   attach:
     needs: [part1, part2, part3]
-    # The part that finished every Python's wheel, whichever it was.
+    # The part that built every Python's wheel and uploaded them, whichever it was; never once the run is cancelled.
     if: >-
-      always() && (needs.part1.outputs.done == 'true' || needs.part2.outputs.done == 'true'
-      || needs.part3.outputs.done == 'true')
+      !cancelled() && (needs.part1.result == 'success' && needs.part1.outputs.done == 'true'
+      || needs.part2.result == 'success' && needs.part2.outputs.done == 'true'
+      || needs.part3.result == 'success' && needs.part3.outputs.done == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -64,40 +101,46 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: >-
-            jaxlib-${{ inputs.runner }}-${{ needs.part1.outputs.done == 'true' && 1
-            || (needs.part2.outputs.done == 'true' && 2 || 3) }}
+          artifact-ids: >-
+            ${{ needs.part1.outputs.done == 'true' && needs.part1.outputs.wheels
+            || (needs.part2.outputs.done == 'true' && needs.part2.outputs.wheels || needs.part3.outputs.wheels) }}
           path: made
+          merge-multiple: true
       - name: Attach
         run: |
           set -euo pipefail
           gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" > /dev/null || { echo "::error::no $RELEASE"; exit 1; }
           case "$RUNNER" in macos-*) platform=macosx_*_arm64 machine=macos-arm64 ;; *) platform=win_amd64 machine=windows-amd64 ;; esac
           cd made
-          # Exactly one wheel of this machine and version for each Python, and no other file.
+          # Exactly one wheel of this machine and version for each Python, each stating that version, and no other file.
           wheels=()
           for python in $PYTHONS; do
             tag="cp${python/./}"
             found=$(compgen -G "jaxlib-$VERSION-$tag-$tag-$platform.whl" || true)
-            [ "$(wc -w <<< "$found")" = 1 ] || { echo "::error::$tag: $found"; exit 1; }
+            [ "$(wc -w <<< "$found")" = 1 ] || { echo "::error::$tag: ${found:-no wheel}"; exit 1; }
             wheels+=("$found")
           done
           [ "$(ls | wc -l)" = "${#wheels[@]}" ] || { echo "::error::other files: $(ls)"; exit 1; }
-          sha256sum "${wheels[@]}" > "wheels-$machine-py${PYTHONS// /-}.sha256"
-          cat wheels-*.sha256
           for wheel in "${wheels[@]}"; do
             metadata=$(unzip -Z1 "$wheel" | grep -E '^[^/]+\.dist-info/METADATA$')
             unzip -p "$wheel" "$metadata" > "$wheel.metadata"
+            grep -qx "Version: $VERSION" "$wheel.metadata" || { echo "::error::$wheel states another version"; exit 1; }
           done
-          # Each file attached once: one already on the release stands where its sha256 is these bytes', and fails
-          # the attach else (never replaced: a page may state its digest).
-          on=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" --jq '.assets[] | "\(.name) \(.digest)"')
+          sha256sum "${wheels[@]}" > "wheels-$machine-py${PYTHONS// /-}.sha256"
+          cat wheels-*.sha256
+          # Each file attached once and never replaced (a page may state its digest): one already on the release,
+          # or uploaded by another attach meanwhile, stands where GitHub's sha256 of it is these bytes', and fails
+          # the attach else.
+          held() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" \
+              --jq ".assets[] | select(.name == \"$1\" and .state == \"uploaded\") | .digest"
+          }
           for file in "${wheels[@]}" "${wheels[@]/%/.metadata}" wheels-*.sha256; do
-            have=$(awk -v name="$file" '$1 == name {print $2}' <<< "$on")
             want="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
-            if [ -z "$have" ]; then
-              gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" "$file"
-            elif [ "$have" != "$want" ]; then
-              echo "::error::$file: $have on $RELEASE, not $want"; exit 1
+            have=$(held "$file")
+            if [ -z "$have" ] && ! gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" "$file"; then
+              have=$(held "$file")
+              [ -n "$have" ] || { echo "::error::$file: its upload failed"; exit 1; }
             fi
+            [ -z "$have" ] || [ "$have" = "$want" ] || { echo "::error::$file: $have on $RELEASE, not $want"; exit 1; }
           done

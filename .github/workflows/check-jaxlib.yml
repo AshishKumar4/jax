@@ -42,8 +42,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install from the index
-        # Its own projects from the index alone at the release's version, their dependencies from PyPI.
-        run: python -m pip install --index-url "$INDEX" --extra-index-url https://pypi.org/simple "jax==$VERSION" "jaxlib==$VERSION"
+        # jax and jaxlib from the index alone (uv's first-index strategy: a project the index serves is taken from
+        # it and never from PyPI, which pip's indexes would give no priority), their dependencies from PyPI.
+        run: |
+          python -m pip install -q uv
+          python -m uv pip install --system --index "$INDEX" --default-index https://pypi.org/simple \
+            "jax==$VERSION" "jaxlib==$VERSION"
+          python -m uv pip show jax jaxlib
       - name: A program on the CPU
         run: |
           python - <<'PY'
