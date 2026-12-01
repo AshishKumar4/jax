@@ -98,6 +98,11 @@ archive_override(
         # SiLU-times-up product read its activation unrounded (Dew row 14606: 79.2479 where the rounded program is
         # 79.7788).
         "//third_party:xla/ynn_strict_bf16_widening.patch",
+        # XLA's deviceless CUB scratch-size tables for CUB 3.4.0, the CCCL XLA's Bzlmod pins: upstream's hold 3.1.2
+        # and 3.2.0 alone and the lookup keys on the exact version, so every deviceless sort estimate missed on
+        # every Dew GPU (Dew row 14461). One file per device, each from XLA's own generator built at ec93aab853
+        # and run on that device: A100-SXM4-40GB, H100 80GB HBM3, GH200 480GB.
+        "//third_party:xla/cub_scratch_tables_3_4_0.patch",
         # Triton's combine keeps a float add of a dot's result apart from its accumulator: a residual r + x @ w
         # fused into a nested GEMM took r as the accumulator's start and rounded 1.7 times as far from float64
         # as the add kept apart (row 6759).
