@@ -167,7 +167,10 @@ jobs:
             # runfiles a tree and no zip, as upstream's Windows release build states them (.bazelrc's
             # rbe_windows_amd64): with neither, the wheel builder run as a tool from a disk cache's outputs found no
             # platform_tags (46710150931; probe-windows-wheel-tool.yml, 46743621935: reproduced under the default
-            # from that cache, gone under these).
+            # from that cache, gone under these). Those runfiles real symlinks (--windows_enable_symlinks): where
+            # Bazel may not make one it makes a directory junction, and a junction to a file opens as nothing, so the
+            # stub genrule's generator, run in the exec configuration, found no _mlir.pyd (46831011167; cp3.14's build
+            # failed on it, and cp3.13's under no cache, 46812189676; both built under it, 46832766556, 46832770280).
             Windows) config=(--bazel_options=--config=clang_local --bazel_options=--compiler=clang-cl
                              --bazel_options=--enable_runfiles --bazel_options=--nobuild_python_zip
                              --bazel_options=--extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
@@ -176,7 +179,8 @@ jobs:
                              --bazel_options=--copt=-DCOMPILER_MSVC --bazel_options=--host_copt=-DCOMPILER_MSVC
                              --bazel_options=--linkopt=/FORCE:MULTIPLE --bazel_options=--host_linkopt=/FORCE:MULTIPLE
                              --bazel_options=--repo_env=LLVM_VERSION=22
-                             "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security")
+                             "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security"
+                             --bazel_startup_options=--windows_enable_symlinks)
                      choco install llvm --version=22.1.8 --allow-downgrade -y --no-progress > "$RUNNER_TEMP/llvm.log"
                      llvm=$(clang --version)
                      [[ $llvm == *"clang version 22.1.8"* ]] || { echo "::error::clang is not LLVM 22.1.8"; exit 1; }
