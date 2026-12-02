@@ -5241,6 +5241,111 @@ class BarrierTest(TestCase):
 
 class AsyncCopyTest(TestCase, jtu.CudaArchSpecificTest):
 
+  def test_contiguous_copy_clips_each_row_and_completes_each_group(self):
+    # With an 80-element row, a 64-element tile starting at 64 has only 16 valid elements.
+    # Each copied range lies inside the allocated arrays; any neighbour change is a wrong store.
+    shape = jax.ShapeDtypeStruct((5, 80), jnp.float32)
+    scratch = (jax.ShapeDtypeStruct((64,), jnp.float32), mgpu.Barrier(1))
+
+    def kernel(ctx, src, dst, workspace):
+      tile, barrier = workspace
+      index = ir.IndexType.get()
+      elected = single_thread_predicate(mgpu.ThreadSubset.WARPGROUP)
+      full = mgpu.OOBFillMode.PROMISE_IN_BOUNDS
+      clipped = mgpu.OOBFillMode.UNDEFINED
+
+      def coordinate(start):
+        return c(start, index) if isinstance(start, int) else start
+
+      def read(row, start, mode, *, arrive=True):
+        if not arrive:
+          barrier.arrive_expect_tx(256, predicate=elected)
+        ctx.async_copy(src_ref=src, dst_ref=tile, gmem_slice=(row, ds(coordinate(start), 64)),
+                       barrier=barrier, arrive=arrive, oob_mode=mode)
+        barrier.wait()
+
+      def write(row, start, *, commit=True):
+        ctx.async_copy(src_ref=tile, dst_ref=dst, gmem_slice=(row, ds(coordinate(start), 64)),
+                       arrive=commit, oob_mode=clipped)
+
+      read(1, -16, clipped)  # Only tile[16:] is defined by this load.
+      write(1, -16)
+      ctx.await_async_copy(0)
+      read(2, 64, clipped, arrive=False)  # Completes the bytes that this load omits.
+      write(2, 64)
+      ctx.await_async_copy(0)
+      read(1, 2**32, clipped, arrive=False)  # Empty: no memory operation; still completes the phase.
+      write(1, 2**32)
+      ctx.await_async_copy(0)
+      # Both indices have a small low word; only the narrowed one denotes it.
+      i32 = ir.IntegerType.get_signless(32)
+      narrowed = arith.index_cast(index, arith.index_cast(i32, c(2**32 + 16, index)))
+      zero_extended = arith.index_castui(index, c(-16, i32))
+      read(0, narrowed, clipped)
+      write(0, narrowed)
+      ctx.await_async_copy(0)
+      write(4, zero_extended)
+      ctx.await_async_copy(0)
+      read(3, 0, full)
+      write(3, 0, commit=False)
+      nvvm.cp_async_bulk_commit_group()
+      ctx.await_async_copy(0)
+
+    launch = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), (shape,), (), scratch,
+                                inout_shape=(shape,))
+    src = np.arange(400, dtype=np.float32).reshape(shape.shape) + 1
+    dst = -src.copy()
+    expected = dst.copy()
+    expected[0, 16:] = src[0, 16:]
+    expected[1, :48] = src[1, :48]
+    expected[2, 64:] = src[2, 64:]
+    expected[3, :64] = src[3, :64]
+    (got,) = launch(src, dst)
+    np.testing.assert_array_equal(got, expected)
+
+  @parameterized.parameters("short", "rounded", "negative")
+  def test_contiguous_copy_short_edge_or_composed_tiling(self, case):
+    start = -1 if case == "negative" else 16
+    if case == "rounded":
+      # Tiling 64 by 32 and then rounding each 32 down to 24 leaves a
+      # hole at [24:32]. A 24-word physical box starting at 16 has 8 words.
+      transforms = (mgpu.TileTransform((32,)),
+                    mgpu.TileTransform((24,), rounding=launch_context.Rounding.DOWN))
+      tile_shape, extent, requested, copied = (1, 1, 24), 64, 32, 8
+    else:
+      # A 16-word tensor box can store this 12-byte suffix, but linear
+      # cp.async.bulk cannot issue it.
+      transforms = ()
+      tile_shape, extent, requested, copied = (16,), 19, 16, 3
+    src = jax.ShapeDtypeStruct(tile_shape, jnp.float32)
+    dst = jax.ShapeDtypeStruct((extent,), jnp.float32)
+
+    def kernel(ctx, source, dest, workspace):
+      tile, ready = workspace
+      ctx.async_copy(src_ref=source, dst_ref=tile, barrier=ready,
+                     oob_mode=mgpu.OOBFillMode.PROMISE_IN_BOUNDS)
+      ready.wait()
+      ctx.async_copy(src_ref=tile, dst_ref=dest, gmem_slice=ds(c(start, ir.IndexType.get()), requested),
+                     gmem_transform=transforms, oob_mode=mgpu.OOBFillMode.UNDEFINED)
+      ctx.await_async_copy(0)
+
+    source = np.arange(math.prod(tile_shape), dtype=np.float32).reshape(tile_shape)
+    dest = np.full(extent, -1, np.float32)
+
+    def run():
+      launch = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), (src,), (),
+                                  (src, mgpu.Barrier(1)), inout_shape=(dst,))
+      return launch(source, dest)[0]
+
+    if case == "negative":
+      # Linear bulk cannot issue 60 bytes, and a tensor store cannot take -1.
+      with self.assertRaisesRegex(ValueError, "negative coordinates require 16-byte alignment"):
+        run()
+      return
+    expected = dest.copy()
+    expected[16:16 + copied] = source.ravel()[:copied]
+    np.testing.assert_array_equal(run(), expected)
+
   @parameterized.product(
       swizzle=(None, 32, 64, 128),
       shape=((64, None), (5, None), (2, 3, 5, None)),
