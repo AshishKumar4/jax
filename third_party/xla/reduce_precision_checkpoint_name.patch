@@ -1,0 +1,107 @@
+diff --git a/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc b/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
+index 06b7ddc..09e863b 100644
+--- a/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
++++ b/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
+@@ -43,6 +43,8 @@ limitations under the License.
+ #include "absl/status/status_macros.h"
+ #include "absl/strings/match.h"
+ #include "absl/strings/str_cat.h"
++#include "absl/strings/str_join.h"
++#include "absl/strings/str_split.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/types/span.h"
+ #include "tsl/platform/protobuf.h"
+@@ -534,6 +536,32 @@ bool HasNegativePadding(const PaddingConfig& config) {
+                         });
+ }
+ 
++// Adds the JAX checkpoint names `from` carries (frontend attribute
++// "checkpoint_name", names comma-separated) to those `to` carries, each once.
++void AddCheckpointNames(const HloInstruction* from, HloInstruction* to) {
++  const std::string key = "checkpoint_name";
++  const auto& given = from->frontend_attributes().map();
++  auto added = given.find(key);
++  if (added == given.end()) {
++    return;
++  }
++  const auto& own = to->frontend_attributes().map();
++  auto held = own.find(key);
++  if (held == own.end()) {
++    to->set_frontend_attribute(key, added->second);
++    return;
++  }
++  std::vector<absl::string_view> names = absl::StrSplit(held->second, ',');
++  for (absl::string_view name : absl::StrSplit(added->second, ',')) {
++    if (!absl::c_linear_search(names, name)) {
++      names.push_back(name);
++    }
++  }
++  // Joined before it is written: `names` views the strings it replaces.
++  std::string merged = absl::StrJoin(names, ",");
++  to->set_frontend_attribute(key, merged);
++}
++
+ }  // namespace
+ 
+ bool AlgebraicSimplifierVisitor::IsNonNegative(
+@@ -9593,6 +9621,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleReducePrecision(
+           primitive_util::ExponentWidth(element_type) &&
+       reduce_precision->mantissa_bits() + 1 ==
+           primitive_util::SignificandWidth(element_type)) {
++    // The value it passes on is the value it made, and defines the buffer once
++    // it is gone: the JAX checkpoint names it carried, which name that value
++    // (remat reduces a residual to its own type before it names it), go to its
++    // operand. Its other frontend attributes describe its own computation and
++    // flow back onto no operand (ReplaceInstruction).
++    AddCheckpointNames(reduce_precision, reduce_precision->mutable_operand(0));
+     return ReplaceInstruction(
+         /*old_instruction=*/hlo,
+         /*new_instruction=*/reduce_precision->mutable_operand(0));
+diff --git a/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc b/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
+index f41a110..09e3834 100644
+--- a/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
++++ b/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
+@@ -73,6 +73,17 @@ limitations under the License.
+ #include "xla/window_util.h"
+ #include "xla/xla_data.pb.h"
+ 
++// When JAX is the root module, XLA's googletest override is not active.
++#ifndef ASSERT_OK_AND_ASSIGN
++#define ASSERT_OK_AND_ASSIGN TF_ASSERT_OK_AND_ASSIGN
++#endif
++#ifndef ASSERT_OK
++#define ASSERT_OK TF_ASSERT_OK
++#endif
++#ifndef EXPECT_OK
++#define EXPECT_OK TF_EXPECT_OK
++#endif
++
+ namespace xla {
+ namespace {
+ 
+@@ -16164,6 +16175,25 @@ TEST_F(AlgebraicSimplifierTest,
+               GmockMatch(m::Parameter()));
+ }
+ 
++TEST_F(AlgebraicSimplifierTest,
++       RemovedNoOpReducePrecisionNamesTheValueItPassesOn) {
++  constexpr absl::string_view hlo = R"(
++  HloModule test
++  ENTRY main {
++    p0 = bf16[64]{0} parameter(0)
++    t = bf16[64]{0} tanh(p0), frontend_attributes={checkpoint_name="first"}
++    ROOT reduce-precision = bf16[64] reduce-precision(t), exponent_bits=8, mantissa_bits=7, frontend_attributes={checkpoint_name="first,second"}
++  })";
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
++                          ParseAndReturnVerifiedModule(hlo));
++  default_options_.set_enable_remove_no_op_reduce_precision(true);
++  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
++              absl_testing::IsOkAndHolds(true));
++  const HloInstruction* root = m->entry_computation()->root_instruction();
++  EXPECT_THAT(root, GmockMatch(m::Tanh(m::Parameter())));
++  EXPECT_EQ(root->get_frontend_attribute("checkpoint_name"), "first,second");
++}
++
+ TEST_F(AlgebraicSimplifierTest,
+        ReducePrecisionWithDifferentPrecisionFromOperandIsNotModifiedByDefault) {
+   constexpr absl::string_view hlo = R"(
