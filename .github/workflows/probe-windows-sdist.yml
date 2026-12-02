@@ -1,0 +1,68 @@
+# A source distribution built into a wheel on a hosted Windows runner, each Python its own cell, its build's own
+# output kept whole (an artifact) and its compiler's errors said: what a lock's sdist needs to build on Windows
+# (2026-12-02: fasttext-numpy2-wheel 0.9.2, datatrove[processing]'s, has no win_amd64 wheel and its sdist failed
+# under MSVC in check-install 46846139579, its error cut to the log's last 25 lines).
+name: probe windows sdist
+run-name: probe windows sdist ${{ inputs.requirement }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      requirement:
+        description: "one exact requirement, e.g. fasttext-numpy2-wheel==0.9.2"
+        required: true
+      pythons:
+        description: "the Pythons, space-separated"
+        default: "3.12 3.13 3.14"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cells:
+    runs-on: ubuntu-latest
+    outputs:
+      pythons: ${{ steps.list.outputs.pythons }}
+    steps:
+      - id: list
+        env:
+          PYTHONS: ${{ inputs.pythons }}
+        run: echo "pythons=$(jq -cn --arg p "$PYTHONS" '$p | split(" ")')" >> "$GITHUB_OUTPUT"
+  build:
+    needs: cells
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(needs.cells.outputs.pythons) }}
+    runs-on: windows-latest
+    env:
+      REQUIREMENT: ${{ inputs.requirement }}
+    steps:
+      - name: The requirement is one exact pin
+        run: '[[ "$REQUIREMENT" =~ ^[A-Za-z0-9._-]+==[A-Za-z0-9.+!-]+$ ]] || { echo "::error::requirement"; exit 1; }'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build
+        run: |
+          python -m pip install -q --upgrade pip build
+          mkdir -p "$RUNNER_TEMP/sdist" "$RUNNER_TEMP/out"
+          python -m pip download --no-deps --no-binary :all: -d "$RUNNER_TEMP/sdist" "$REQUIREMENT"
+          sdist=$(ls "$RUNNER_TEMP"/sdist/*)
+          echo "sdist: $(basename "$sdist") $(sha256sum "$sdist" | cut -c1-64)"
+          built=0
+          python -m pip wheel --no-deps -v -w "$RUNNER_TEMP/out" "$sdist" > "$RUNNER_TEMP/build.log" 2>&1 || built=$?
+          echo "build exit $built"
+          grep -n -E "error C[0-9]+|error:|fatal error|warning C4[0-9]+.*error|LINK : |cannot open|unresolved external" "$RUNNER_TEMP/build.log" | head -40
+          ls -la "$RUNNER_TEMP/out"
+          exit $built
+      - name: The build's own output, whole
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.python }}
+          path: ${{ runner.temp }}/build.log
