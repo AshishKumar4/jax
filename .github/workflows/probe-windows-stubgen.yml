@@ -3,7 +3,8 @@
 # failed cp3.14's at the _chlo_pyi genrule, its stubgen raising `ImportError: cannot import name '_mlir' from
 # 'jaxlib.mlir._mlir_libs' (unknown location)`. The probe builds the genrule's inputs for that Python from an
 # earlier part's disk cache, then lists what the generator's runfiles hold of jaxlib/mlir/_mlir_libs, and runs
-# its interpreter on the import with its version, its path and the extension suffixes it takes.
+# the generator the genrule runs (exec configuration) as the genrule does, from the execroot, its bootstrap and
+# imports said: which jaxlib it took, from where (46802390619: cp3.14's genrule failed; 46802402815: cp3.13's held).
 name: probe-windows-stubgen
 
 on:
@@ -78,7 +79,8 @@ jobs:
                   --bazel_startup_options=--output_base=D:/b)
           [ -z "$CACHE" ] || config+=(--bazel_options=--config=public_cache --bazel_options=--disk_cache=D:/d)
           python build/build.py build --wheels=jaxlib --python_version="$PYTHON" --dry_run "${config[@]}" > dry.txt 2>&1
-          python - <<'PY'
+          built=0
+          python - <<'PY' || built=$?
           import shlex, subprocess, sys
           line = next(l for l in open("dry.txt") if "[DRY RUN]" in l and " build " in l)
           command = shlex.split(line.split("[DRY RUN]", 1)[1], posix=False)
@@ -90,7 +92,24 @@ jobs:
           print(" ".join(command), flush=True)
           sys.exit(subprocess.run(command).returncode)
           PY
-          echo "PROBE python=$PYTHON build exit $?"
+          echo "PROBE python=$PYTHON build exit $built"
+          # The genrule's own run: the exec configuration's generator from the execroot, as _chlo_pyi runs it, its
+          # bootstrap's choices and every import of jaxlib said.
+          execroot=D:/b/execroot/_main
+          exec_tool=bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe
+          echo "-- the execroot: $execroot; its jaxlib holds:"
+          ls -la "$execroot/jaxlib" "$execroot/jaxlib/mlir" 2>&1 | grep -iE "__init__|_mlir_libs|^ls" | head -8
+          for runfiles in $(ls -d bazel-out/*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles 2>/dev/null); do
+            echo "-- $runfiles: the package files"
+            ls -la "$runfiles/_main/jaxlib/__init__.py" "$runfiles/_main/jaxlib/mlir/__init__.py" \
+              "$runfiles/_main/jaxlib/mlir/_mlir_libs/__init__.py" 2>&1
+          done
+          mkdir -p "$RUNNER_TEMP/stubs"
+          (cd "$execroot" && RULES_PYTHON_BOOTSTRAP_VERBOSE=1 PYTHONVERBOSE=1 "./$exec_tool" \
+            -m jaxlib.mlir._mlir_libs._chlo -O "$(cygpath -m "$RUNNER_TEMP/stubs")" > "$RUNNER_TEMP/exec.log" 2>&1)
+          echo "PROBE exec generator exit $?"
+          grep -iE "bootstrap|sys\.path|python3[0-9]*\._pth|^# .*jaxlib[/\\]|import 'jaxlib|NamespaceLoader|Error" \
+            "$RUNNER_TEMP/exec.log" | grep -v "^# destroy" | head -120
           ls -d bazel-out/*/ | sed 's/^/configuration: /'
           for runfiles in $(ls -d bazel-out/*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles 2>/dev/null); do
             echo "-- $runfiles: jaxlib/mlir/_mlir_libs holds"
