@@ -189,6 +189,12 @@ archive_override(
         # one instantiated as it executed never returned where another device's
         # collective waited on it.
         "//third_party:xla/command_buffer_first_record.patch",
+        # A no-op reduce-precision the simplifier removes gives the JAX
+        # checkpoint names it carried to the value it passes on, which defines
+        # the buffer once it is gone: remat reduces a residual to its own type
+        # before it names it, so on a GPU, where the reduction is removed, every
+        # saved residual's buffer was read unnamed (Dew row 14195).
+        "//third_party:xla/reduce_precision_checkpoint_name.patch",
     ],
     strip_prefix = "xla-d867969800d4a8fd045505eabc65e1e66f30794f",
     urls = ["https://github.com/openxla/xla/archive/d867969800d4a8fd045505eabc65e1e66f30794f.tar.gz"],
