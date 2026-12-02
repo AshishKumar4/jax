@@ -3,7 +3,9 @@
 # tags a Dew pin installs on today (Main, 2026-12-01: preserve every currently installable macOS and Windows tag, by
 # complete resolution, not by jaxlib's wheels alone), and a release's own jax and jaxlib (`version`) installing and
 # computing on each before Dew's pin moves to it. The indexes take priority over PyPI in their order, and a project
-# one serves comes from it alone (uv's first-index strategy). Reads no secret.
+# one serves comes from it alone (uv's first-index strategy). With `lock`, a lock file (Dew's locks/<name>.txt, which
+# names its own indexes) is the environment instead: installed with --require-hashes, every file's bytes the lock's
+# sha256, so the cell witnesses the lock itself, not a fresh resolution. Reads no secret.
 name: check install
 run-name: check install ${{ inputs.label }}
 
@@ -28,6 +30,10 @@ on:
         default: ""
       package:
         description: "where set, a URL of a source archive of Dew to install with the set and import (a presigned URL: masked)"
+        required: false
+        default: ""
+      lock:
+        description: "where set, a URL of a lock file installed with --require-hashes in place of the set (a presigned URL: masked)"
         required: false
         default: ""
 
@@ -61,19 +67,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Mask the package's URL
-        # Before any step names it: read from the event's own file, never interpolated into a step.
-        run: jq -r '.inputs.package // ""' "$GITHUB_EVENT_PATH" | while read -r url; do [ -z "$url" ] || echo "::add-mask::$url"; done
+      - name: Mask the package's and the lock's URLs
+        # Before any step names them: read from the event's own file, never interpolated into a step.
+        run: jq -r '.inputs.package // "", .inputs.lock // ""' "$GITHUB_EVENT_PATH" | while read -r url; do [ -z "$url" ] || echo "::add-mask::$url"; done
       - name: Install
         run: |
           base64 -d <<< "$REQUIREMENTS" > "$RUNNER_TEMP/requirements.txt"
           package=$(jq -r '.inputs.package // ""' "$GITHUB_EVENT_PATH")
           [ -z "$package" ] || echo "dewml @ $package" >> "$RUNNER_TEMP/requirements.txt"
           python -m pip install -q uv
+          here=$(python -c 'import sys; print(sys.executable)')
+          lock=$(jq -r '.inputs.lock // ""' "$GITHUB_EVENT_PATH")
           extra=()
           for index in $INDEXES; do extra+=(--extra-index-url "$index"); done
-          if python -m uv pip install --python "$(python -c 'import sys; print(sys.executable)')" \
-              --index-url https://pypi.org/simple "${extra[@]}" -r "$RUNNER_TEMP/requirements.txt" > "$RUNNER_TEMP/install.log" 2>&1; then
+          installed() {
+            if [ -n "$lock" ]; then
+              # The lock alone, as tools/install_environment.sh installs it, and Dew's archive on it with no deps.
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/lock.txt" "$lock" &&
+                python -m uv pip install --python "$here" --torch-backend cpu --require-hashes -r "$RUNNER_TEMP/lock.txt" &&
+                { [ -z "$package" ] || python -m uv pip install --python "$here" --no-deps "dewml @ $package"; }
+            else
+              python -m uv pip install --python "$here" --index-url https://pypi.org/simple "${extra[@]}" \
+                -r "$RUNNER_TEMP/requirements.txt"
+            fi
+          }
+          if installed > "$RUNNER_TEMP/install.log" 2>&1; then
             echo "| $CELL | installs |" >> "$GITHUB_STEP_SUMMARY"
           else
             tail -n 25 "$RUNNER_TEMP/install.log"
