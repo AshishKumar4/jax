@@ -84,11 +84,14 @@ jobs:
           command = shlex.split(line.split("[DRY RUN]", 1)[1], posix=False)
           command = [t for t in command if not (t.startswith("//") or (t.startswith("@") and not t.startswith("@@")))]
           # The generator and the extension it imports, not the genrule that failed.
-          command += ["--keep_going", "//jaxlib/mlir/_mlir_libs:stubgen", "//jaxlib/mlir/_mlir_libs:_mlir"]
+          # The genrule that failed too, which runs the generator built in the exec configuration.
+          command += ["--keep_going", "//jaxlib/mlir/_mlir_libs:stubgen", "//jaxlib/mlir/_mlir_libs:_mlir",
+                      "//jaxlib/mlir/_mlir_libs:_chlo_pyi"]
           print(" ".join(command), flush=True)
           sys.exit(subprocess.run(command).returncode)
           PY
           echo "PROBE python=$PYTHON build exit $?"
+          ls -d bazel-out/*/ | sed 's/^/configuration: /'
           for runfiles in $(ls -d bazel-out/*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles 2>/dev/null); do
             echo "-- $runfiles: jaxlib/mlir/_mlir_libs holds"
             ls "$runfiles/_main/jaxlib/mlir/_mlir_libs" 2>&1 | grep -iE "_mlir|__init__|\.pyd" | head -20
@@ -119,4 +122,4 @@ jobs:
           # The hermetic interpreter its runfiles hold, on the same import, from its runfiles' _main.
           py=$(ls -d "$tool".runfiles/*python_3_*/python.exe 2>/dev/null | head -1)
           echo "-- its interpreter: $py"
-          [ -n "$py" ] && (cd "$tool.runfiles/_main" && "$py" "$OLDPWD/probe_import.py")
+          [ -n "$py" ] && (here=$PWD; cd "$tool.runfiles/_main" && "$here/$py" "$here/probe_import.py")
