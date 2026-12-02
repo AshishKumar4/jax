@@ -219,6 +219,10 @@ archive_override(
         # Executable's, which a PjRt client's CompiledMemoryStats read (Dew rows 14089-14091: a warm start's live
         # buffers read from no assignment). Delete when upstream's GpuExecutable::FromProto fills Executable's.
         "//third_party:xla/gpu_executable_loaded_buffer_assignment.patch",
+        # A no-op reduce-precision the algebraic simplifier removes gives its JAX checkpoint names to the value
+        # it passes on (Dew row 14195: remat reduces a residual to its own type before naming it, so every saved
+        # residual read unnamed on a GPU). Delete when upstream keeps a checkpoint name across the removal.
+        "//third_party:xla/reduce_precision_checkpoint_name.patch",
     ],
 )
 
