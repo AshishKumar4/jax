@@ -1,0 +1,118 @@
+# jaxlib's MLIR stub generator (//jaxlib/mlir/_mlir_libs:stubgen) on GitHub's Windows runner, as
+# build-jaxlib-part.yml configures Windows, for one Python: 46749875301 built cp3.12's and cp3.13's jaxlib and
+# failed cp3.14's at the _chlo_pyi genrule, its stubgen raising `ImportError: cannot import name '_mlir' from
+# 'jaxlib.mlir._mlir_libs' (unknown location)`. The probe builds the genrule's inputs for that Python from an
+# earlier part's disk cache, then lists what the generator's runfiles hold of jaxlib/mlir/_mlir_libs, and runs
+# its interpreter on the import with its version, its path and the extension suffixes it takes.
+name: probe-windows-stubgen
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "the commit to build, its full sha"
+        required: true
+      python:
+        description: "the Python, e.g. 3.14"
+        required: true
+      cache:
+        description: "an earlier part's disk cache, its artifact ID; empty, none"
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      REF: ${{ inputs.ref }}
+      PYTHON: ${{ inputs.python }}
+      CACHE: ${{ inputs.cache }}
+    steps:
+      - name: Inputs
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: the commit's full sha"; exit 1; }
+          [[ "$PYTHON" =~ ^3\.1[0-9]$ ]] || { echo "::error::python"; exit 1; }
+          [[ -z "$CACHE" || "$CACHE" =~ ^[0-9]+$ ]] || { echo "::error::cache: an artifact ID"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: jax
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The disk cache
+        if: inputs.cache != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$CACHE/zip" > "$RUNNER_TEMP/disk.zip"
+          python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$RUNNER_TEMP/disk.zip" D:/d
+          rm -f "$RUNNER_TEMP/disk.zip"
+      - name: The stub generator built and asked
+        working-directory: jax
+        run: |
+          set -uo pipefail
+          choco install llvm --version=22.1.8 --allow-downgrade -y --no-progress > "$RUNNER_TEMP/llvm.log"
+          BAZEL_LLVM=$(cygpath -w "$(dirname "$(dirname "$(command -v clang)")")")
+          export BAZEL_LLVM
+          # build-jaxlib-part.yml's Windows configuration (dew ab04403955 on), its short output base.
+          config=(--bazel_options=--config=clang_local --bazel_options=--compiler=clang-cl
+                  --bazel_options=--enable_runfiles --bazel_options=--nobuild_python_zip
+                  --bazel_options=--extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc//:cc-toolchain-x64_windows-clang-cl
+                  --bazel_options=--extra_execution_platforms=//jax/tools/toolchains:x64_windows-clang-cl
+                  --bazel_options=--copt=-Werror=mismatched-tags
+                  --bazel_options=--copt=-DCOMPILER_MSVC --bazel_options=--host_copt=-DCOMPILER_MSVC
+                  --bazel_options=--linkopt=/FORCE:MULTIPLE --bazel_options=--host_linkopt=/FORCE:MULTIPLE
+                  --bazel_options=--repo_env=LLVM_VERSION=22
+                  "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security"
+                  --bazel_startup_options=--output_base=D:/b)
+          [ -z "$CACHE" ] || config+=(--bazel_options=--config=public_cache --bazel_options=--disk_cache=D:/d)
+          python build/build.py build --wheels=jaxlib --python_version="$PYTHON" --dry_run "${config[@]}" > dry.txt 2>&1
+          python - <<'PY'
+          import shlex, subprocess, sys
+          line = next(l for l in open("dry.txt") if "[DRY RUN]" in l and " build " in l)
+          command = shlex.split(line.split("[DRY RUN]", 1)[1], posix=False)
+          command = [t for t in command if not (t.startswith("//") or (t.startswith("@") and not t.startswith("@@")))]
+          # The generator and the extension it imports, not the genrule that failed.
+          command += ["--keep_going", "//jaxlib/mlir/_mlir_libs:stubgen", "//jaxlib/mlir/_mlir_libs:_mlir"]
+          print(" ".join(command), flush=True)
+          sys.exit(subprocess.run(command).returncode)
+          PY
+          echo "PROBE python=$PYTHON build exit $?"
+          for runfiles in $(ls -d bazel-out/*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles 2>/dev/null); do
+            echo "-- $runfiles: jaxlib/mlir/_mlir_libs holds"
+            ls "$runfiles/_main/jaxlib/mlir/_mlir_libs" 2>&1 | grep -iE "_mlir|__init__|\.pyd" | head -20
+          done
+          echo "-- the _mlir extensions built:"
+          ls -la bazel-out/*/bin/jaxlib/mlir/_mlir_libs/ 2>/dev/null | grep -iE "_mlir\.|\.pyd" | head -12
+          # The generator's own interpreter (its stage-1 launcher's), on the import that failed.
+          tool=$(ls bazel-out/*-exec*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe 2>/dev/null | head -1)
+          echo "-- the generator: $tool"
+          cat > probe_import.py <<'PY'
+          import importlib.machinery, sys
+          print("PROBE interpreter", sys.version.split()[0], sys.executable)
+          print("PROBE extension suffixes", importlib.machinery.EXTENSION_SUFFIXES)
+          print("PROBE path", sys.path[:6])
+          try:
+              from jaxlib.mlir._mlir_libs import _mlir
+              print("PROBE imported", _mlir.__file__)
+          except ImportError as error:
+              import jaxlib.mlir._mlir_libs as libs
+              print("PROBE import failed:", error, "; package path", list(getattr(libs, "__path__", [])))
+          PY
+          [ -n "$tool" ] || exit 1
+          "$tool" --help > help.txt 2>&1; echo "PROBE generator --help exit $?"; tail -n 8 help.txt
+          # The hermetic interpreter its runfiles hold, on the same import, from its runfiles' _main.
+          py=$(ls -d "$tool".runfiles/*python_3_*/python.exe 2>/dev/null | head -1)
+          echo "-- its interpreter: $py"
+          [ -n "$py" ] && (cd "$tool.runfiles/_main" && "$py" "$OLDPWD/probe_import.py")
