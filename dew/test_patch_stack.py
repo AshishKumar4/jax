@@ -273,7 +273,8 @@ def test_a_build_on_an_unreleased_upstream_commit_is_indexed_saying_so_without_a
 GH = """#!/usr/bin/env python3
 # gh as release.sh calls it: a dispatch recorded with its token, the run named for it listed (gh having applied
 # the caller's --jq) from the second listing after it, unless the fork says its runs never appear, and that run's
-# conclusion success, unless the fork says its stage goes red.
+# conclusion success, unless the fork says its stage goes red; a staged release's jax wheel and its `Base:` line
+# (STAGED_BASE), as the caller's --jq reads them, unless the fork says none is staged.
 import json, os, sys
 from pathlib import Path
 state = Path(__file__).with_name("gh.json")
@@ -289,6 +290,11 @@ if sys.argv[1:3] == ["run", "list"] and not os.environ.get("RUNS_NEVER_APPEAR"):
         print(7)
 if sys.argv[1:3] == ["run", "view"]:
     print(os.environ.get("RUN_ENDED") or ("completed failure" if os.environ.get("STAGE_RED") else "completed success"))
+if sys.argv[1:3] == ["release", "view"]:
+    if os.environ.get("UNSTAGED"):
+        sys.exit(print("release not found", file=sys.stderr) or 1)
+    print(f"{sys.argv[3]}-py3-none-any.whl")
+    print(f"Base: {os.environ.get('STAGED_BASE', '')}")
 if sys.argv[1] == "api":
     if os.environ.get("STAGED"):
         sys.exit(0)
@@ -339,6 +345,17 @@ def isolated(tmp_path) -> dict:
                for what, value in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 
 
+def stand_ins(tmp_path, environment) -> dict:
+    """gh, sleep, the runner and as_patch.sh in tmp_path/bin as release.sh calls them, and the environment naming
+    the runner and its lock."""
+    (tmp_path / "bin").mkdir()
+    for name, text in (("gh", GH), ("sleep", "#!/bin/sh\n"), ("run_hooked.sh", RUNNER), ("as_patch.sh", AS_PATCH)):
+        (tmp_path / "bin" / name).write_text(text)
+        (tmp_path / "bin" / name).chmod(0o755)
+    return {**environment, "RUNNER": str(tmp_path / "bin" / "run_hooked.sh"),
+            "RUNNER_LOCK": str(tmp_path / "armada.lock")}
+
+
 def fork(tmp_path, environment):
     """A fork whose release/0.12.0.1.post39 and stack branch hold one commit, a clone of it, and branches of
     the clone's: a family's fix to carry, two families that conflict with each other, and a commit of no family
@@ -383,12 +400,7 @@ def test_a_release_is_pushed_and_published_only_once_every_step_before_it_has_he
     post105's red stage left the stack branch at it, and moving it back rewrote pushed history)."""
     environment = isolated(tmp_path)
     origin, checkout, commits, run = fork(tmp_path, environment)
-    (tmp_path / "bin").mkdir()
-    for name, text in (("gh", GH), ("sleep", "#!/bin/sh\n"), ("run_hooked.sh", RUNNER), ("as_patch.sh", AS_PATCH)):
-        (tmp_path / "bin" / name).write_text(text)
-        (tmp_path / "bin" / name).chmod(0o755)
-    environment = {**environment, "RUNNER": str(tmp_path / "bin" / "run_hooked.sh"),
-                   "RUNNER_LOCK": str(tmp_path / "armada.lock")}
+    environment = stand_ins(tmp_path, environment)
     calls = tmp_path / "bin" / "gh.json"
     script = Path(patch_stack.__file__).with_name("release.sh")
 
@@ -472,6 +484,73 @@ def test_a_release_is_pushed_and_published_only_once_every_step_before_it_has_he
     grown = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
     assert run(origin, "rev-parse", "release/0.12.0.1.post41") == grown
     assert run(origin, "rev-parse", f"{grown}^^") == stack
+
+
+def test_a_line_on_an_unreleased_upstream_commit_grows_from_its_newest_published_release(tmp_path):
+    """A line built on an upstream commit of a version upstream has not released (UPSTREAM_BASE) grows from its
+    newest published release, checking and moving no stack branch: a release grown from it is published with its
+    base named. Without UPSTREAM_BASE, a stack branch off the release is refused as before. A base not 40 hex, a
+    release that does not contain the base, one not staged on that base or whose tag is elsewhere, a NEW other than
+    its next post release, or a BASE the line has a later release branch than, pushes and dispatches nothing."""
+    environment = isolated(tmp_path)
+    origin, checkout, commits, run = fork(tmp_path, environment)
+    environment = stand_ins(tmp_path, environment)
+    calls = tmp_path / "bin" / "gh.json"
+    script = Path(patch_stack.__file__).with_name("release.sh")
+    upstream = run(checkout, "rev-parse", "main")
+    # The stack branch off the line: a release on another base.
+    run(checkout, "checkout", "-q", "--orphan", "before")
+    (checkout / "lax.py").write_text("before\n")
+    run(checkout, "add", "-A")
+    run(checkout, "commit", "-qm", "post1 on the base before")
+    run(checkout, "push", "-q", "-f", "origin", "before:refs/heads/v0.12.0.1-cache-key-pool-fingerprints")
+    stack = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
+    published = run(origin, "rev-parse", "release/0.12.0.1.post39")
+    on_base = {"UPSTREAM_BASE": upstream, "STAGED_BASE": upstream}
+
+    def released(new="0.12.0.1.post40", **extra):
+        return subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post39", new, f"Release {new}",
+                               commits["fix"]], env={**environment, **extra}, capture_output=True, text=True,
+                              check=False)
+
+    def branches():
+        return run(origin, "for-each-ref", "--format=%(refname) %(objectname)")
+
+    def dispatched():
+        return [call for call in json.loads(calls.read_text()) if call[:2] == ["workflow", "run"]] if (
+            calls.exists()) else []
+
+    before = branches()
+    refusals = [
+        ({}, "v0.12.0.1-cache-key-pool-fingerprints is not at"),
+        ({**on_base, "UPSTREAM_BASE": upstream[:10]}, "40 hex"),
+        ({**on_base, "UPSTREAM_BASE": commits["fix"], "STAGED_BASE": commits["fix"]}, "is not built on"),
+        ({**on_base, "STAGED_BASE": commits["fix"]}, "is not staged"),
+        ({**on_base, "UNSTAGED": "1"}, "could not be read"),
+        (on_base, "the tag jax-0.12.0.1.post39 is not at"),
+    ]
+    for extra, why in refusals:
+        refused = released(**extra)
+        assert refused.returncode != 0 and why in refused.stderr, (extra, refused.stderr)
+        assert branches() == before and not dispatched()
+    run(origin, "update-ref", "refs/tags/jax-0.12.0.1.post39", published)
+    before = branches()
+    refused = released("0.12.0.1.post41", **on_base)
+    assert refused.returncode != 0 and "is not 0.12.0.1.post39's next post release" in refused.stderr
+    run(origin, "update-ref", "refs/heads/release/0.12.0.1.post41", upstream)
+    refused = released(**on_base)
+    assert refused.returncode != 0 and "release/0.12.0.1.post41 is past" in refused.stderr
+    assert not dispatched()
+    run(origin, "update-ref", "-d", "refs/heads/release/0.12.0.1.post41")
+    assert branches() == before
+    done = released(**on_base)
+    assert done.returncode == 0, done.stderr
+    composed = run(origin, "rev-parse", "release/0.12.0.1.post40")
+    assert run(origin, "show", f"{composed}:fix.py") == "fixed"
+    assert run(origin, "rev-parse", f"{composed}^^") == published
+    dispatch, = dispatched()
+    assert f"base={upstream}" in dispatch and "from=release/0.12.0.1.post40" in dispatch
+    assert run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints") == stack
 
 
 def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_path, monkeypatch):
