@@ -125,6 +125,14 @@ jobs:
               echo "PROBE $config from $dir: exit $? $(grep -m1 -E 'Error|error' "$neutral/run.log" | cut -c1-160)"
             done
           done
+          # Python's own import trace (-vv names every path entry tried) of each generator, from the execroot: where
+          # jaxlib, jaxlib.mlir and jaxlib.mlir._mlir_libs were looked for and found.
+          for config in x64_windows-clang-cl-opt-exec x64_windows-opt; do
+            tool=$execroot/bazel-out/$config/bin/jaxlib/mlir/_mlir_libs/stubgen.exe
+            (cd "$execroot" && PYTHONVERBOSE=2 "$tool" -m jaxlib.mlir._mlir_libs._chlo -O "$neutral/stubs-$config" > "$neutral/vv-$config.log" 2>&1)
+            echo "-- $config: its import trace of jaxlib"
+            grep -iE "jaxlib|_mlir_libs|namespace" "$neutral/vv-$config.log" | grep -v -E 'Lib\\|\\Lib\\|encodings' | head -60
+          done
           echo "-- the execroot's jaxlib package files:"
           ls -la "$execroot/jaxlib/__init__.py" "$execroot/jaxlib/mlir/__init__.py" "$execroot/jaxlib/mlir/_mlir_libs/__init__.py" 2>&1
           for dir in bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles/_main/jaxlib/mlir/_mlir_libs \
