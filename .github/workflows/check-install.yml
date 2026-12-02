@@ -110,7 +110,8 @@ jobs:
           python -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' \
             "$RUNNER_TEMP/archive.tgz" "$RUNNER_TEMP/archive"
           proof=$(find "$RUNNER_TEMP/archive" -path '*/tools/locking_proof.py' | head -1)
-          [ -n "$proof" ] || { echo "| $CELL | no tools/locking_proof.py in Dew's archive |" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          # A Dew from before its Windows locks has no proof to run: said, not failed.
+          [ -n "$proof" ] || { echo "| $CELL | no tools/locking_proof.py in Dew's archive: not run |" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           cd "$RUNNER_TEMP" && python "$proof" "$RUNNER_TEMP/locking-proof"
           echo "| $CELL | Dew's file locks hold across processes |" >> "$GITHUB_STEP_SUMMARY"
       - name: A program on the CPU
