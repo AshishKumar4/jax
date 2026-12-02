@@ -133,6 +133,30 @@ jobs:
             echo "-- $config: its import trace of jaxlib"
             grep -iE "jaxlib|_mlir_libs|namespace" "$neutral/vv-$config.log" | grep -v -E 'Lib\\|\\Lib\\|encodings' | head -60
           done
+          # Each configuration's runfiles _mlir.pyd as Windows' Python sees it: a link or not, where it points, and
+          # whether it resolves (46828970584: the exec one's import tried it and found no file).
+          cat > "$neutral/stat_pyd.py" <<'PY'
+          import os, sys
+          for config in sys.argv[1:]:
+              for where in ("runfiles", "bin"):
+                  base = (rf"D:\b\execroot\_main\bazel-out\{config}\bin\jaxlib\mlir\_mlir_libs" +
+                          (r"\stubgen.exe.runfiles\_main\jaxlib\mlir\_mlir_libs" if where == "runfiles" else ""))
+                  for name in ("_mlir.pyd", "mlir_for_stubgen_common.dll", "_chlo.pyd"):
+                      p = os.path.join(base, name)
+                      said = [f"lexists={os.path.lexists(p)}", f"exists={os.path.exists(p)}",
+                              f"islink={os.path.islink(p)}", f"junction={os.path.isjunction(p)}"]
+                      try:
+                          said.append(f"readlink={os.readlink(p)!r}")
+                      except OSError as error:
+                          said.append(f"readlink: {error.__class__.__name__}")
+                      try:
+                          said.append(f"size={os.stat(p).st_size}")
+                      except OSError as error:
+                          said.append(f"stat: {error}")
+                      print("PROBE", config, where, name, " ".join(said))
+          PY
+          "$execroot/bazel-out/x64_windows-opt/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles/rules_python++python+python_3_14_x86_64-pc-windows-msvc/python.exe" \
+            "$neutral/stat_pyd.py" x64_windows-clang-cl-opt-exec x64_windows-opt 2>&1 | head -40
           echo "-- the execroot's jaxlib package files:"
           ls -la "$execroot/jaxlib/__init__.py" "$execroot/jaxlib/mlir/__init__.py" "$execroot/jaxlib/mlir/_mlir_libs/__init__.py" 2>&1
           for dir in bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles/_main/jaxlib/mlir/_mlir_libs \
