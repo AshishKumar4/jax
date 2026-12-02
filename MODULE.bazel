@@ -187,6 +187,8 @@ archive_override(
         # mesh's axes) and a collective permute's pairs, so a reader of a compiled module takes XLA's groups rather
         # than decoding replica_groups itself (row 5856). Delete when upstream's HloInstruction binding states them.
         "//third_party:xla/instruction_device_groups.patch",
+        # Keep generic async wrappers unambiguous in printed HLO (row 8815).
+        "//third_party:xla/async_hlo_spelling.patch",
         # A ragged dot's row reads its own group's matrix alone where XLA expands it (RaggedDotRewriter, the
         # non-contracting mode no cuDNN, cuBLASLt or Triton backend claims): a loop over the groups, each step
         # one group's product selected into its rows (no product for each group held), where the zero-masked
