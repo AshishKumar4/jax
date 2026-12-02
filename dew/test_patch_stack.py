@@ -339,6 +339,17 @@ def isolated(tmp_path) -> dict:
                for what, value in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 
 
+def stand_ins(tmp_path, environment) -> dict:
+    """gh, sleep, the runner and as_patch.sh in tmp_path/bin as release.sh calls them, and the environment naming
+    the runner and its lock."""
+    (tmp_path / "bin").mkdir()
+    for name, text in (("gh", GH), ("sleep", "#!/bin/sh\n"), ("run_hooked.sh", RUNNER), ("as_patch.sh", AS_PATCH)):
+        (tmp_path / "bin" / name).write_text(text)
+        (tmp_path / "bin" / name).chmod(0o755)
+    return {**environment, "RUNNER": str(tmp_path / "bin" / "run_hooked.sh"),
+            "RUNNER_LOCK": str(tmp_path / "armada.lock")}
+
+
 def fork(tmp_path, environment):
     """A fork whose release/0.12.0.1.post39 and stack branch hold one commit, a clone of it, and branches of
     the clone's: a family's fix to carry, two families that conflict with each other, and a commit of no family
@@ -383,12 +394,7 @@ def test_a_release_is_pushed_and_published_only_once_every_step_before_it_has_he
     post105's red stage left the stack branch at it, and moving it back rewrote pushed history)."""
     environment = isolated(tmp_path)
     origin, checkout, commits, run = fork(tmp_path, environment)
-    (tmp_path / "bin").mkdir()
-    for name, text in (("gh", GH), ("sleep", "#!/bin/sh\n"), ("run_hooked.sh", RUNNER), ("as_patch.sh", AS_PATCH)):
-        (tmp_path / "bin" / name).write_text(text)
-        (tmp_path / "bin" / name).chmod(0o755)
-    environment = {**environment, "RUNNER": str(tmp_path / "bin" / "run_hooked.sh"),
-                   "RUNNER_LOCK": str(tmp_path / "armada.lock")}
+    environment = stand_ins(tmp_path, environment)
     calls = tmp_path / "bin" / "gh.json"
     script = Path(patch_stack.__file__).with_name("release.sh")
 
@@ -472,6 +478,54 @@ def test_a_release_is_pushed_and_published_only_once_every_step_before_it_has_he
     grown = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
     assert run(origin, "rev-parse", "release/0.12.0.1.post41") == grown
     assert run(origin, "rev-parse", f"{grown}^^") == stack
+
+
+def test_a_line_on_an_unreleased_upstream_commit_grows_from_its_newest_release_branch(tmp_path):
+    """A line built on an upstream commit of a version upstream has not released (UPSTREAM_BASE: the 0.12.2 line
+    from post2, on upstream main's afba2e5757) has no stack branch: v0.12.2's holds post1, on the base before, which
+    no later release of the line holds, so release.sh refused every one of them. With the base named, the line's
+    newest release branch is its head: a release grown from it is published with its base named, and no stack
+    branch moves; one grown from a release the base is not under, or one the line has a later release than, or a
+    base not 40 hex, pushes and asks nothing."""
+    environment = isolated(tmp_path)
+    origin, checkout, commits, run = fork(tmp_path, environment)
+    environment = stand_ins(tmp_path, environment)
+    calls = tmp_path / "bin" / "gh.json"
+    script = Path(patch_stack.__file__).with_name("release.sh")
+    upstream = run(checkout, "rev-parse", "main")
+    # The stack branch at the line's first release, on the base before.
+    run(checkout, "checkout", "-q", "--orphan", "before")
+    (checkout / "lax.py").write_text("before\n")
+    run(checkout, "add", "-A")
+    run(checkout, "commit", "-qm", "post1 on the base before")
+    run(checkout, "push", "-q", "-f", "origin", "before:refs/heads/v0.12.0.1-cache-key-pool-fingerprints")
+    stack = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
+
+    def released(new, **extra):
+        return subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post39", new, f"Release {new}",
+                               commits["fix"]], env={**environment, **extra}, capture_output=True, text=True,
+                              check=False)
+
+    def branches():
+        return run(origin, "for-each-ref", "--format=%(refname) %(objectname)")
+
+    before = branches()
+    for extra in ({}, {"UPSTREAM_BASE": upstream[:10]}, {"UPSTREAM_BASE": commits["fix"]}):
+        assert released("0.12.0.1.post40", **extra).returncode != 0
+        assert branches() == before and not calls.exists()
+    run(checkout, "push", "-q", "origin", f"{upstream}:refs/heads/release/0.12.0.1.post40")
+    later = released("0.12.0.1.post41", UPSTREAM_BASE=upstream)
+    assert later.returncode != 0 and "release/0.12.0.1.post40 is past" in later.stderr
+    assert not calls.exists()
+    run(origin, "update-ref", "-d", "refs/heads/release/0.12.0.1.post40")
+    done = released("0.12.0.1.post40", UPSTREAM_BASE=upstream)
+    assert done.returncode == 0, done.stderr
+    composed = run(origin, "rev-parse", "release/0.12.0.1.post40")
+    assert run(origin, "show", f"{composed}:fix.py") == "fixed"
+    assert run(origin, "rev-parse", f"{composed}^^") == run(origin, "rev-parse", "release/0.12.0.1.post39")
+    dispatch, = [call for call in json.loads(calls.read_text()) if call[:2] == ["workflow", "run"]]
+    assert f"base={upstream}" in dispatch and "from=release/0.12.0.1.post40" in dispatch
+    assert run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints") == stack
 
 
 def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_path, monkeypatch):
