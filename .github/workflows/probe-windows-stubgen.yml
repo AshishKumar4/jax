@@ -93,6 +93,8 @@ jobs:
           sys.exit(subprocess.run(command).returncode)
           PY
           echo "PROBE python=$PYTHON build exit $built"
+          # What follows reads what the build left; a file it lacks is a finding, never the step's end.
+          set +e
           # The genrule's own run: the exec configuration's generator from the execroot, as _chlo_pyi runs it, its
           # bootstrap's choices and every import of jaxlib said.
           execroot=D:/b/execroot/_main
