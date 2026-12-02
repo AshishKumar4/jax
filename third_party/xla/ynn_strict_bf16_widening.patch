@@ -131,7 +131,7 @@ diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/
  namespace xla::cpu {
  namespace {
  
-@@ -69,6 +83,98 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
+@@ -69,6 +83,92 @@ TEST_F(YnnFusionBufferReuseTest, ElementwiseFusionWithAliasedInput) {
    EXPECT_TRUE(RunAndCompare(std::move(module), {&input}, ErrorSpec{0, 0}));
  }
  
@@ -186,8 +186,9 @@ diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/
 +TEST_F(YnnFusionStrictPrecisionTest, F16RoundingHeldWithoutExcessPrecision) {
 +  // The fp16 case of the bf16 one above: (1 + 2^-10)^2 = 1 + 2^-9 + 2^-20,
 +  // whose fp16 is 1 + 2^-9; 4096 of them sum to 4104 exactly, and to more
-+  // where a rewrite widens the fp16 producer (YNNPACK's skips_stated_rounding).
-+  // Where XLA's fusion never reaches that rewrite for fp16, both pass.
++  // where anything widens the fp16 producer. Unfused, so XLA's own passes
++  // decide what YNN takes of it: YNN's fusion runs no fp16 convert, so a
++  // hand-built __ynn_fusion of this is refused before it runs.
 +  constexpr absl::string_view kHlo = R"hlo(
 +    HloModule strict_f16_round_trip
 +
@@ -197,7 +198,7 @@ diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/
 +      ROOT sum = f32[] add(lhs, rhs)
 +    }
 +
-+    fused {
++    ENTRY main {
 +      a = f16[64,64] parameter(0)
 +      b = f16[64,64] parameter(1)
 +      a32 = f32[64,64] convert(a)
@@ -207,13 +208,6 @@ diff --git a/xla/backends/cpu/tests/ynn_fusion_test.cc b/xla/backends/cpu/tests/
 +      wide = f32[64,64] convert(narrow)
 +      zero = f32[] constant(0)
 +      ROOT sum = f32[] reduce(wide, zero), dimensions={0,1}, to_apply=add
-+    }
-+
-+    ENTRY main {
-+      a = f16[64,64] parameter(0)
-+      b = f16[64,64] parameter(1)
-+      ROOT fusion = f32[] fusion(a, b), kind=kCustom, calls=fused,
-+        backend_config={"fusion_config":{"kind":"__ynn_fusion"}}
 +    }
 +  )hlo";
 +  HloModuleConfig config = GetModuleConfigForTest();
