@@ -1,0 +1,217 @@
+diff --git a/xla/hlo/ir/hlo_computation.cc b/xla/hlo/ir/hlo_computation.cc
+--- a/xla/hlo/ir/hlo_computation.cc
++++ b/xla/hlo/ir/hlo_computation.cc
+@@ -2567,6 +2567,11 @@
+   return parent()->entry_computation() == this;
+ }
+ 
++bool HloComputation::CanPrintAsAsyncOp() const {
++  return !HloOpcodeHasNativeAsyncForm(root_instruction()->opcode()) &&
++         CanExpandIntoSingleInstruction();
++}
++
+ bool HloComputation::CanExpandIntoSingleInstruction() const {
+   return absl::c_all_of(
+       instructions(), [root = root_instruction()](const HloInstruction* instr) {
+diff --git a/xla/hlo/ir/hlo_computation.h b/xla/hlo/ir/hlo_computation.h
+--- a/xla/hlo/ir/hlo_computation.h
++++ b/xla/hlo/ir/hlo_computation.h
+@@ -917,6 +917,10 @@
+   // Returns true iff this computation can be inlined as a single instruction.
+   bool CanExpandIntoSingleInstruction() const;
+ 
++  // Whether an async wrapper can be printed as <op>-start/update/done and
++  // parsed back as the same generic async chain.
++  bool CanPrintAsAsyncOp() const;
++
+   // Returns true iff:
+   //   1. This is a main-thread async computation.
+   //   2. It is not a collectives group computation (unique caller with
+diff --git a/xla/hlo/ir/hlo_instruction.cc b/xla/hlo/ir/hlo_instruction.cc
+--- a/xla/hlo/ir/hlo_instruction.cc
++++ b/xla/hlo/ir/hlo_instruction.cc
+@@ -4334,7 +4334,7 @@
+   // Print opcode, operand(s).
+   if (options.syntax_sugar_async_ops() && HloOpcodeIsAsync(opcode()) &&
+       (async_wrapped_computation() != nullptr &&
+-       async_wrapped_computation()->CanExpandIntoSingleInstruction())) {
++       async_wrapped_computation()->CanPrintAsAsyncOp())) {
+     absl::string_view suffix = [&]() {
+       switch (opcode()) {
+         case HloOpcode::kAsyncStart:
+@@ -4598,7 +4598,7 @@
+       if (opcode() == HloOpcode::kAsyncStart &&
+           (!options.syntax_sugar_async_ops() ||
+            (async_wrapped_computation() != nullptr &&
+-            !async_wrapped_computation()->CanExpandIntoSingleInstruction()))) {
++            !async_wrapped_computation()->CanPrintAsAsyncOp()))) {
+         printer.Next([this, &options](Printer* printer) {
+           printer->Append("calls=");
+           PrintNameInternal(printer, async_wrapped_computation()->name(),
+diff --git a/xla/hlo/ir/hlo_instructions.cc b/xla/hlo/ir/hlo_instructions.cc
+--- a/xla/hlo/ir/hlo_instructions.cc
++++ b/xla/hlo/ir/hlo_instructions.cc
+@@ -781,7 +781,7 @@
+     });
+   }
+   if (options.syntax_sugar_async_ops() &&
+-      async_wrapped_computation()->CanExpandIntoSingleInstruction()) {
++      async_wrapped_computation()->CanPrintAsAsyncOp()) {
+     HloPrintOptions nested_options = options;
+     nested_options.set_print_frontend_attributes(!has_frontend_attributes());
+     async_wrapped_instruction()->PrintExtraAttributes(printer, nested_options);
+diff --git a/xla/hlo/ir/hlo_module.cc b/xla/hlo/ir/hlo_module.cc
+--- a/xla/hlo/ir/hlo_module.cc
++++ b/xla/hlo/ir/hlo_module.cc
+@@ -534,7 +534,7 @@
+     // Don't print async computations when the syntax sugar is enabled since
+     // that is redundant information.
+     if (options.syntax_sugar_async_ops() && computation->IsAsyncComputation() &&
+-        computation->CanExpandIntoSingleInstruction()) {
++        computation->CanPrintAsAsyncOp()) {
+       continue;
+     }
+     HloPrintOptions new_options = options;
+diff --git a/xla/hlo/ir/hlo_opcode.h b/xla/hlo/ir/hlo_opcode.h
+--- a/xla/hlo/ir/hlo_opcode.h
++++ b/xla/hlo/ir/hlo_opcode.h
+@@ -225,6 +225,22 @@
+   }
+ }
+ 
++// A generic async wrapper of one of these ops must keep its explicit spelling:
++// the suffixed name is reserved for a different, native instruction.
++inline bool HloOpcodeHasNativeAsyncForm(HloOpcode opcode) {
++  switch (opcode) {
++    case HloOpcode::kAllGather:
++    case HloOpcode::kAllReduce:
++    case HloOpcode::kCollectivePermute:
++    case HloOpcode::kCopy:
++    case HloOpcode::kRecv:
++    case HloOpcode::kSend:
++      return true;
++    default:
++      return false;
++  }
++}
++
+ // True if the op takes two arguments and order doesn't matter.
+ inline bool HloOpcodeIsBinaryCommutative(HloOpcode opcode) {
+   switch (opcode) {
+diff --git a/xla/hlo/parser/BUILD b/xla/hlo/parser/BUILD
+--- a/xla/hlo/parser/BUILD
++++ b/xla/hlo/parser/BUILD
+@@ -95,6 +95,7 @@
+         "//xla/tsl/lib/core:status_test_util",
+         "//xla/tsl/platform:env",
+         "//xla/tsl/platform:errors",
++        "//xla/tsl/platform:statusor",
+         "//xla/tsl/platform:test",
+         "//xla/tsl/platform:test_main",
+         "//xla/tsl/util/proto:proto_matchers",
+diff --git a/xla/hlo/parser/hlo_parser.cc b/xla/hlo/parser/hlo_parser.cc
+--- a/xla/hlo/parser/hlo_parser.cc
++++ b/xla/hlo/parser/hlo_parser.cc
+@@ -8441,12 +8441,7 @@
+         // These ops do not support async wrapping.
+         // TODO(b/319466293): Remove this logic once these opcodes are migrated.
+         if (status_or_result.ok() &&
+-            (status_or_result.value() == HloOpcode::kAllGather ||
+-             status_or_result.value() == HloOpcode::kAllReduce ||
+-             status_or_result.value() == HloOpcode::kCollectivePermute ||
+-             status_or_result.value() == HloOpcode::kCopy ||
+-             status_or_result.value() == HloOpcode::kRecv ||
+-             status_or_result.value() == HloOpcode::kSend)) {
++            HloOpcodeHasNativeAsyncForm(status_or_result.value())) {
+           status_or_result = InvalidArgument("Unknown opcode: %s", val);
+           return false;
+         }
+diff --git a/xla/hlo/parser/hlo_parser_test.cc b/xla/hlo/parser/hlo_parser_test.cc
+--- a/xla/hlo/parser/hlo_parser_test.cc
++++ b/xla/hlo/parser/hlo_parser_test.cc
+@@ -63,11 +63,23 @@
+ #include "xla/tsl/lib/core/status_test_util.h"
+ #include "xla/tsl/platform/env.h"
+ #include "xla/tsl/platform/errors.h"
++#include "xla/tsl/platform/statusor.h"
+ #include "xla/tsl/platform/test.h"
+ #include "xla/tsl/platform/threadpool.h"
+ #include "xla/tsl/util/proto/proto_matchers.h"
+ #include "xla/window_util.h"
+ #include "xla/xla_data.pb.h"
++
++// When JAX is the root module, XLA's googletest override is not active.
++#ifndef ASSERT_OK_AND_ASSIGN
++#define ASSERT_OK_AND_ASSIGN TF_ASSERT_OK_AND_ASSIGN
++#endif
++#ifndef ASSERT_OK
++#define ASSERT_OK TF_ASSERT_OK
++#endif
++#ifndef EXPECT_OK
++#define EXPECT_OK TF_EXPECT_OK
++#endif
+ 
+ namespace xla {
+ namespace {
+@@ -6698,6 +6710,61 @@
+   EXPECT_EQ(
+       module->entry_computation()->ComputeProgramShape().result().layout(),
+       Layout({1, 0, 2, 3}));
++}
++
++TEST_F(HloParserTest, WrappedAllReduceRoundTripsWithNativeSpellingReserved) {
++  constexpr absl::string_view kWrapped = R"(
++HloModule alias, replica_count=2
++add {
++  a = f32[] parameter(0)
++  b = f32[] parameter(1)
++  ROOT sum = f32[] add(a,b)
++}
++wrapped {
++  x = f32[8] parameter(0)
++  ROOT reduced = f32[8] all-reduce(x), replica_groups={{0,1}}, to_apply=add
++}
++ENTRY caller {
++  x = f32[8] parameter(0)
++  s = ((f32[8]), f32[8]) async-start(x), calls=wrapped, output_to_operand_aliasing={{1}: (0,{})}
++  ROOT y = f32[8] async-done(s)
++}
++)";
++  const auto options = HloPrintOptions().set_syntax_sugar_async_ops(true);
++  ASSERT_OK_AND_ASSIGN(auto original, ParseAndReturnUnverifiedModule(kWrapped));
++  ASSERT_OK_AND_ASSIGN(
++      auto restored, ParseAndReturnUnverifiedModule(original->ToString(options)));
++  const HloInstruction* done = restored->entry_computation()->root_instruction();
++  ASSERT_EQ(done->opcode(), HloOpcode::kAsyncDone);
++  const HloInstruction* start = done->operand(0);
++  ASSERT_EQ(start->opcode(), HloOpcode::kAsyncStart);
++  EXPECT_EQ(start->async_wrapped_opcode(), HloOpcode::kAllReduce);
++  EXPECT_EQ(start->output_operand_aliasing(),
++            original->entry_computation()->root_instruction()->operand(0)
++                ->output_operand_aliasing());
++}
++
++TEST_F(HloParserTest, NativeAllReduceStartStillRoundTripsAsNative) {
++  constexpr absl::string_view kNative = R"(
++HloModule native
++add {
++  a = f32[] parameter(0)
++  b = f32[] parameter(1)
++  ROOT sum = f32[] add(a,b)
++}
++ENTRY caller {
++  x = f32[8] parameter(0)
++  s = f32[8] all-reduce-start(x), replica_groups={}, to_apply=add
++  ROOT y = f32[8] all-reduce-done(s)
++}
++)";
++  ASSERT_OK_AND_ASSIGN(auto original, ParseAndReturnUnverifiedModule(kNative));
++  const auto options = HloPrintOptions().set_syntax_sugar_async_ops(true);
++  ASSERT_OK_AND_ASSIGN(
++      auto restored, ParseAndReturnUnverifiedModule(original->ToString(options)));
++  const HloInstruction* done = restored->entry_computation()->root_instruction();
++  EXPECT_EQ(done->opcode(), HloOpcode::kAllReduceDone);
++  EXPECT_EQ(done->operand(0)->opcode(), HloOpcode::kAllReduceStart);
+ }
+ 
+ // Note that nontrivial async op is not legal semantics and should be rejected
