@@ -463,6 +463,54 @@ class InterpretTest(jtu.JaxTestCase):
         jax.jit(_kernel)(), np.ones((128, 64), np.float32)
     )
 
+  @parameterized.named_parameters(("accumulate", True), ("overwrite", False))
+  def test_tcgen05_tf32_instruction_window(self, accumulate):
+    """B200 tcgen05.mma.cta_group::1.kind::tf32, M=64 N=8 K=8.
+
+    The accumulate case is SF Tensor's frozen B200 `tf32-1` (d96b821,
+    tcgen05_model/validation.py). Rounding A@B first and adding the nonzero C
+    gives 0xfc347e7d instead. The overwrite control starts with NaN in TMEM;
+    two instructions must use zero initially, then the first one's result.
+    """
+    # Repeat the measured column over the 16-column software TMEM layout.
+    depth = 8 if accumulate else 16
+
+    @functools.partial(
+        plgpu.kernel,
+        out_type=jax.ShapeDtypeStruct((64, 16), jnp.float32),
+        scratch_types=(plgpu.SMEM((64, depth), jnp.float32),
+                       plgpu.SMEM((16, depth), jnp.float32),
+                       plgpu.TMEM((64, 16), jnp.float32),
+                       plgpu.Barrier(orders_tensor_core=True)),
+        interpret=InterpretParams(),
+    )
+    def kernel(a, b, c, out, left, right, acc, barrier):
+      left[...] = a[...]
+      right[...] = b[...]
+      plgpu.commit_smem()
+      plgpu.async_store_tmem(acc, c[...])
+      plgpu.commit_tmem()
+      plgpu.tcgen05_mma(acc, left, right.T, accumulate=accumulate)
+      plgpu.tcgen05_commit_arrive(barrier)
+      plgpu.barrier_wait(barrier)
+      out[...] = plgpu.async_load_tmem(acc)
+      plgpu.wait_load_tmem()
+
+    if accumulate:
+      a = np.array([0x1adccb0f, 0xe5394260, 0x25a70552, 0x1e3ce260,
+                    0x138b5984, 0xa7c3a1c0, 0xc0e52aed, 0x5467820b], np.uint32).view(np.float32)
+      b = np.array([0x5e6641cb, 0xa53fa0cc, 0x0f9489e6, 0xdcbe0111,
+                    0x33fc3422, 0x94de84de, 0x41c52ba7, 0x6421e6d3], np.uint32).view(np.float32)
+      c, expected = 0xfc36c805, 0xfc347e7c
+    else:
+      a = np.ones(depth, np.float32)
+      b = np.zeros(depth, np.float32)
+      b[[0, 8, 9]] = [2**24, -(2**24), 1]
+      c, expected = 0x7fc00000, 0x3f800000
+    result = kernel(np.broadcast_to(a, (64, depth)), np.broadcast_to(b, (16, depth)),
+                    np.full((64, 16), c, np.uint32).view(np.float32))
+    np.testing.assert_array_equal(np.asarray(result).view(np.uint32), expected)
+
   def test_ref_union_member_as_mma_accumulator(self):
     # The product is formed at the member's dtype, not at the placeholder dtype
     # the union's own aval carries.

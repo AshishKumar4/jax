@@ -1808,6 +1808,75 @@ def commit_smem(
   return token
 
 
+def _tcgen05_tf32(a: np.ndarray, b: np.ndarray, acc: np.ndarray | None) -> np.ndarray:
+  """Interpret dense TF32 with the B200 25-fraction-bit accumulation window.
+
+  Each K=8 instruction aligns the unnormalized products AND incoming FP32 C,
+  truncates each magnitude, sums the signed units and rounds once toward zero.
+  See SF Tensor, tcgen05-model, MODEL.md section 3 (d96b821). PTX does not
+  specify these rounding details; this is not a model of other MMA kinds.
+  """
+  def fields(words, fraction_bits):
+    sign = (words >> 31) != 0
+    biased = ((words >> 23) & 255).astype(np.int32)
+    # TF32 inputs truncate before classification, including NaN payloads.
+    frac = (words & 0x7fffff) >> (23 - fraction_bits)
+    mant = np.where(biased == 0, frac, frac | (1 << fraction_bits))
+    return sign, np.maximum(biased, 1) - 127, mant.astype(np.int32), biased == 255
+
+  a_sign, a_exp, a_mant, a_special = fields(a.view(np.uint32), 10)
+  b_sign, b_exp, b_mant, b_special = fields(b.view(np.uint32), 10)
+  rows, depth = a.shape
+  result = np.empty((rows, b.shape[1]), dtype=np.uint32)
+  # Bound scratch to one instruction tile, not a temporary of shape M x K x N.
+  for row in range(0, rows, 64):
+    m = slice(row, row + 64)
+    for col in range(0, b.shape[1], 64):
+      n = slice(col, col + 64)
+      c = result[m, n]
+      if acc is None:
+        c.fill(0)
+      else:
+        c[...] = acc[m, n].view(np.uint32)
+      for k in range(0, depth, 8):
+        step = slice(k, k + 8)
+        sa, sb = a_sign[m, step, None], b_sign[None, step, n]
+        ma, mb = a_mant[m, step, None], b_mant[None, step, n]
+        exp = a_exp[m, step, None] + b_exp[None, step, n]
+        sc, ec, mc, special_c = fields(c, 23)
+        prod = ma * mb
+        window = np.maximum(-133, np.maximum(
+            np.max(np.where(prod != 0, exp, -1024), axis=1),
+            np.where(mc != 0, ec, -1024)))
+        negative = sa != sb
+        units = (prod << 5) >> np.minimum(window[:, None, :] - exp, 31).clip(0)
+        c_units = (mc << 2) >> np.minimum(window - ec, 31).clip(0)
+        # Each product is strictly below four times 2^25 units, C below twice
+        # that quantum; even the sum of all absolute values fits int32.
+        total = np.where(negative, -units, units).sum(axis=1, dtype=np.int32)
+        total += np.where(sc, -c_units, c_units)
+        magnitude = np.abs(total)
+        # frexp of an exactly representable integer only locates its top bit.
+        top = np.frexp(magnitude.astype(np.float64))[1] - 1 + window - 25
+        drop = np.maximum(top - 23, -149) - (window - 25)
+        sig = (magnitude >> np.clip(drop, 0, 31)) << np.clip(-drop, 0, 23)
+        finite = ((np.clip(top + 127, 0, 254) << 23) | (sig & 0x7fffff)).astype(np.uint32)
+        c[...] = np.where(sig == 0, 0, np.where(top > 127, 0x7f800000, finite))
+        c |= ((total < 0) & (c != 0)).astype(np.uint32) << 31
+        spa, spb = a_special[m, step, None], b_special[None, step, n]
+        if np.any(spa) or np.any(spb) or np.any(special_c):
+          inf = spa | spb
+          invalid = ((spa & (ma != 1024)) | (spb & (mb != 1024)) |
+                     (spa & (mb == 0)) | (spb & (ma == 0))).any(axis=1)
+          invalid |= special_c & (mc != 1 << 23)
+          pos = (inf & ~negative).any(axis=1) | (special_c & ~sc)
+          neg = (inf & negative).any(axis=1) | (special_c & sc)
+          c[pos] = 0x7f800000
+          c[neg] = 0xff800000
+          c[invalid | (pos & neg)] = 0x7fffffff
+  return result.view(np.float32)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class TcGen05Mma(memory.PipelineableAsyncTask):
   mesh_location: memory.MeshLocation
@@ -1941,6 +2010,7 @@ class TcGen05Mma(memory.PipelineableAsyncTask):
       a = _scaled(a, scale_contents[0], contracted_axis=1)
       b = _scaled(b, scale_contents[1], contracted_axis=0)
 
+    acc = None
     if self.accumulate:
       acc, _, _ = shared_memory.get_buffer_content(
           self.acc_key,
@@ -1949,6 +2019,10 @@ class TcGen05Mma(memory.PipelineableAsyncTask):
           logging_info=logging_info,
       )
       assert acc is not None
+    if (self.a_scale_key is None and a.dtype == b.dtype == np.float32
+        and acc_dtype == np.float32):
+      res = _tcgen05_tf32(a, b, acc)
+    elif acc is not None:
       res = acc + np.matmul(a, b, dtype=acc_dtype)
     else:
       res = np.matmul(a, b, dtype=acc_dtype)
