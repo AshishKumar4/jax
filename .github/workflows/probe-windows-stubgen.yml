@@ -115,6 +115,18 @@ jobs:
           (cd "$execroot" && RULES_PYTHON_BOOTSTRAP_VERBOSE=1 PYTHONVERBOSE=1 "./$exec_tool" \
             -m jaxlib.mlir._mlir_libs._chlo -O "$(cygpath -m "$RUNNER_TEMP/stubs")" > "$RUNNER_TEMP/exec.log" 2>&1)
           echo "PROBE exec generator exit $?"
+          # Each configuration's generator from the execroot (the genrule's directory) and from a directory holding no
+          # source tree: whether the directory it runs in decides which jaxlib it imports.
+          neutral=$(cygpath -m "$RUNNER_TEMP")/neutral && mkdir -p "$neutral"
+          for config in x64_windows-clang-cl-opt-exec x64_windows-opt; do
+            tool=$execroot/bazel-out/$config/bin/jaxlib/mlir/_mlir_libs/stubgen.exe
+            for dir in "$execroot" "$neutral"; do
+              (cd "$dir" && "$tool" -m jaxlib.mlir._mlir_libs._chlo -O "$neutral/stubs-$config" > "$neutral/run.log" 2>&1)
+              echo "PROBE $config from $dir: exit $? $(grep -m1 -E 'Error|error' "$neutral/run.log" | cut -c1-160)"
+            done
+          done
+          echo "-- the execroot's jaxlib package files:"
+          ls -la "$execroot/jaxlib/__init__.py" "$execroot/jaxlib/mlir/__init__.py" "$execroot/jaxlib/mlir/_mlir_libs/__init__.py" 2>&1
           for dir in bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles/_main/jaxlib/mlir/_mlir_libs \
                      bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs; do
             echo "-- $dir, whole:"
