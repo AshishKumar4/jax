@@ -58,6 +58,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import zipfile
@@ -292,11 +293,29 @@ def following() -> str:
     return f"{stacks[-1]} {newest}"
 
 
-def metadata(wheel: Path) -> bytes:
-    """A wheel's core metadata, its .dist-info/METADATA (PEP 658)."""
-    with zipfile.ZipFile(wheel) as archive:
+SDIST = ".tar.gz"
+"""A source distribution's suffix (PEP 625): NAME-VERSION.tar.gz."""
+
+
+def metadata(file: Path) -> bytes:
+    """A distribution's core metadata: a wheel's .dist-info/METADATA (PEP 658), a source distribution's PKG-INFO
+    (its top folder's, PEP 643)."""
+    if file.name.endswith(SDIST):
+        with tarfile.open(file) as archive:
+            (name,) = [member.name for member in archive.getmembers()
+                       if member.name.count("/") == 1 and member.name.endswith("/PKG-INFO")]
+            found = archive.extractfile(name)
+            assert found is not None
+            return found.read()
+    with zipfile.ZipFile(file) as archive:
         (name,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
         return archive.read(name)
+
+
+def version_of(name: str) -> str:
+    """The version a distribution's file name states: a wheel's second field (PEP 427), a source distribution's
+    last (PEP 625)."""
+    return name.removesuffix(SDIST).rsplit("-", 1)[1] if name.endswith(SDIST) else name.split("-")[1]
 
 
 def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), reason: str = "",
@@ -329,8 +348,8 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
     # Checked for the builds this run adds alone: each listed one was when it was added, and a run that yanks or
     # adds another's must not stop on it (review: a yank of a base build's wheel could not run).
     bases = bases or {}
-    incoming = {file.name.split("-")[1] for file in files if file.name not in listed}
-    versions = {name.split("-")[1] for name in listed} | incoming
+    incoming = {version_of(file.name) for file in files if file.name not in listed}
+    versions = {version_of(name) for name in listed} | incoming
 
     def waived(version: str) -> bool:
         """Whether build `version` is on a commit of a release upstream has proven unreleased."""
@@ -353,21 +372,26 @@ def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), r
         core = metadata(file)
         python = next((line.split(":", 1)[1].strip() for line in core.decode().splitlines()
                        if line.startswith("Requires-Python:")), "")
-        (packages / f"{file.name}.metadata").write_bytes(core)
+        # A wheel's metadata served beside it (PEP 658); a source distribution's PKG-INFO may leave fields to its
+        # build (PEP 643), so none is served for it, an installer building it reading its own.
+        sdist = file.name.endswith(SDIST)
+        if not sdist:
+            (packages / f"{file.name}.metadata").write_bytes(core)
         listed[file.name] = {"sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
-                             "metadata_sha256": hashlib.sha256(core).hexdigest(), "requires_python": python,
-                             **({"base": bases[version]} if (version := file.name.split("-")[1]) in bases
+                             **({} if sdist else {"metadata_sha256": hashlib.sha256(core).hexdigest()}),
+                             "requires_python": python,
+                             **({"base": bases[version]} if (version := version_of(file.name)) in bases
                                 else {})}
     manifest.write_text(json.dumps(listed, indent=1, sort_keys=True) + "\n")
     links = "".join(
         f'<a href="../../packages/{package}/{name}#sha256={entry["sha256"]}"'
         f' data-requires-python="{html.escape(entry["requires_python"])}"'
-        f' data-dist-info-metadata="sha256={entry["metadata_sha256"]}"'
-        f' data-core-metadata="sha256={entry["metadata_sha256"]}"'
+        + (f' data-dist-info-metadata="sha256={entry["metadata_sha256"]}"'
+           f' data-core-metadata="sha256={entry["metadata_sha256"]}"' if "metadata_sha256" in entry else "")
         + (f' data-yanked="{html.escape(entry["yanked"])}"' if "yanked" in entry else "")
         + f'>{name}</a>'
         + (f' built on upstream jax-ml/jax commit {entry["base"]}, not on a released '
-           f'{name.split("-")[1].split(".post")[0]}' if "base" in entry else "")
+           f'{version_of(name).split(".post")[0]}' if "base" in entry else "")
         + '<br>\n'
         for name, entry in sorted(listed.items()))
     (site / "simple" / package).mkdir(parents=True, exist_ok=True)

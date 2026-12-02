@@ -218,6 +218,35 @@ def test_a_python_only_release_ships_the_plugins_of_the_stack_it_grows_from(tmp_
     assert patch_stack.plugins("0.12.0.1.post82") == ""
 
 
+def test_a_releases_source_distribution_is_indexed_beside_its_wheels(tmp_path):
+    """A release's source distribution is indexed beside its wheels: an installer that finds the package on this
+    index looks for its files here alone (uv's first-index rule), so a Python no wheel fits builds it from the
+    sdist (2026-12-02: fasttext-numpy2-wheel indexed without its sdist failed every Python 3.13 and 3.14 Linux
+    environment). Its link states its digest and its Requires-Python, read from its PKG-INFO, and no metadata
+    file, which a source distribution may leave to its build; its version is read off its name as PEP 625 forms
+    it, a project name's underscores among its fields."""
+    import io
+    import tarfile
+
+    sdist = tmp_path / "fasttext_numpy2_wheel-0.9.2.tar.gz"
+    info = b"Metadata-Version: 2.1\nName: fasttext-numpy2-wheel\nVersion: 0.9.2\nRequires-Python: >=3.8\n"
+    with tarfile.open(sdist, "w:gz") as archive:
+        member = tarfile.TarInfo("fasttext_numpy2_wheel-0.9.2/PKG-INFO")
+        member.size = len(info)
+        archive.addfile(member, io.BytesIO(info))
+    built = wheel(tmp_path, "fasttext_numpy2_wheel", "0.9.2")
+    site = tmp_path / "site"
+    patch_stack.index(tmp_path / "fasttext.json", site, [built, sdist], package="fasttext-numpy2-wheel")
+    page = (site / "simple" / "fasttext-numpy2-wheel" / "index.html").read_text()
+    (link,) = [line for line in page.splitlines() if sdist.name + "</a>" in line]
+    assert f"#sha256={hashlib.sha256(sdist.read_bytes()).hexdigest()}" in link
+    assert 'data-requires-python="&gt;=3.8"' in link and "metadata" not in link
+    assert "data-core-metadata" in next(line for line in page.splitlines() if built.name + "</a>" in line)
+    stored = site / "packages" / "fasttext-numpy2-wheel"
+    assert (stored / sdist.name).read_bytes() == sdist.read_bytes()
+    assert not (stored / f"{sdist.name}.metadata").exists() and (stored / f"{built.name}.metadata").exists()
+
+
 def test_a_build_is_refused_where_the_index_lacks_its_base_release(tmp_path):
     """A fork's build (0.1.8.post1) is indexed only beside its base release's own wheel (0.1.8), listed already or
     indexed with it: an installer that finds the package on this index looks for every version here (uv's

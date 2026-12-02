@@ -1,5 +1,5 @@
 #!/bin/bash
-# One project's wheels indexed on Dew's package index (https://pypi.dewml.dev/simple), the files it lists already
+# One project's wheels (and source distributions) indexed on Dew's package index (https://pypi.dewml.dev/simple), the files it lists already
 # kept as they are: its manifest read (absent only before its first publication, which NEW_PROJECT must name, as
 # the index then serves it in place of PyPI's to an installer listing the index first: ledger 3116), the pages
 # written by patch_stack.py index, the wheels uploaded, the manifest and pages last.
@@ -45,7 +45,9 @@ python3 "$here/patch_stack.py" index "$work/manifest.json" "$site" "$@" "${yanks
 cat "$work/new.txt"
 while read -r name; do
   put "packages/$package/$name" "$site/packages/$package/$name" application/octet-stream
-  put "packages/$package/$name.metadata" "$site/packages/$package/$name.metadata" text/plain
+  # A wheel's metadata beside it; a source distribution has none served (patch_stack.py index).
+  [ ! -f "$site/packages/$package/$name.metadata" ] ||
+    put "packages/$package/$name.metadata" "$site/packages/$package/$name.metadata" text/plain
 done < "$work/new.txt"
 put "packages/$package/manifest.json" "$work/manifest.json" application/json
 # The project's pages before the root's, so a root that lists a project has its pages published already.

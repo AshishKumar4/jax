@@ -83,10 +83,13 @@ jobs:
           path: dew
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
-      - name: Fetch PyPI's own wheels
+      - name: Fetch PyPI's own files
         if: inputs.upstream != ''
-        # Every wheel of each release, whatever its Python or platform, checked against PyPI's digest: an installer
-        # that finds the package here looks for each of its versions here alone (uv's first-index rule).
+        # Every file of each release, each Python's and platform's wheels and its source distribution, checked
+        # against PyPI's digest: an installer that finds the package here looks for each of its versions here
+        # alone (uv's first-index rule), so one that builds from the source where no wheel fits finds it too
+        # (2026-12-02: fasttext-numpy2-wheel indexed without its sdist failed every Python 3.13 and 3.14 Linux
+        # environment, which build it).
         run: |
           mkdir -p dist
           read -ra releases <<< "$UPSTREAM"
@@ -97,7 +100,7 @@ jobs:
           import hashlib, json, urllib.request
           from pathlib import Path
           for file in json.load(open("release.json"))["urls"]:
-              if file["packagetype"] == "bdist_wheel":
+              if file["packagetype"] in ("bdist_wheel", "sdist"):
                   data = urllib.request.urlopen(file["url"]).read()
                   if hashlib.sha256(data).hexdigest() != file["digests"]["sha256"]:
                       raise SystemExit(f"{file['filename']}: its download differs from PyPI's digest")
@@ -171,5 +174,5 @@ jobs:
         run: |
           # Files alone: nothing assemble made is run here; dew/index.sh reads each wheel's name and metadata.
           shopt -s nullglob
-          wheels=(incoming/*.whl)
+          wheels=(incoming/*.whl incoming/*.tar.gz)
           bash dew/dew/index.sh site "${wheels[@]}"
