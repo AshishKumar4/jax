@@ -22,6 +22,9 @@ on:
       rerun:
         description: "1: every genrule run here, none taken from a cache (the stub genrule's cached outputs hide its run)"
         default: ""
+      startup:
+        description: "a Bazel startup option more, e.g. --windows_enable_symlinks; empty, none"
+        default: ""
 
 permissions:
   contents: read
@@ -40,6 +43,7 @@ jobs:
       PYTHON: ${{ inputs.python }}
       CACHE: ${{ inputs.cache }}
       RERUN: ${{ inputs.rerun }}
+      STARTUP: ${{ inputs.startup }}
     steps:
       - name: Inputs
         run: |
@@ -83,6 +87,7 @@ jobs:
                   --bazel_startup_options=--output_base=D:/b)
           [ -z "$CACHE" ] || config+=(--bazel_options=--config=public_cache --bazel_options=--disk_cache=D:/d)
           [ "$RERUN" != 1 ] || config+=(--bazel_options=--modify_execution_info=Genrule=+no-cache)
+          [ -z "$STARTUP" ] || config+=("--bazel_startup_options=$STARTUP")
           python build/build.py build --wheels=jaxlib --python_version="$PYTHON" --dry_run "${config[@]}" > dry.txt 2>&1
           built=0
           python - <<'PY' || built=$?
