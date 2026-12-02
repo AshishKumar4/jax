@@ -476,6 +476,12 @@ def _dot_product_attention_fwd_rule(
     page_table_k, page_table_v, score_mod_args, scale, seed, dropout_rate,
     variadic_args, mask_type, layout, sliding_window_length,
     score_mod, cudnn_version, return_residual):
+  # The backward pass reads no page tables: its lowering sizes dK and dV by the
+  # query's batch and the containers' block length, so a paged call has none.
+  if check_is_paged_attention(page_table_k):
+    raise NotImplementedError(
+        "Paged attention has no gradient: cuDNN's backward pass reads no page "
+        "tables.")
   # check if flash attention is supported for this attention pattern
   check_is_flash_attention(
       query, key, value, layout, cudnn_version, variadic_args[0], True,
