@@ -93,10 +93,14 @@ jobs:
             echo "-- $runfiles: jaxlib/mlir/_mlir_libs holds"
             ls "$runfiles/_main/jaxlib/mlir/_mlir_libs" 2>&1 | grep -iE "_mlir|__init__|\.pyd" | head -20
           done
-          echo "-- the _mlir extensions built:"
-          ls -la bazel-out/*/bin/jaxlib/mlir/_mlir_libs/ 2>/dev/null | grep -iE "_mlir\.|\.pyd" | head -12
+          echo "-- the _mlir extensions built, and the DLLs _mlir.pyd imports:"
+          ls -la bazel-out/*/bin/jaxlib/mlir/_mlir_libs/ 2>/dev/null | grep -iE "_mlir\.|\.pyd|\.dll" | head -16
+          for pyd in $(ls bazel-out/*/bin/jaxlib/mlir/_mlir_libs/_mlir.pyd 2>/dev/null); do
+            llvm-objdump -p "$pyd" 2>/dev/null | grep -i "DLL Name" | head -10
+          done
           # The generator's own interpreter (its stage-1 launcher's), on the import that failed.
-          tool=$(ls bazel-out/*-exec*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe 2>/dev/null | head -1)
+          # Built here in the target configuration (the genrule builds it in the exec one, the same sources).
+          tool=$(ls bazel-out/*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe 2>/dev/null | head -1)
           echo "-- the generator: $tool"
           cat > probe_import.py <<'PY'
           import importlib.machinery, sys
