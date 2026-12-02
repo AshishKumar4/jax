@@ -19,6 +19,9 @@ on:
       cache:
         description: "an earlier part's disk cache, its artifact ID; empty, none"
         default: ""
+      rerun:
+        description: "1: every genrule run here, none taken from a cache (the stub genrule's cached outputs hide its run)"
+        default: ""
 
 permissions:
   contents: read
@@ -36,6 +39,7 @@ jobs:
       REF: ${{ inputs.ref }}
       PYTHON: ${{ inputs.python }}
       CACHE: ${{ inputs.cache }}
+      RERUN: ${{ inputs.rerun }}
     steps:
       - name: Inputs
         run: |
@@ -78,6 +82,7 @@ jobs:
                   "--bazel_startup_options=--host_jvm_args=-Djava.security.properties=file:///$(cygpath -m "$PWD")/ci/bazel_dns_windows.security"
                   --bazel_startup_options=--output_base=D:/b)
           [ -z "$CACHE" ] || config+=(--bazel_options=--config=public_cache --bazel_options=--disk_cache=D:/d)
+          [ "$RERUN" != 1 ] || config+=(--bazel_options=--modify_execution_info=Genrule=+no-cache)
           python build/build.py build --wheels=jaxlib --python_version="$PYTHON" --dry_run "${config[@]}" > dry.txt 2>&1
           built=0
           python - <<'PY' || built=$?
@@ -110,6 +115,13 @@ jobs:
           (cd "$execroot" && RULES_PYTHON_BOOTSTRAP_VERBOSE=1 PYTHONVERBOSE=1 "./$exec_tool" \
             -m jaxlib.mlir._mlir_libs._chlo -O "$(cygpath -m "$RUNNER_TEMP/stubs")" > "$RUNNER_TEMP/exec.log" 2>&1)
           echo "PROBE exec generator exit $?"
+          for dir in bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles/_main/jaxlib/mlir/_mlir_libs \
+                     bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs; do
+            echo "-- $dir, whole:"
+            ls -la "$dir" 2>&1 | grep -v -E '\.(params|def|o|obj|lib|exp|d)$' | head -60
+          done
+          echo "-- the exec runfiles' manifest lines for _mlir_libs:"
+          grep -i '_mlir_libs/' bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles_manifest 2>&1 | head -40
           grep -iE "bootstrap|sys\.path|python3[0-9]*\._pth|^# .*jaxlib[/\\]|import 'jaxlib|NamespaceLoader|Error" \
             "$RUNNER_TEMP/exec.log" | grep -v "^# destroy" | head -120
           ls -d bazel-out/*/ | sed 's/^/configuration: /'
