@@ -22,7 +22,7 @@ defaults:
 env:
   REQUIREMENT: fasttext-numpy2-wheel==0.9.2
   SDIST: fasttext_numpy2_wheel-0.9.2.tar.gz
-  SDIST_SHA256: 484bb7efb0d07c5b6235c8ab44d5e7ddcde5727a25dbc04d18175f777c1e799
+  SDIST_SHA256: 484bb7efb0d07c5b6235c8ab44d5e7ddcde5727a25dbc04d18175f777c1e799c
   TAG: fasttext-numpy2-wheel-0.9.2-win
 
 jobs:
@@ -44,7 +44,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/sdist" wheels
           python -m pip download -q --no-deps --no-binary :all: -d "$RUNNER_TEMP/sdist" "$REQUIREMENT"
           sdist="$RUNNER_TEMP/sdist/$SDIST"
-          echo "$SDIST_SHA256  $sdist" | sha256sum -c - || { echo "::error::$SDIST is not PyPI's"; exit 1; }
+          # Its digest read from its bytes: sha256sum -c would read a Windows path's backslashes as escapes.
+          [ "$(sha256sum < "$sdist" | cut -c1-64)" = "$SDIST_SHA256" ] || { echo "::error::$SDIST is not PyPI's"; exit 1; }
           python -m pip wheel -q --no-deps -w wheels "$sdist"
           ls wheels
       - name: Its extension, run
