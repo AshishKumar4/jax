@@ -177,3 +177,10 @@ jobs:
           py=$(ls -d "$tool".runfiles/*python_3_*/python.exe 2>/dev/null | head -1)
           echo "-- its interpreter: $py"
           [ -n "$py" ] && (here=$PWD; cd "$tool.runfiles/_main" && "$here/$py" "$here/probe_import.py")
+      - name: Its import traces, whole
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stubgen-import-traces-${{ inputs.python }}
+          path: ${{ runner.temp }}/neutral/*.log
+          if-no-files-found: warn
