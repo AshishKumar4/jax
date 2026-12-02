@@ -98,6 +98,20 @@ jobs:
             echo "| $CELL | does not install: $(grep -m1 -E '^ *(error|×|╰─▶|hint|Because)' "$RUNNER_TEMP/install.log" | tr '|' '/' | cut -c1-300) |" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+      - name: Dew's file locks across processes
+        # Where Dew's archive is installed: the archive's own tools/locking_proof.py (Dew's tests/test_files.py
+        # runs it on Linux) run against the installed Dew, so its locks and tree removal are proved on this
+        # cell's system (Windows' LockFileEx among them), a fixed program of the archive, no command of a caller.
+        if: env.PACKAGE_SET == 'true'
+        run: |
+          package=$(jq -r '.inputs.package // ""' "$GITHUB_EVENT_PATH")
+          mkdir -p "$RUNNER_TEMP/archive"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/archive.tgz" "$package"
+          tar -xzf "$RUNNER_TEMP/archive.tgz" -C "$RUNNER_TEMP/archive"
+          proof=$(find "$RUNNER_TEMP/archive" -path '*/tools/locking_proof.py' | head -1)
+          [ -n "$proof" ] || { echo "| $CELL | no tools/locking_proof.py in Dew's archive |" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+          cd "$RUNNER_TEMP" && python "$proof" "$RUNNER_TEMP/locking-proof"
+          echo "| $CELL | Dew's file locks hold across processes |" >> "$GITHUB_STEP_SUMMARY"
       - name: A program on the CPU
         run: |
           python - <<'PY'
