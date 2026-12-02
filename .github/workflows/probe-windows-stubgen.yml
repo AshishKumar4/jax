@@ -122,8 +122,9 @@ jobs:
           done
           echo "-- the exec runfiles' manifest lines for _mlir_libs:"
           grep -i '_mlir_libs/' bazel-out/x64_windows-clang-cl-opt-exec/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles_manifest 2>&1 | head -40
-          grep -iE "bootstrap|sys\.path|python3[0-9]*\._pth|^# .*jaxlib[/\\]|import 'jaxlib|NamespaceLoader|Error" \
-            "$RUNNER_TEMP/exec.log" | grep -v "^# destroy" | head -120
+          # Stage 1's environment dump runs long; the rest whole: stage 2's path, and where each jaxlib module came from.
+          grep -v -e 'initial environ' -e '^# destroy' -e '^# cleanup' "$RUNNER_TEMP/exec.log" \
+            | grep -iE "bootstrap|sys\.path|_pth|jaxlib|NamespaceLoader|Error|matches|code object" | head -200
           ls -d bazel-out/*/ | sed 's/^/configuration: /'
           for runfiles in $(ls -d bazel-out/*/bin/jaxlib/mlir/_mlir_libs/stubgen.exe.runfiles 2>/dev/null); do
             echo "-- $runfiles: jaxlib/mlir/_mlir_libs holds"
