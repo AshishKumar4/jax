@@ -136,7 +136,10 @@ jobs:
           for wheel in "${wheels[@]}"; do
             metadata=$(unzip -Z1 "$wheel" | grep -E '^[^/]+\.dist-info/METADATA$')
             unzip -p "$wheel" "$metadata" > "$wheel.metadata"
-            grep -qx "Version: $VERSION" "$wheel.metadata" || { echo "::error::$wheel states another version"; exit 1; }
+            # Its headers (to the first blank line) read past a carriage return: a wheel built on Windows writes
+            # CRLF, and the .metadata served beside it stays its METADATA's bytes.
+            stated=$(tr -d '\r' < "$wheel.metadata" | awk '/^$/ {exit} sub(/^Version: /, "")')
+            [ "$stated" = "$VERSION" ] || { echo "::error::$wheel states version ${stated:-none}"; exit 1; }
           done
           sha256sum "${wheels[@]}" > "wheels-$machine-py${PYTHONS// /-}.sha256"
           cat wheels-*.sha256
