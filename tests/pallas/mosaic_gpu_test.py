@@ -258,68 +258,102 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
         self._warpgroup_barriers(unsafe_no_auto_barrier=True), kept - 1
     )
 
-  def _dialect_barriers(self, device_kind, capability, **copy_kwargs):
+  def _dialect_barriers(self, copies, opted_out):
     # Warpgroup lowering, where the dialect lowering inserts the barrier before
-    # each async load: an A100's copies are cp.async ones, an H100's TMA ones.
-    tma = capability != "8.0"
-    @_kernel(
-        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
-        scratch_types=[
-            plgpu.SMEM((256,), jnp.float32),
-            *([plgpu.Barrier()] if tma else []),
-        ],
-        compiler_params=plgpu.CompilerParams(
-            lowering_semantics=plgpu.LoweringSemantics.Warpgroup
-        ),
+    # each async load: an A100's copies are cp.async ones, an H100's TMA ones,
+    # and an im2col copy (TMA alone, Hopper and newer) is its own op. Each
+    # entry of `opted_out` is one copy of the kernel's, in order: whether it
+    # opts out.
+    tma = copies != "cp_async"
+    warpgroup = plgpu.CompilerParams(
+        lowering_semantics=plgpu.LoweringSemantics.Warpgroup
     )
-    def kernel(x_ref, o_ref, scratch_ref, *barrier):
-      for _ in range(2):
-        # The slot read, then refilled with no barrier between them but the
-        # one its copy's lowering inserts.
-        held = scratch_ref[...]
-        plgpu.copy_gmem_to_smem(
-            x_ref,
-            scratch_ref,
-            barrier[0] if tma else None,
-            oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
-            **copy_kwargs,
-        )
-        if tma:
-          plgpu.barrier_wait(barrier[0])
-        else:
-          plgpu.wait_gmem_to_smem(0)
-        o_ref[...] = held + scratch_ref[...]
+    if copies == "im2col":
+      src = jax.ShapeDtypeStruct((2, 6, 6, 16), jnp.int16)
 
-    device = jax.sharding.AbstractDevice(
-        device_kind=device_kind, platform="gpu", num_cores=108,
-        compute_capability=capability,
-    )
+      @_kernel(
+          out_type=jax.ShapeDtypeStruct((32, 16), jnp.int16),
+          scratch_types=[plgpu.SMEM((32, 16), jnp.int16), plgpu.Barrier()],
+          compiler_params=warpgroup,
+      )
+      def kernel(x_ref, o_ref, scratch_ref, barrier_ref):
+        # An im2col load takes its barrier wherever auto barriers hold, none
+        # before it eliding it: its slot needs no read first.
+        rows = plgpu.im2col_ref(x_ref, window_shape=(3, 3)).at[
+            pl.ds(16, 32), 1, 2, pl.ds(8, 16)
+        ]
+        for unsafe_no_auto_barrier in opted_out:
+          plgpu.copy_gmem_to_smem(
+              rows,
+              scratch_ref,
+              barrier_ref,
+              unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+          )
+          plgpu.barrier_wait(barrier_ref)
+          plgpu.copy_smem_to_gmem(scratch_ref, o_ref)
+          plgpu.wait_smem_to_gmem(0)
+    else:
+      src = jax.ShapeDtypeStruct((256,), jnp.float32)
+
+      @_kernel(
+          out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+          scratch_types=[
+              plgpu.SMEM((256,), jnp.float32),
+              *([plgpu.Barrier()] if tma else []),
+          ],
+          compiler_params=warpgroup,
+      )
+      def kernel(x_ref, o_ref, scratch_ref, *barrier):
+        for unsafe_no_auto_barrier in opted_out:
+          # The slot read, then refilled with no barrier between them but the
+          # one its copy's lowering inserts.
+          held = scratch_ref[...]
+          plgpu.copy_gmem_to_smem(
+              x_ref,
+              scratch_ref,
+              barrier[0] if tma else None,
+              oob_mode=plgpu.OOBFillMode.PROMISE_IN_BOUNDS,
+              unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+          )
+          if tma:
+            plgpu.barrier_wait(barrier[0])
+          else:
+            plgpu.wait_gmem_to_smem(0)
+          o_ref[...] = held + scratch_ref[...]
+
+    if tma:
+      device = jax.sharding.AbstractDevice(
+          device_kind="NVIDIA H100 80GB HBM3", platform="gpu", num_cores=132,
+          compute_capability="9.0",
+      )
+    else:
+      device = jax.sharding.AbstractDevice(
+          device_kind="NVIDIA A100-SXM4-80GB", platform="gpu", num_cores=108,
+          compute_capability="8.0",
+      )
     mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
     with mock.patch.object(
         mgpu.utils, "warpgroup_barrier", wraps=mgpu.utils.warpgroup_barrier
     ) as barrier, jax.sharding.use_abstract_mesh(mesh):
-      jax.jit(kernel).trace(
-          jax.ShapeDtypeStruct((256,), jnp.float32)
-      ).lower(lowering_platforms=("cuda",))
+      jax.jit(kernel).trace(src).lower(lowering_platforms=("cuda",))
     return barrier.call_count
 
   @parameterized.named_parameters(
-      ("cp_async", "NVIDIA A100-SXM4-80GB", "8.0"),
-      ("tma", "NVIDIA H100 80GB HBM3", "9.0"),
+      (f"{copies}_{'_'.join('out' if o else 'in' for o in opted_out)}",
+       copies, opted_out)
+      for copies in ("cp_async", "tma", "im2col")
+      for opted_out in ((True, False), (False, True), (True, True))
   )
   def test_warpgroup_semantics_opted_out_copies_drop_only_their_barriers(
-      self, device_kind, capability
+      self, copies, opted_out
   ):
-    # Each of the kernel's two copies follows a read of its destination with no
-    # barrier between, so the dialect lowering puts a warpgroup barrier before
-    # each; opted out, both go and every other barrier of the kernel stays.
-    kept = self._dialect_barriers(device_kind, capability)
+    # The dialect lowering puts a warpgroup barrier before each of the kernel's
+    # two loads. An opted-out copy drops its own, one beside it that does not
+    # opt out keeps its own, and every other barrier of the kernel stays.
+    kept = self._dialect_barriers(copies, (False, False))
     self.assertGreaterEqual(kept, 2)
     self.assertEqual(
-        self._dialect_barriers(
-            device_kind, capability, unsafe_no_auto_barrier=True
-        ),
-        kept - 2,
+        self._dialect_barriers(copies, opted_out), kept - sum(opted_out)
     )
 
 
