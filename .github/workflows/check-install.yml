@@ -105,9 +105,10 @@ jobs:
         if: env.PACKAGE_SET == 'true'
         run: |
           package=$(jq -r '.inputs.package // ""' "$GITHUB_EVENT_PATH")
-          mkdir -p "$RUNNER_TEMP/archive"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/archive.tgz" "$package"
-          tar -xzf "$RUNNER_TEMP/archive.tgz" -C "$RUNNER_TEMP/archive"
+          # Unpacked by Python, as GNU tar on Windows reads a drive letter's colon as a remote host's.
+          python -c 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' \
+            "$RUNNER_TEMP/archive.tgz" "$RUNNER_TEMP/archive"
           proof=$(find "$RUNNER_TEMP/archive" -path '*/tools/locking_proof.py' | head -1)
           [ -n "$proof" ] || { echo "| $CELL | no tools/locking_proof.py in Dew's archive |" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
           cd "$RUNNER_TEMP" && python "$proof" "$RUNNER_TEMP/locking-proof"
