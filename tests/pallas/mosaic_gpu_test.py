@@ -269,7 +269,7 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
         lowering_semantics=plgpu.LoweringSemantics.Warpgroup
     )
     if copies == "im2col":
-      src = jax.ShapeDtypeStruct((2, 6, 6, 16), jnp.int16)
+      src = jax.ShapeDtypeStruct((2, 6, 6, 32), jnp.int16)
 
       @_kernel(
           out_type=jax.ShapeDtypeStruct((32, 16), jnp.int16),
@@ -278,9 +278,10 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
       )
       def kernel(x_ref, o_ref, scratch_ref, barrier_ref):
         # An im2col load takes its barrier wherever auto barriers hold, none
-        # before it eliding it: its slot needs no read first.
+        # before it eliding it: its slot needs no read first. The view's 32
+        # rows (two images of 4x4 windows), the second 16 channels.
         rows = plgpu.im2col_ref(x_ref, window_shape=(3, 3)).at[
-            pl.ds(16, 32), 1, 2, pl.ds(8, 16)
+            pl.ds(0, 32), 1, 2, pl.ds(16, 16)
         ]
         for unsafe_no_auto_barrier in opted_out:
           plgpu.copy_gmem_to_smem(
