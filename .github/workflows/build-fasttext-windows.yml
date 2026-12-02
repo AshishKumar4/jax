@@ -1,0 +1,91 @@
+# fasttext-numpy2-wheel 0.9.2's Windows wheels, which PyPI has none of: datatrove[processing], Dew's curation
+# extra, requires it, so Dew's lock installs on no Windows machine (check-install 46846139579). Built from PyPI's
+# own source distribution, unmodified (its sha256 checked below), for CPython 3.12, 3.13 and 3.14 on win_amd64,
+# with the one flag its build lacks there: its C++ uses std::string_view (C++17), which MSVC's default C++14 does
+# not declare (probe-windows-sdist 46851709851: error C2039 'string_view': is not a member of 'std'); setup.py
+# passes -std=c++17 to GCC and Clang alone, so MSVC is given /std:c++17 through its CL variable. Each wheel is
+# installed and its extension run (a supervised model trained and its prediction read) before anything leaves the
+# build; `attach` puts the tested wheels, and their sha256 list, on the release fasttext-numpy2-wheel-0.9.2-win,
+# which publish-package indexes beside PyPI's own files of 0.9.2 (`upstream`), replacing none of them.
+name: build fasttext windows
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  REQUIREMENT: fasttext-numpy2-wheel==0.9.2
+  SDIST: fasttext_numpy2_wheel-0.9.2.tar.gz
+  SDIST_SHA256: 484bb7efb0d07c5b6235c8ab44d5e7ddcde5727a25dbc04d18175f777c1e799
+  TAG: fasttext-numpy2-wheel-0.9.2-win
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build from PyPI's source distribution
+        env:
+          CL: /std:c++17
+        run: |
+          python -m pip install -q --upgrade pip
+          mkdir -p "$RUNNER_TEMP/sdist" wheels
+          python -m pip download -q --no-deps --no-binary :all: -d "$RUNNER_TEMP/sdist" "$REQUIREMENT"
+          sdist="$RUNNER_TEMP/sdist/$SDIST"
+          echo "$SDIST_SHA256  $sdist" | sha256sum -c - || { echo "::error::$SDIST is not PyPI's"; exit 1; }
+          python -m pip wheel -q --no-deps -w wheels "$sdist"
+          ls wheels
+      - name: Its extension, run
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv tested
+          tested/Scripts/python -m pip install -q "$GITHUB_WORKSPACE"/wheels/*.whl
+          tested/Scripts/python - <<'PY'
+          import fasttext, importlib.metadata, pathlib, tempfile
+          lines = [f"__label__{'a' if i % 2 else 'b'} {'red apple' if i % 2 else 'blue sky'} {i}" for i in range(400)]
+          data = pathlib.Path(tempfile.mkdtemp()) / "train.txt"
+          data.write_text("\n".join(lines) + "\n")
+          model = fasttext.train_supervised(str(data), epoch=20, lr=0.5, wordNgrams=1, verbose=0, thread=1)
+          (label,), _ = model.predict("red apple")
+          print("fasttext", importlib.metadata.version("fasttext-numpy2-wheel"), fasttext.__file__, label)
+          assert label == "__label__a", label
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.python }}
+          path: wheels/*.whl
+          if-no-files-found: error
+  attach:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: wheels
+          merge-multiple: true
+      - name: Attach the tested wheels
+        run: |
+          ls wheels
+          [ "$(ls wheels/*-win_amd64.whl | wc -l)" = 3 ] || { echo "::error::not three win_amd64 wheels"; exit 1; }
+          (cd wheels && sha256sum *.whl > "$TAG.sha256" && cat "$TAG.sha256")
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" \
+              --notes "fasttext-numpy2-wheel 0.9.2's win_amd64 wheels for CPython 3.12-3.14, built by build-fasttext-windows.yml from PyPI's sdist (sha256 $SDIST_SHA256), unmodified, with CL=/std:c++17; each installed and run before attaching."
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" wheels/*.whl "wheels/$TAG.sha256"
