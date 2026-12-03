@@ -7440,6 +7440,19 @@ class RematTest(jtu.JaxTestCase):
     self.assertStartsWith(res[4][1], "named 'z'")
     self.assertEqual(res[5][0].shape, ())
 
+  def test_nested_remat_residual_operand_keeps_its_name(self):
+    def f(x):
+      y = checkpoint_name(jnp.sin(x), 'y')
+      return jax.checkpoint(lambda y: jnp.sin(y) * y)(y)
+
+    f_remat = jax.checkpoint(
+        f, policy=jax.checkpoint_policies.save_only_these_names('y'))
+    sources = sorted(source for _, source in saved_residuals(f_remat, 3.))
+    self.assertLen(sources, 2)
+    self.assertEqual(sources[0], "from the argument x")
+    self.assertStartsWith(sources[1], "named 'y'")
+    self.assertAllClose(jax.grad(f_remat)(3.), jax.grad(f)(3.))
+
   def test_saved_residuals_utility_jit(self):
     @jax.jit
     def f(x, y):
