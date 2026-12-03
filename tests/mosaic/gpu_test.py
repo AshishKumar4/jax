@@ -306,6 +306,9 @@ class TestUtilTest(TestCase):
     named = re.search(r"ptxas: ([^,)]+)", name)
     self.assertIsNotNone(named, name)
     self.assertTrue(os.access(named.group(1), os.X_OK), name)
+    from jax._src.lib import cuda_path
+    if cuda_path is not None:
+      self.assertTrue(os.path.samefile(named.group(1), os.path.join(cuda_path, 'bin', 'ptxas')), name)
     def kernel(ctx, src, dst, _):
       copy(src, dst)
     x = jnp.arange(128, dtype=jnp.float32)

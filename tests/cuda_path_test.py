@@ -65,6 +65,12 @@ class CudaPathTest(absltest.TestCase):
     self.installed('cuda_nvcc', ptxas=True, init=True)
     self.assertEqual(lib._cuda_path(), str(cu13))
 
+  def test_cuda12_plugin_uses_its_assembler_when_both_toolkits_are_installed(self):
+    (self.root / 'jax_cuda12_plugin').mkdir()
+    self.installed('cu13', ptxas=True, init=False)
+    nvcc = self.installed('cuda_nvcc', ptxas=True, init=True)
+    self.assertEqual(lib._cuda_path(), str(nvcc))
+
   def test_no_toolkit_with_ptxas_is_no_root(self):
     self.installed('cu13', ptxas=False, init=False)
     self.assertIsNone(lib._cuda_path())

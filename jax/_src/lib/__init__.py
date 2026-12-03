@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import importlib.util
 import os
 import pathlib
 import re
@@ -195,7 +196,13 @@ def _cuda_path() -> str | None:
     `bin/ptxas`: CUDA 13's wheels share `nvidia/cu13`, so one of its other tools
     alone (nvdisasm, beside CUDA 12's nvcc) makes a package that is no toolkit.
     """
-    for name in ('nvidia.cu13', 'nvidia.cuda_nvcc'):
+    # A compile-only install can carry both assemblers but just one plugin.
+    packages = ('nvidia.cu13', 'nvidia.cuda_nvcc')
+    cuda12 = importlib.util.find_spec('jax_cuda12_plugin') is not None
+    cuda13 = importlib.util.find_spec('jax_cuda13_plugin') is not None
+    if cuda12 != cuda13:
+      packages = ('nvidia.cuda_nvcc',) if cuda12 else ('nvidia.cu13',)
+    for name in packages:
       try:
         nvcc_module = importlib.import_module(name)
       except ImportError:
@@ -232,3 +239,7 @@ def _cuda_path() -> str | None:
   return None
 
 cuda_path = _cuda_path()
+# Mosaic constructs its provider on first use, including extension-only calls
+# before jax.experimental.mosaic.gpu.core is imported. Set the same root XLA gets.
+if cuda_path is not None:
+  os.environ['MOSAIC_GPU_CUDA_ROOT'] = cuda_path
