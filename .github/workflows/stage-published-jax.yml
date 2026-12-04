@@ -1,0 +1,29 @@
+name: Stage published pure JAX wheel
+on:
+  workflow_dispatch:
+    inputs:
+      version: {required: true, type: string}
+permissions:
+  contents: write
+jobs:
+  stage:
+    if: github.ref == 'refs/heads/dew'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and stage the exact release artifact without building it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.post[0-9]+$ ]]
+          file="jax-$VERSION-py3-none-any.whl"
+          source="plugin-$VERSION"; dest="jax-$VERSION"
+          expected=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$source" --jq ".assets[] | select(.name==\"$file\") | .digest")
+          [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh release download "$source" --repo "$GITHUB_REPOSITORY" --pattern "$file"
+          echo "${expected#sha256:}  $file" | sha256sum -c -
+          have=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$dest" --jq ".assets[] | select(.name==\"$file\") | .digest")
+          if [ -n "$have" ]; then test "$have" = "$expected"; else gh release upload "$dest" "$file" --repo "$GITHUB_REPOSITORY"; fi
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$dest/$file" | sha256sum | grep -qx "${expected#sha256:}  -"
