@@ -175,9 +175,8 @@ class LRUCache(CacheInterface):
       self._evict_if_needed(additional_size=len(value))
 
       if self._is_local:
-        # Written aside and renamed into place, so a process reading the cache
-        # beside this one (with no eviction there is no lock) sees the whole
-        # entry or none of it.
+        # Publish a complete entry without replacing a concurrent winner. Two unbounded
+        # cache writers can both pass the existence check before either finishes.
         # A short random name opened exclusively, as `write_bytes` would open
         # the entry: its permissions the process's umask's, and no key too long
         # for its own name refused for its temporary one.
@@ -186,10 +185,12 @@ class LRUCache(CacheInterface):
         try:
           with os.fdopen(descriptor, "wb") as file:
             file.write(value)
-          os.replace(written, cache_path)
-        except BaseException:
+          try:
+            os.link(written, cache_path)
+          except FileExistsError:
+            return
+        finally:
           os.unlink(written)
-          raise
       else:
         cache_path.write_bytes(value)
 

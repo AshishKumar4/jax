@@ -19,6 +19,7 @@ import os
 import tempfile
 import threading
 import time
+from unittest import mock
 
 from absl.testing import absltest
 
@@ -234,6 +235,32 @@ class LRUCacheTest(LRUCacheTestCase):
     self.assertEqual(set(seen) - {len(value)}, set())
     self.assertEmpty([path for path in self.path.iterdir() if not path.name.endswith(_CACHE_SUFFIX)])
 
+  def test_concurrent_put_does_not_replace_the_first_complete_entry(self):
+    late = LRUCache(self.name, max_size=-1)
+    winner = LRUCache(self.name, max_size=-1)
+    observed_miss = threading.Event()
+    resume = threading.Event()
+
+    def pause_after_miss(additional_size):
+      observed_miss.set()
+      if not resume.wait(10):
+        raise RuntimeError("writer not released")
+
+    with mock.patch.object(late, "_evict_if_needed", side_effect=pause_after_miss):
+      writer = threading.Thread(target=late.put, args=("same-key", b"late payload"))
+      writer.start()
+      try:
+        self.assertTrue(observed_miss.wait(10))
+        winner.put("same-key", b"first complete payload")
+        self.assertEqual(winner.get("same-key"), b"first complete payload")
+      finally:
+        resume.set()
+        writer.join(10)
+    self.assertFalse(writer.is_alive())
+    self.assertEqual(late.get("same-key"), b"first complete payload")
+    self.assertEqual(list(self.path.iterdir()), [self.path / f"same-key{_CACHE_SUFFIX}"])
+
+
   def test_an_entry_written_aside_takes_the_umask_s_permissions(self):
     # Written as `write_bytes` writes, so another trusted user of a shared
     # cache directory reads it where the umask lets them.
@@ -243,7 +270,7 @@ class LRUCacheTest(LRUCacheTestCase):
       cache.put("shared", b"value")
     finally:
       os.umask(previous)
-    mode = (self.path / f"shared{_CACHE_SUFFIX}").stat().st_mode & 0o777
+    mode = os.stat(self.path / f"shared{_CACHE_SUFFIX}").st_mode & 0o777
     self.assertEqual(mode, 0o644)
 
   def test_a_key_as_long_as_its_entry_s_name_allows_is_written(self):
