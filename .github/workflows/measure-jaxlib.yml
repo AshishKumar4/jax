@@ -101,7 +101,10 @@ jobs:
             # No cache: nothing secret in the process, so its log may leave the runner.
             [[ -z "$DEW_BAZEL_TOKEN" && ! -e .bazelrc.user && ! -e "$token" ]] || {
               echo "::error::a run of no cache holds a token or a .bazelrc.user"; exit 1; }
-            config+=(--bazel_options=--config=public_cache)
+            # An empty action-cache control means no disk cache, no remote client,
+            # and no public-cache preset inherited from the measured checkout.
+            config+=(--bazel_options=--remote_cache= --bazel_options=--disk_cache=
+                     --bazel_options=--noremote_accept_cached --bazel_options=--noremote_upload_local_results)
           fi
           # The wheel's version the ref's, as a release names it (dew/build_plugin.sh): its suffix past jax's
           # _version given to Bazel and the wheel builder alike, the tree's _release_version unset, where Bazel
