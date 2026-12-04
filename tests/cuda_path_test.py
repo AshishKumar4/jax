@@ -36,13 +36,15 @@ class CudaPathTest(absltest.TestCase):
     # dist-packages, no PYTHONPATH entry), which imports nothing but the nvidia packages it looks for, jax and the
     # standard library it reads already imported.
     self.enter_context(absltest.mock.patch.object(sys, 'path', [str(self.root)]))
-    saved = {name: module for name, module in sys.modules.items()
-             if name == 'nvidia' or name.startswith('nvidia.')}
+    def ours(name):
+      return (name == 'nvidia' or name.startswith('nvidia.') or
+              name in ('jax_cuda12_plugin', 'jax_cuda13_plugin'))
+
+    saved = {name: module for name, module in sys.modules.items() if ours(name)}
     for name in saved:
       del sys.modules[name]
     self.addCleanup(sys.modules.update, saved)
-    self.addCleanup(lambda: [sys.modules.pop(name) for name in list(sys.modules)
-                             if name == 'nvidia' or name.startswith('nvidia.')])
+    self.addCleanup(lambda: [sys.modules.pop(name) for name in list(sys.modules) if ours(name)])
 
   def installed(self, package: str, ptxas: bool, init: bool) -> pathlib.Path:
     """A wheel's directory under nvidia/, as pip lays one out: a namespace package (no __init__.py) or a regular
@@ -64,6 +66,12 @@ class CudaPathTest(absltest.TestCase):
     cu13 = self.installed('cu13', ptxas=True, init=False)
     self.installed('cuda_nvcc', ptxas=True, init=True)
     self.assertEqual(lib._cuda_path(), str(cu13))
+
+  def test_cuda12_plugin_uses_its_assembler_when_both_toolkits_are_installed(self):
+    (self.root / 'jax_cuda12_plugin').mkdir()
+    self.installed('cu13', ptxas=True, init=False)
+    nvcc = self.installed('cuda_nvcc', ptxas=True, init=True)
+    self.assertEqual(lib._cuda_path(), str(nvcc))
 
   def test_no_toolkit_with_ptxas_is_no_root(self):
     self.installed('cu13', ptxas=False, init=False)

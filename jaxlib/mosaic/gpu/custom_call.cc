@@ -275,7 +275,7 @@ absl::StatusOr<mlir::OpPassManager> GetPassPipeline(
   });
 
   std::vector<std::string> libraries_to_link{
-      ::xla::gpu::nvptx::LibDevicePath(mosaic::gpu::kDefaultCudaDataDir)};
+      ::xla::gpu::nvptx::LibDevicePath(mosaic::gpu::CudaDataDir())};
   if (!nvshmem_path.empty()) {
     libraries_to_link.push_back(nvshmem_path);
   }
