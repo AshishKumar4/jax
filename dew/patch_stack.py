@@ -64,23 +64,17 @@ import time
 import zipfile
 from pathlib import Path
 
+import release_identity
+
 VERSION = Path("jax/version.py")
 RELEASE = re.compile(r'^_release_version: str \| None = "[^"]*"$', re.MULTILINE)
 UPSTREAM = "https://github.com/jax-ml/jax.git"
 FORK = "https://github.com/AshishKumar4/jax.git"
 TAG = re.compile(r"refs/tags/jax-v(\d+(?:\.\d+){2,3})$")
-STACK = re.compile(r"refs/heads/v(\d+(?:\.\d+){2,3})-cache-key-pool-fingerprints$")
+STACK = re.compile(r"refs/heads/release/(\d+(?:\.\d+){2,3})\.post\d+$")
 PLUGINS = re.compile(r"refs/tags/plugin-(\d+(?:\.\d+){2,3})\.post(\d+)$")
 FAMILY = re.compile(r"^(?:fixup! )?\[stack\] ([^:]+):")
 """A stack commit's family, from its subject: a family's patch, or a repair of it (`fixup!`)."""
-PYTHON_ONLY = ("jax/", "tests/", "docs/", "build/generate_xla_protos.py", "build/generate_mosaic_gpu_protos.py",
-               ".pre-commit-config.yaml")
-"""What a post release changes and still ships plugins built from an earlier one's native code (`plugins`): jax's
-Python package, its tests, its docs, the schema generator (build/generate_xla_protos.py to 0.12.0.1, writing
-jax/_src's xla_protos.py and mosaic_gpu_protos.py; build/generate_mosaic_gpu_protos.py from 0.12.2, the latter
-alone), which is run by hand and which no Bazel target, build/build.py or dew/build_plugin.sh reads (post77's
-kernel-record schema), and .pre-commit-config.yaml, the commit hooks, which no build reads (post108's
-typecheck-clean line, its hooks' config among its files, asked for plugins of its own)."""
 MANIFEST = Path(__file__).with_name("stack_manifest.json")
 """The stack's per-fix manifest (`fixes`): its topics, and each fix's topic, status, why and exit."""
 
@@ -90,7 +84,19 @@ def git(*args: str, check: bool = True) -> str:
 
 
 def branch(version: str) -> str:
-    return f"v{version}-cache-key-pool-fingerprints"
+    branches = git(
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "refs/heads/release/" + version + ".post*",
+    ).splitlines()
+    valid = [
+        b
+        for b in branches
+        if re.fullmatch(r"release/" + re.escape(version) + r"\.post[0-9]+", b)
+    ]
+    if not valid:
+        raise ValueError("no published fork release for " + version)
+    return max(valid,key=lambda b:int(b.rsplit('.post',1)[1]))
 
 
 def tests(release: str) -> list[str]:
@@ -98,40 +104,26 @@ def tests(release: str) -> list[str]:
     return git("diff", "--name-only", "--diff-filter=d", f"jax-v{release}", "HEAD", "--", "tests/*_test.py").split()
 
 
-def native(base: str) -> list[str]:
-    """The paths HEAD changes over `base` that a build reads: every one outside `PYTHON_ONLY` (a native source, a
-    patch Bazel applies to XLA under third_party/, MODULE.bazel), which reach a user only through Dew's own native
-    wheels (post98's XLA patches, beside jaxlib/ and jax_plugins/ alone before)."""
-    return git("diff", "--name-only", base, "HEAD", "--", ".", *(f":(exclude){path}" for path in PYTHON_ONLY)).split()
-
-
 def plugins(version: str) -> str:
-    """The plugin release whose CUDA and PJRT plugins the stack checked out, at `version` (X.postN), ships beside
-    its jax: its own, plugin-VERSION, where origin has one; else the newest of an earlier post release of X whose
-    native code is HEAD's: HEAD differs only in `PYTHON_ONLY` (jax's Python package, its tests, its docs) from
-    the commit its plugins were built at (its tag), or from the stack they were published beside (its release
-    branch, release/X.postN, where origin has one), as a post release of Python fixes alone does (Main,
-    2026-11-03: post46's two Mosaic GPU fixes; post63's lowering cache, whose Pallas changelog entry is a doc);
-    "" where neither is. The published stack counts because a release may take, after its plugins are built, a
-    change no build reads (a carried patch's own test, its message), which its own publish pairs with those
-    plugins: a later Python-only release then has that stack's native code byte for byte, though not the tag's
-    (post82 on post81, 2026-11-12, refused post81's plugins for one patch file's test and header). A dev build's
-    (X.postN.devM) is never one: the index never listed it."""
+    """Newest compatible cohort whose immutable build receipt matches HEAD's native inputs."""
     release, _, post = version.rpartition(".post")
+    if not post.isdigit():
+        raise ValueError(f"not a post release: {version}")
     tags = git("ls-remote", "origin", "refs/tags/plugin-*").split()[1::2]
-    published = {int(match.group(2)): tag for tag in tags
-                 if (match := PLUGINS.match(tag)) and match.group(1) == release and int(match.group(2)) <= int(post)}
-    for found in sorted(published, reverse=True):
-        tag = published[found]
-        if found == int(post):
-            return tag.removeprefix("refs/tags/")
-        git("fetch", "-q", "--no-tags", "origin", f"+{tag}:{tag}")
-        stack = f"refs/remotes/origin/release/{release}.post{found}"
-        git("fetch", "-q", "--no-tags", "origin", f"+refs/heads/release/{release}.post{found}:{stack}", check=False)
-        held = [tag, *([stack] if git("rev-parse", "-q", "--verify", stack, check=False).strip() else [])]
-        if any(not native(base) for base in held):
-            return tag.removeprefix("refs/tags/")
-    return ""
+    versions = {
+        int(m[2]): m[1] + ".post" + m[2]
+        for tag in tags
+        if (m := PLUGINS.fullmatch(tag)) is not None
+        and m[1] == release
+        and int(m[2]) <= int(post)
+    }
+    current = release_identity.native_tree("HEAD")
+    for n in sorted(versions, reverse=True):
+        candidate = versions[n]
+        proof = release_identity.load(candidate)
+        if proof is not None and proof["native_tree"] == current:
+            return "plugin-" + candidate
+    return ''
 
 
 def fixes(manifest: dict, topic: str | None = None, status: str | None = None) -> list[str]:
@@ -147,19 +139,15 @@ def fixes(manifest: dict, topic: str | None = None, status: str | None = None) -
     return [f"{fix['topic']} {fix['status']} {fix['fix']}: deleted when {fix['deleted_when']}" for fix in chosen]
 
 
-def upstreamed(old: str, new: str) -> set[str]:
-    """The commits of OLD's branch whose patch jax-vNEW holds already (`git cherry`'s `-`)."""
-    listed = git("cherry", f"jax-v{new}", branch(old), f"jax-v{old}").split()
-    return {sha for mark, sha in zip(listed[::2], listed[1::2], strict=True) if mark == "-"}
 
 
 def versioned(old: str, new: str, commit: str, post: int) -> str:
     """jax-vNEW's version.py with `commit`'s own lines in place of its `_release_version` line: the lines
     the commit's branch adds to jax-vOLD's (a comment and the version), OLD in them NEW, the version
     NEW.post`post`."""
-    added = [line[1:] for line in git("diff", "-U0", f"jax-v{old}", commit, "--", str(VERSION)).splitlines()
+    added = [line[1:] for line in git("diff", "-U0", old, commit, "--", str(VERSION)).splitlines()
              if line.startswith("+") and not line.startswith("+++")]
-    lines = "\n".join(added).replace(old, new)
+    lines = "\n".join(added)
     lines = RELEASE.sub(f'_release_version: str | None = "{new}.post{post}"', lines)
     pristine = git("show", f"jax-v{new}:{VERSION}")
     if pristine.count("\n_release_version: str | None = None\n") != 1:
@@ -176,32 +164,93 @@ def mailed(message: str, author: str, date: str, diff: str) -> str:
 
 
 def composed(base: str, label: str, patches: list[str]) -> str | None:
-    """`patches` (`mailed`) committed in order onto `base` on armada through the fork's own commit hook (RUNNER,
-    run_hooked.sh, taking RUNNER_LOCK, the lane's armada lock), never here: the PC's clone makes no commit (Main,
-    2026-11-17). The tip, fetched into this clone; None where the runner refused or did not run, its words said."""
-    runner, lock = os.environ.get("RUNNER"), os.environ.get("RUNNER_LOCK")
-    if not runner or not lock:
-        raise SystemExit("patch_stack: RUNNER names run_hooked.sh, which commits through the fork's hooks on armada, "
-                         "and RUNNER_LOCK the lane's armada lock it takes")
+    """Commit complete family diffs locally on the CPU worker. The calling
+    worktree contains staged composition state; a detached independent worktree
+    runs real hooks without writing to it or creating a public reference."""
     with tempfile.TemporaryDirectory() as scratch:
-        files = []
-        for index, patch in enumerate(patches):
-            files.append(Path(scratch) / f"{index:04}.patch")
-            files[-1].write_text(patch)
-        clone = git("rev-parse", "--show-toplevel").strip()
-        ran = subprocess.run([runner, f"--into={clone}", f"--lock={lock}", label, base, *map(str, files)],
-                             capture_output=True, text=True, check=False)
-    tip = re.search(r"^tip ([0-9a-f]{40})$", ran.stdout, re.MULTILINE)
-    if ran.returncode != 0 or tip is None:
-        print(f"the runner did not compose {label} (exit {ran.returncode}):\n{ran.stdout}{ran.stderr}")
-        return None
-    return tip.group(1)
+        work = Path(scratch) / "src"
+        git("worktree", "add", "--quiet", "--detach", str(work), base)
+        try:
+            hook = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(work),
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "hooks/pre-commit",
+                ],
+                text=True,
+            ).strip()
+            if not os.access(hook, os.X_OK):
+                raise ValueError("no installed source pre-commit hook")
+            for i, mail in enumerate(patches):
+                note = Path(scratch) / f"{i}.txt"
+                diff = Path(scratch) / f"{i}.patch"
+                proc = subprocess.run(
+                    ["git", "-C", str(work), "mailinfo", "-k", str(note), str(diff)],
+                    input=mail,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                headers = dict(
+                    line.split(": ", 1) for line in proc.stdout.splitlines() if ": " in line
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(work),
+                        "apply",
+                        "--3way",
+                        "--index",
+                        "--binary",
+                        str(diff),
+                    ],
+                    check=True,
+                )
+                env = {
+                    **os.environ,
+                    "GIT_AUTHOR_NAME": headers["Author"],
+                    "GIT_AUTHOR_EMAIL": headers["Email"],
+                    "GIT_AUTHOR_DATE": headers["Date"],
+                }
+                commit = subprocess.run(
+                    ["git", "-C", str(work), "commit", "--file=-"],
+                    env=env,
+                    text=True,
+                    input=headers["Subject"] + "\n\n" + note.read_text(),
+                )
+                if commit.returncode:
+                    return None
+            return subprocess.check_output(
+                ["git", "-C", str(work), "rev-parse", "HEAD"], text=True
+            ).strip()
+        finally:
+            # Only the private throwaway worktree created above; source and other lanes untouched.
+            git('worktree','remove','--force',str(work))
 
 
 def rebase(old: str, new: str) -> int:
-    commits = git("rev-list", "--reverse", f"jax-v{old}..{branch(old)}").split()
-    held = upstreamed(old, new)
-    target = branch(new)
+    released = branch(old)
+    prior = Path("jax/version.py")
+    installed = git("show", released + ":" + str(prior))
+    version = re.search(r'(?m)^_release_version: str \| None = "([^"\n]+)"', installed)
+    if not version:
+        raise ValueError("no previous release version at " + released)
+    proof = release_identity.load(version[1])
+    if proof is None:
+        raise ValueError("no prior release provenance: " + version[1])
+    starting = proof["jax_base"]
+    commits = git("rev-list", "--reverse", starting + ".." + released).split()
+    held = {
+        line.split()[1]
+        for line in git("cherry", f"jax-v{new}", released, starting).splitlines()
+        if line.startswith("- ")
+    }
+    target = 'release/'+new+'.post1'
     git("checkout", "-q", "--detach", f"jax-v{new}")
     # Each family's patch (`mailed`) the change its commits make, three-way, over the families before it: the index's
     # tree after it against the tree before (`write-tree`, no commit), all committed at the end through the runner.
@@ -256,7 +305,7 @@ def rebase(old: str, new: str) -> int:
               f"{branch(old)} holds no release commit to version {new}'s stack by")
         git("checkout", "-q", "--detach", f"jax-v{new}")
         return 3
-    VERSION.write_text(versioned(old, new, release, 1))
+    VERSION.write_text(versioned(starting, new, release, 1))
     git("add", str(VERSION))
     author = git("log", "-1", "--format=%an <%ae>", release).strip()
     date = git("log", "-1", "--format=%aD", release).strip()
@@ -570,7 +619,6 @@ def main() -> int:
     rebasing.add_argument("new")
     commands.add_parser("tests").add_argument("release")
     commands.add_parser("plugins").add_argument("version")
-    commands.add_parser("native").add_argument("release")
     listing = commands.add_parser("fixes", help="the fixes the stack carries, by its manifest")
     listing.add_argument("--topic")
     listing.add_argument("--status")
@@ -619,9 +667,6 @@ def main() -> int:
         return 0
     if args.command == "fixes":
         print("\n".join(fixes(json.loads(MANIFEST.read_text()), args.topic, args.status)))
-        return 0
-    if args.command == "native":
-        print("\n".join(native(f"jax-v{args.release}")))
         return 0
     if args.command == "pinned":
         print(json.dumps({pin: sorted(digests) for pin, digests in sorted(pinned([lock.read_text() for lock in

@@ -22,14 +22,21 @@ def test_a_patch_release_is_carried_onto_and_one_with_a_stack_is_not(monkeypatch
     """A patch release (0.12.0.1, four parts) sorts after its release and before the next, is offered as the
     release to carry, and is the newest stack once carried."""
     remotes = {
-        patch_stack.UPSTREAM: listing("refs/tags/jax-v0.11.2", "refs/tags/jax-v0.12.0", "refs/tags/jax-v0.12.0.1",
-                                      "refs/tags/jax-v0.12.0.1^{}"),
-        patch_stack.FORK: listing("refs/heads/dew", "refs/heads/v0.11.2-cache-key-pool-fingerprints",
-                                  "refs/heads/v0.12.0-cache-key-pool-fingerprints"),
+        patch_stack.UPSTREAM: listing(
+            "refs/tags/jax-v0.11.2",
+            "refs/tags/jax-v0.12.0",
+            "refs/tags/jax-v0.12.0.1",
+            "refs/tags/jax-v0.12.0.1^{}",
+        ),
+        patch_stack.FORK: listing(
+            "refs/heads/dew",
+            "refs/heads/release/0.11.2.post5",
+            "refs/heads/release/0.12.0.post2",
+        ),
     }
     monkeypatch.setattr(patch_stack, "git", lambda *args, check=True: remotes[args[1]])
     assert patch_stack.following() == "0.12.0 0.12.0.1"
-    remotes[patch_stack.FORK] += listing("refs/heads/v0.12.0.1-cache-key-pool-fingerprints")
+    remotes[patch_stack.FORK] += listing("refs/heads/release/0.12.0.1.post39")
     assert patch_stack.following() == ""
     remotes[patch_stack.UPSTREAM] += listing("refs/tags/jax-v0.12.1")
     assert patch_stack.following() == "0.12.0.1 0.12.1"
@@ -93,58 +100,26 @@ def test_the_stacks_tests_are_the_test_files_it_adds_or_changes_over_its_release
                                              "tests/new_test.py"]
 
 
-def test_a_post_release_ships_its_own_plugins_or_those_built_from_its_native_code(tmp_path, monkeypatch):
-    """A post release ships its own plugin release where origin has one; else the newest earlier post release's of
-    the same JAX release whose commit it differs from only under jax/, tests/ and docs/; else none, and its plugins are to
-    be built. A dev build's, a later post release's and another release's are never one."""
-    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
-
-    def run(*args: str) -> None:
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=clone, check=True,
-                       capture_output=True)
-
-    def commit(files: dict[str, str], message: str) -> None:
-        for name, text in files.items():
-            (clone / name).parent.mkdir(parents=True, exist_ok=True)
-            (clone / name).write_text(text)
-        run("add", "-A")
-        run("commit", "-qm", message)
-
-    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-    clone.mkdir()
-    run("init", "-q")
-    run("remote", "add", "origin", str(origin))
-    commit({"jaxlib/kernel.cc": "post44", "jax/core.py": "post44", "tests/core_test.py": ""}, "post44")
-    run("tag", "plugin-0.12.0.1.post44")
-    commit({"jaxlib/kernel.cc": "post45"}, "post45")
-    run("tag", "plugin-0.12.0.1.post45")
-    commit({"jax/core.py": "post46.dev1"}, "post46.dev1")
-    run("tag", "plugin-0.12.0.1.post46.dev1")
-    run("tag", "plugin-0.12.1.post1")
-    run("push", "-q", "origin", "--tags")
-    for tag in ("plugin-0.12.0.1.post44", "plugin-0.12.0.1.post45", "plugin-0.12.0.1.post46.dev1",
-                "plugin-0.12.1.post1"):
-        run("tag", "-d", tag)
-    monkeypatch.chdir(clone)
-
-    commit({"jax/core.py": "post46", "jax/version.py": "post46", "tests/core_test.py": "post46",
-            "docs/CHANGELOG.md": "post46"}, "post46")
-    assert patch_stack.plugins("0.12.0.1.post46") == "plugin-0.12.0.1.post45"
-    commit({"jaxlib/kernel.cc": "post46"}, "a native fix")
-    assert patch_stack.plugins("0.12.0.1.post46") == ""
-    run("tag", "plugin-0.12.0.1.post46")
-    run("push", "-q", "origin", "plugin-0.12.0.1.post46")
-    assert patch_stack.plugins("0.12.0.1.post46") == "plugin-0.12.0.1.post46"
-    run("checkout", "-q", "plugin-0.12.0.1.post45")
-    assert patch_stack.plugins("0.12.0.1.post45") == "plugin-0.12.0.1.post45"
-    commit({"jax/core.py": "post47"}, "post47")
-    assert patch_stack.plugins("0.12.0.1.post47") == "plugin-0.12.0.1.post45"
-    # The schema generator, run by hand to write jax/_src's modules and read by no build, changes no plugin; a
-    # build script does.
-    commit({"build/generate_xla_protos.py": "post48", "build/generate_mosaic_gpu_protos.py": "post48"}, "post48")
-    assert patch_stack.plugins("0.12.0.1.post48") == "plugin-0.12.0.1.post45"
-    commit({"build/build.py": "post49"}, "post49")
-    assert patch_stack.plugins("0.12.0.1.post49") == ""
+def test_a_version_tag_without_provenance_does_not_authorize_a_native_cohort(
+    monkeypatch,
+):
+    tags = (
+        "a" * 40
+        + "\trefs/tags/plugin-0.12.2.post9\n"
+        + "b" * 40
+        + "\trefs/tags/plugin-0.12.2.post8\n"
+    )
+    monkeypatch.setattr(patch_stack, "git", lambda *args: tags)
+    monkeypatch.setattr(patch_stack.release_identity, "native_tree", lambda r: "actual")
+    docs = {"0.12.2.post9": None, "0.12.2.post8": {"native_tree": "actual"}}
+    monkeypatch.setattr(patch_stack.release_identity, "load", docs.get)
+    assert patch_stack.plugins("0.12.2.post9") == "plugin-0.12.2.post8"
+    docs["0.12.2.post9"] = {"native_tree": "unrelated"}
+    assert patch_stack.plugins("0.12.2.post9") == "plugin-0.12.2.post8"
+    docs.clear()
+    assert patch_stack.plugins("0.12.2.post9") == ""
+    docs["0.12.2.post9"] = {"native_tree": "actual"}
+    assert patch_stack.plugins('0.12.2.post9')=='plugin-0.12.2.post9'
 
 
 def test_a_stacks_native_change_is_any_a_build_reads_an_xla_patch_among_them(tmp_path, monkeypatch):
@@ -172,50 +147,12 @@ def test_a_stacks_native_change_is_any_a_build_reads_an_xla_patch_among_them(tmp
     monkeypatch.chdir(clone)
     commit({"jax/core.py": "a fix", "tests/core_test.py": "its test", "docs/notes.md": "its note",
             ".pre-commit-config.yaml": "its hooks"})
-    assert patch_stack.native("jax-v0.12.0.1") == []
+    old = patch_stack.release_identity.native_tree("jax-v0.12.0.1")
+    assert patch_stack.release_identity.native_tree('HEAD')==old
     commit({"third_party/xla/early_exit.patch": "the patch", "MODULE.bazel": "lists it"})
-    assert sorted(patch_stack.native("jax-v0.12.0.1")) == ["MODULE.bazel", "third_party/xla/early_exit.patch"]
+    assert patch_stack.release_identity.native_tree('HEAD')!=old
 
 
-def test_a_python_only_release_ships_the_plugins_of_the_stack_it_grows_from(tmp_path, monkeypatch):
-    """A plugin release's wheels were published beside its release's stack (release/X.postN), which may differ
-    from the commit the plugins were built at in a file no build reads (a carried patch's own test, its
-    message). A later release that differs from THAT stack under jax/, tests/ and docs/ alone has its native
-    code, byte for byte, and ships those plugins; one that differs from it anywhere else (a carried patch, a
-    native source) ships none until its own are built (0.12.0.1.post82: Python only on post81, whose plugin tag
-    differs from post81's stack in one patch file's test and header, was refused the post81 plugins)."""
-    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
-
-    def run(*args: str) -> None:
-        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=clone, check=True,
-                       capture_output=True)
-
-    def commit(files: dict[str, str], message: str) -> None:
-        for name, text in files.items():
-            (clone / name).parent.mkdir(parents=True, exist_ok=True)
-            (clone / name).write_text(text)
-        run("add", "-A")
-        run("commit", "-qm", message)
-
-    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-    clone.mkdir()
-    run("init", "-q")
-    run("remote", "add", "origin", str(origin))
-    commit({"jaxlib/kernel.cc": "post81", "third_party/xla/fix.patch": "the fix\n", "jax/core.py": "post81"},
-           "the commit post81's plugins were built at")
-    run("tag", "plugin-0.12.0.1.post81")
-    commit({"third_party/xla/fix.patch": "its message, reworded\nthe fix\nits own test\n"}, "post81's release")
-    run("push", "-q", "origin", "--tags", "HEAD:refs/heads/release/0.12.0.1.post81")
-    run("tag", "-d", "plugin-0.12.0.1.post81")
-    monkeypatch.chdir(clone)
-
-    commit({"jax/core.py": "post82", "tests/core_test.py": "post82"}, "post82, Python only")
-    assert patch_stack.plugins("0.12.0.1.post82") == "plugin-0.12.0.1.post81"
-    commit({"third_party/xla/fix.patch": "its message, reworded\nanother fix\nits own test\n"}, "a patch changed")
-    assert patch_stack.plugins("0.12.0.1.post82") == ""
-    run("reset", "-q", "--hard", "HEAD~1")
-    commit({"jaxlib/kernel.cc": "post82"}, "a native source changed")
-    assert patch_stack.plugins("0.12.0.1.post82") == ""
 
 
 def test_a_releases_source_distribution_is_indexed_beside_its_wheels(tmp_path):
@@ -335,32 +272,7 @@ if sys.argv[1] == "api":
 # run_hooked.sh as release.sh calls it, composing where armada would: BASE's tree, each `pick:SHA` cherry-picked and
 # each patch file applied as its commit (`git am -k`), the tip fetched into --into as refs/hooked/LABEL; a series
 # that does not apply exits 2, as the runner does, having fetched nothing.
-RUNNER = """#!/bin/bash
-set -euo pipefail
-into=${1#--into=}; shift
-[[ $1 == --lock=* ]] && shift
-label=$1 base=$2; shift 2
-work=$(mktemp -d)
-git -C "$into" worktree add -q --detach "$work" "$base"
-for entry in "$@"; do
-  case $entry in
-    pick:*) git -C "$work" cherry-pick "${entry#pick:}" > /dev/null 2>&1 || exit 2 ;;
-    *) git -C "$work" am -q -k "$entry" > /dev/null 2>&1 || exit 2 ;;
-  esac
-done
-tip=$(git -C "$work" rev-parse HEAD)
-git -C "$into" update-ref "refs/hooked/$label" "$tip"
-echo "tip $tip"
-"""
-# as_patch.sh beside the runner: a diff on stdin as one commit's patch under the message file's message.
-AS_PATCH = """#!/bin/bash
-set -euo pipefail
-printf 'From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\\nFrom: t <t@example.com>\\n'
-printf 'Date: %s\\nSubject: %s\\n\\n' "$(date -R)" "$(head -n 1 "$1")"
-tail -n +2 "$1" | sed '1{/^$/d;}'
-printf -- '---\\n'
-cat
-"""
+
 
 
 def isolated(tmp_path) -> dict:
@@ -374,15 +286,7 @@ def isolated(tmp_path) -> dict:
                for what, value in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
 
 
-def stand_ins(tmp_path, environment) -> dict:
-    """gh, sleep, the runner and as_patch.sh in tmp_path/bin as release.sh calls them, and the environment naming
-    the runner and its lock."""
-    (tmp_path / "bin").mkdir()
-    for name, text in (("gh", GH), ("sleep", "#!/bin/sh\n"), ("run_hooked.sh", RUNNER), ("as_patch.sh", AS_PATCH)):
-        (tmp_path / "bin" / name).write_text(text)
-        (tmp_path / "bin" / name).chmod(0o755)
-    return {**environment, "RUNNER": str(tmp_path / "bin" / "run_hooked.sh"),
-            "RUNNER_LOCK": str(tmp_path / "armada.lock")}
+
 
 
 def fork(tmp_path, environment):
@@ -402,8 +306,7 @@ def fork(tmp_path, environment):
     run(checkout, "add", "-A")
     run(checkout, "commit", "-qm", "post39")
     run(checkout, "remote", "add", "origin", str(origin))
-    run(checkout, "push", "-q", "origin", "HEAD:refs/heads/release/0.12.0.1.post39",
-        "HEAD:refs/heads/v0.12.0.1-cache-key-pool-fingerprints")
+    run(checkout,"push","-q","origin","HEAD:refs/heads/release/0.12.0.1.post39")
     commits = {}
     for name, path, text in (("fix", "fix.py", "fixed\n"), ("other", "lax.py", "two\n"),
                              ("conflicting", "lax.py", "three\n"),
@@ -418,168 +321,50 @@ def fork(tmp_path, environment):
     return origin, checkout, commits, run
 
 
-def test_a_release_is_pushed_and_published_only_once_every_step_before_it_has_held(tmp_path):
-    """release.sh pushes the release branch, asks patch-stack.yml to publish from it and watches the run its
-    dispatch's token names, and moves the stack branch forward to it only once that run has passed, the release
-    grown on top of the one before so both move only forward, all only once every commit it carries has applied
-    as a family's and the version reads exactly the new release: a cherry-pick that conflicts, a commit of no
-    family, or a stack branch moved off the release it grows from, ends the run with nothing pushed and nothing
-    asked. A run that goes red or never appears leaves the stack branch where it was, the composition kept by a
-    tag and its release branch removed, so the release is composed again with nothing moved back (2026-11-17:
-    post105's red stage left the stack branch at it, and moving it back rewrote pushed history)."""
-    environment = isolated(tmp_path)
-    origin, checkout, commits, run = fork(tmp_path, environment)
-    environment = stand_ins(tmp_path, environment)
-    calls = tmp_path / "bin" / "gh.json"
-    script = Path(patch_stack.__file__).with_name("release.sh")
+def test_release_composes_locally_through_real_hooks_and_does_not_publish_on_conflict(
+    tmp_path,
+):
+    env = isolated(tmp_path)
+    origin, checkout, commits, run = fork(tmp_path, env)
+    hook = checkout / ".git/hooks/pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    counter = tmp_path / "invocations"
+    hook.write_text("#!/bin/sh\necho ran >> " + str(counter) + "\n")
+    hook.chmod(0o755)
 
-    def released(new, *picked, **extra):
-        return subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post39", new, f"Release {new}",
-                               *picked], env={**environment, **extra}, capture_output=True, text=True,
-                              check=False)
+    def attempt(*families, built=None):
+        return subprocess.run(
+            [
+                "bash",
+                str(Path(patch_stack.__file__).with_name("release.sh")),
+                str(checkout),
+                "0.12.0.1.post39",
+                "0.12.0.1.post40",
+                "candidate",
+                *[commits[k] for k in families],
+            ],
+            env=env | ({"BUILT_AT": built} if built else {}),
+            capture_output=True,
+            text=True,
+        )
 
-    def branches():
-        return run(origin, "for-each-ref", "--format=%(refname) %(objectname)")
-
-    before = branches()
-    # Each of these runs as the clean one below does but for the commits it carries.
-    for picked in ((commits["other"], commits["conflicting"]), (commits["near"],)):
-        assert released("0.12.0.1.post40", *picked).returncode != 0
-        assert branches() == before and not calls.exists()
-    # Wheels built at a commit (BUILT_AT) whose source the composition does not equal but for its version, or a
-    # message that names it not, push and ask nothing (FarSilverfish, 2026-11-17: a native release built ahead).
-    base = run(origin, "rev-parse", "release/0.12.0.1.post39")
-    for built, said in ((base, f"Release 0.12.0.1.post40, its plugins built at {base[:10]}"),
-                        (commits["fix"], "Release 0.12.0.1.post40"),
-                        ("0" * 40, f"Release 0.12.0.1.post40, its plugins built at {'0' * 10}")):
-        refused = subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post39", "0.12.0.1.post40", said,
-                                  commits["fix"]], env={**environment, "BUILT_AT": built}, capture_output=True,
-                                 text=True, check=False)
-        assert refused.returncode != 0 and "BUILT_AT" in refused.stderr
-        assert branches() == before and not calls.exists()
-    # Wheels built at a commit whose source differs from the composition only in what no native wheel is built from
-    # (a test, the jax package's Python): the release goes on (2026-11-18: post111's test skip on its built source).
-    run(checkout, "checkout", "-q", "-b", "built", base)
-    run(checkout, "cherry-pick", commits["fix"])
-    (checkout / "tests").mkdir(exist_ok=True)
-    (checkout / "tests" / "t.py").write_text("skipped before")
-    run(checkout, "add", "-A")
-    run(checkout, "commit", "-qm", "built")
-    built = run(checkout, "rev-parse", "HEAD")
-    run(checkout, "push", "-q", "origin", f"{built}:refs/heads/built")
-    done = subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post39", "0.12.0.1.post40",
-                           f"Release 0.12.0.1.post40, its plugins built at {built[:10]}", commits["fix"]],
-                          env={**environment, "BUILT_AT": built}, capture_output=True, text=True, check=False)
-    assert done.returncode == 0, done.stderr
-    stack = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
-    assert run(origin, "rev-parse", "release/0.12.0.1.post40") == stack
-    assert run(origin, "show", f"{stack}:jax/version.py") == '_release_version: str | None = "0.12.0.1.post40"'
-    assert run(origin, "show", f"{stack}:fix.py") == "fixed"
-    published = run(origin, "rev-parse", "release/0.12.0.1.post39")
-    assert run(origin, "rev-list", f"{published}..{stack}").split() == [stack, run(origin, "rev-parse", f"{stack}^")]
-    assert run(origin, "log", "-1", "--format=%s", f"{stack}^") == "[stack] fix: fix"
-    asked = json.loads(calls.read_text())
-    dispatch, = [call for call in asked if call[:2] == ["workflow", "run"]]
-    assert dispatch[:9] == ["workflow", "run", "patch-stack.yml", "-R", "AshishKumar4/jax", "--ref", "dew", "-f",
-                            "publish=0.12.0.1"]
-    assert "from=release/0.12.0.1.post40" in dispatch
-    assert ["run", "watch", "7", "-R", "AshishKumar4/jax"] in asked
-    # The stack branch has moved off post39: a release grown from post39 again is refused, unasked.
-    before, count = branches(), len(asked)
-    assert released("0.12.0.1.post41", commits["fix"]).returncode != 0
-    assert branches() == before and len(json.loads(calls.read_text())) == count
-    # A red stage, then a run that never appears: the stack branch stays at post40 each time, the composition kept
-    # by a tag and its release branch removed, and post41 is composed again over it, nothing moved back.
-    def again(new, *picked, **extra):
-        return subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post40", new, f"Release {new}",
-                               *picked], env={**environment, **extra}, capture_output=True, text=True,
-                              check=False)
-
-    # A run whose watch stopped before its end, a red one that staged its wheels first, and a red one whose staging
-    # could not be read (an error other than GitHub's 404): each left as it is,
-    # its release branch kept for the run to go on or be run again, the stack branch where it was.
-    for how in ({"RUN_ENDED": "in_progress "}, {"STAGE_RED": "1", "STAGED": "1"}, {"STAGE_RED": "1", "LOOKUP_FAILS": "1"}):
-        assert again("0.12.0.1.post41", commits["other"], **how).returncode != 0
-        assert run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints") == stack
-        assert "release/0.12.0.1.post41" in branches() and not run(origin, "tag", "--list", "failed/*")
-        run(origin, "update-ref", "-d", "refs/heads/release/0.12.0.1.post41")
-    for how in ({"STAGE_RED": "1"}, {"RUNS_NEVER_APPEAR": "1"}):
-        assert again("0.12.0.1.post41", commits["other"], **how).returncode != 0
-        assert run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints") == stack
-        assert "release/0.12.0.1.post41" not in branches()
-        kept = run(origin, "tag", "--list", "failed/0.12.0.1.post41-*").split()
-        assert kept and all(run(origin, "show", f"{tag}:lax.py") == "two" for tag in kept)
-    assert again("0.12.0.1.post41", commits["other"]).returncode == 0
-    grown = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
-    assert run(origin, "rev-parse", "release/0.12.0.1.post41") == grown
-    assert run(origin, "rev-parse", f"{grown}^^") == stack
+    refs = run(origin, "for-each-ref", "--format=%(refname) %(objectname)")
+    for families in [("other", "conflicting"), ("near",)]:
+        assert attempt(*families).returncode and refs == run(
+            origin, "for-each-ref", "--format=%(refname) %(objectname)"
+        )
+        run(checkout, "reset", "--hard", "main")
+    assert attempt("fix", built=run(checkout, "rev-parse", "main")).returncode != 0
+    run(checkout, "reset", "--hard", "main")
+    before = counter.read_text().count("ran")
+    result = attempt("fix", built=commits["fix"])
+    assert result.returncode == 0, result.stderr
+    assert counter.read_text().count("ran") - before == 2
+    assert run(checkout, "rev-parse", "release/0.12.0.1.post40") in result.stdout
+    assert run(checkout, "show", "release/0.12.0.1.post40:fix.py") == "fixed"
+    assert refs==run(origin,'for-each-ref','--format=%(refname) %(objectname)')
 
 
-def test_a_line_on_an_unreleased_upstream_commit_grows_from_its_newest_published_release(tmp_path):
-    """A line built on an upstream commit of a version upstream has not released (UPSTREAM_BASE) grows from its
-    newest published release, checking and moving no stack branch: a release grown from it is published with its
-    base named. Without UPSTREAM_BASE, a stack branch off the release is refused as before. A base not 40 hex, a
-    release that does not contain the base, one not staged on that base or whose tag is elsewhere, a NEW other than
-    its next post release, or a BASE the line has a later release branch than, pushes and dispatches nothing."""
-    environment = isolated(tmp_path)
-    origin, checkout, commits, run = fork(tmp_path, environment)
-    environment = stand_ins(tmp_path, environment)
-    calls = tmp_path / "bin" / "gh.json"
-    script = Path(patch_stack.__file__).with_name("release.sh")
-    upstream = run(checkout, "rev-parse", "main")
-    # The stack branch off the line: a release on another base.
-    run(checkout, "checkout", "-q", "--orphan", "before")
-    (checkout / "lax.py").write_text("before\n")
-    run(checkout, "add", "-A")
-    run(checkout, "commit", "-qm", "post1 on the base before")
-    run(checkout, "push", "-q", "-f", "origin", "before:refs/heads/v0.12.0.1-cache-key-pool-fingerprints")
-    stack = run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints")
-    published = run(origin, "rev-parse", "release/0.12.0.1.post39")
-    on_base = {"UPSTREAM_BASE": upstream, "STAGED_BASE": upstream}
-
-    def released(new="0.12.0.1.post40", **extra):
-        return subprocess.run(["bash", str(script), str(checkout), "0.12.0.1.post39", new, f"Release {new}",
-                               commits["fix"]], env={**environment, **extra}, capture_output=True, text=True,
-                              check=False)
-
-    def branches():
-        return run(origin, "for-each-ref", "--format=%(refname) %(objectname)")
-
-    def dispatched():
-        return [call for call in json.loads(calls.read_text()) if call[:2] == ["workflow", "run"]] if (
-            calls.exists()) else []
-
-    before = branches()
-    refusals = [
-        ({}, "v0.12.0.1-cache-key-pool-fingerprints is not at"),
-        ({**on_base, "UPSTREAM_BASE": upstream[:10]}, "40 hex"),
-        ({**on_base, "UPSTREAM_BASE": commits["fix"], "STAGED_BASE": commits["fix"]}, "is not built on"),
-        ({**on_base, "STAGED_BASE": commits["fix"]}, "is not staged"),
-        ({**on_base, "UNSTAGED": "1"}, "could not be read"),
-        (on_base, "the tag jax-0.12.0.1.post39 is not at"),
-    ]
-    for extra, why in refusals:
-        refused = released(**extra)
-        assert refused.returncode != 0 and why in refused.stderr, (extra, refused.stderr)
-        assert branches() == before and not dispatched()
-    run(origin, "update-ref", "refs/tags/jax-0.12.0.1.post39", published)
-    before = branches()
-    refused = released("0.12.0.1.post41", **on_base)
-    assert refused.returncode != 0 and "is not 0.12.0.1.post39's next post release" in refused.stderr
-    run(origin, "update-ref", "refs/heads/release/0.12.0.1.post41", upstream)
-    refused = released(**on_base)
-    assert refused.returncode != 0 and "release/0.12.0.1.post41 is past" in refused.stderr
-    assert not dispatched()
-    run(origin, "update-ref", "-d", "refs/heads/release/0.12.0.1.post41")
-    assert branches() == before
-    done = released(**on_base)
-    assert done.returncode == 0, done.stderr
-    composed = run(origin, "rev-parse", "release/0.12.0.1.post40")
-    assert run(origin, "show", f"{composed}:fix.py") == "fixed"
-    assert run(origin, "rev-parse", f"{composed}^^") == published
-    dispatch, = dispatched()
-    assert f"base={upstream}" in dispatch and "from=release/0.12.0.1.post40" in dispatch
-    assert run(origin, "rev-parse", "v0.12.0.1-cache-key-pool-fingerprints") == stack
 
 
 def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_path, monkeypatch):
@@ -601,7 +386,7 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     run("init", "-q", "-b", "main")
     commit({"jax/version.py": unset, "jax/a.py": "a\n", "jax/b.py": "b\n"}, "jax 0.12.0")
     run("tag", "jax-v0.12.0")
-    run("checkout", "-q", "-b", "v0.12.0-cache-key-pool-fingerprints")
+    run("checkout", "-q", "-b", "release/0.12.0.post2")
     commit({"jax/a.py": "a fixed\n"}, "[stack] fix-a: a is fixed")
     commit({"jax/version.py": unset.replace("None = None", 'None = "0.12.0.post1"')}, "Release 0.12.0.post1: fix-a")
     commit({"jax/b.py": "b fixed\n"}, "[stack] fix-b: b is fixed")
@@ -614,18 +399,22 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     # A committer, as the workflow's runner configures one: a machine with no git identity (an armada vessel) has none.
     for who, value in (("NAME", "t"), ("EMAIL", "t@t")):
         monkeypatch.setenv(f"GIT_COMMITTER_{who}", value)
-    # Its commits made where armada would, by the runner's stand-in.
-    (tmp_path.parent / "run_hooked.sh").write_text(RUNNER)
-    (tmp_path.parent / "run_hooked.sh").chmod(0o755)
-    monkeypatch.setenv("RUNNER", str(tmp_path.parent / "run_hooked.sh"))
-    monkeypatch.setenv("RUNNER_LOCK", str(tmp_path.parent / "armada.lock"))
+    monkeypatch.setattr(
+        patch_stack.release_identity,
+        "load",
+        lambda v: {"jax_base": run("rev-parse", "jax-v0.12.0").strip()},
+    )
+    hook = tmp_path / ".git/hooks/pre-commit"
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    hook.chmod(0o755)
+
     assert patch_stack.rebase("0.12.0", "0.12.1") == 0
-    subjects = run("log", "--format=%s", "jax-v0.12.1..v0.12.1-cache-key-pool-fingerprints").splitlines()
+    subjects = run("log", "--format=%s", "jax-v0.12.1..release/0.12.1.post1").splitlines()
     assert subjects == ["Release 0.12.1.post1: the stack carried from 0.12.0 onto jax-v0.12.1, a commit a family",
                         "[stack] fix-a: a is fixed"]
-    assert run("show", "v0.12.1-cache-key-pool-fingerprints:jax/a.py") == "a fixed again\n"
+    assert run("show", "release/0.12.1.post1:jax/a.py") == "a fixed again\n"
     assert '_release_version: str | None = "0.12.1.post1"' in run(
-        "show", "v0.12.1-cache-key-pool-fingerprints:jax/version.py")
+        "show", "release/0.12.1.post1:jax/version.py")
 
 
 def test_a_release_is_indexed_only_as_mains_locks_pin_it_byte_for_byte(tmp_path):

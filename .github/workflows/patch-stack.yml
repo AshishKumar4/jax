@@ -138,10 +138,6 @@ jobs:
     outputs:
       release: ${{ inputs.publish }}
       pair: ${{ steps.next.outputs.pair }}
-      old: ${{ steps.rebase.outputs.old }}
-      new: ${{ steps.rebase.outputs.new }}
-      result: ${{ steps.rebase.outputs.result }}
-      tested: ${{ steps.tests.outcome }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -157,106 +153,19 @@ jobs:
           if [ -n "$REHEARSE" ]; then pair=$REHEARSE; else pair=$(python3 dew/dew/patch_stack.py next); fi
           [[ -z "$pair" || "$pair" =~ ^[0-9]+(\.[0-9]+)+\ [0-9]+(\.[0-9]+)+$ ]] || { echo "::error::a pair of releases"; exit 1; }
           echo "pair=$pair" >> "$GITHUB_OUTPUT"
-      - name: Rebase the stack onto it
-        id: rebase
+      - name: Hand the verified pair to the dedicated fleet composer
         if: steps.next.outputs.pair != ''
         env:
           PAIR: ${{ steps.next.outputs.pair }}
+          MODE: ${{ inputs.rehearse && 'rehearse' || 'carry' }}
         run: |
           read -r old new <<< "$PAIR"
-          echo "old=$old" >> "$GITHUB_OUTPUT"
-          echo "new=$new" >> "$GITHUB_OUTPUT"
-          git clone -q --filter=blob:none --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" jax
-          cd jax
-          git remote add upstream https://github.com/jax-ml/jax.git
-          git fetch -q origin "v$old-cache-key-pool-fingerprints:v$old-cache-key-pool-fingerprints"
-          git fetch -q --no-tags upstream "refs/tags/jax-v$old:refs/tags/jax-v$old" "refs/tags/jax-v$new:refs/tags/jax-v$new"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          code=0
-          python3 ../dew/dew/patch_stack.py rebase "$old" "$new" || code=$?
-          # Words, not numbers: an expression compares an empty output with "0" as equal.
-          case $code in 0) result=rebased ;; 2) result=conflict ;; 3) result=upstreamed ;; *) result=failed ;; esac
-          echo "result=$result" >> "$GITHUB_OUTPUT"
-      - name: Test it
-        id: tests
-        if: steps.rebase.outputs.result == 'rebased'
-        env:
-          NEW: ${{ steps.rebase.outputs.new }}
-        run: |
-          cd jax
-          uv venv -q --python 3.12 ../venv
-          uv pip install -q --python ../venv/bin/python "jaxlib==$NEW" . $TEST_DEPENDENCIES
-          tests="$TESTS $(python3 ../dew/dew/patch_stack.py tests "$NEW")"
-          ../venv/bin/python -m pytest -q -n auto -p no:cacheprovider $tests
-      - name: Bundle the candidate
-        if: always() && steps.rebase.outputs.result == 'rebased' && inputs.rehearse == ''
-        env:
-          NEW: ${{ steps.rebase.outputs.new }}
-        run: git -C jax bundle create "$RUNNER_TEMP/candidate.bundle" "v$NEW-cache-key-pool-fingerprints"
+          jq -n --arg old "$old" --arg new "$new" --arg admin "$GITHUB_SHA" --arg mode "$MODE" '{old:$old,new:$new,admin:$admin,mode:$mode}' > compose-request.json
       - uses: actions/upload-artifact@v4
-        if: always() && steps.rebase.outputs.result == 'rebased' && inputs.rehearse == ''
+        if: steps.next.outputs.pair != ''
         with:
-          name: candidate
-          path: ${{ runner.temp }}/candidate.bundle
-
-  candidate:
-    needs: carry
-    if: always() && needs.carry.outputs.result == 'rebased' && inputs.rehearse == ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      NEW: ${{ needs.carry.outputs.new }}
-    steps:
-      # A candidate for review, never the stack branch: the stack moves, and its artifacts are published, only once
-      # its whole stack is reviewed (bible §2; `publish`). Git alone runs here, on the bundle `carry` made.
-      - uses: actions/checkout@v4
-        with:
-          path: fork
-          sparse-checkout: dew
-      - uses: actions/download-artifact@v4
-        with:
-          name: candidate
-          path: bundle
-      - name: Push it as a candidate
-        run: |
-          [[ "$NEW" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::a release"; exit 1; }
-          git -C fork fetch -q "$GITHUB_WORKSPACE/bundle/candidate.bundle" "v$NEW-cache-key-pool-fingerprints:refs/candidate"
-          git -C fork push -q origin "refs/candidate:refs/heads/candidate/v$NEW"
-
-  issue:
-    needs: [carry, candidate]
-    if: always() && inputs.rehearse == '' && needs.carry.outputs.pair != ''
-    runs-on: ubuntu-latest
-    permissions:
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      NEW: ${{ needs.carry.outputs.new }}
-      RESULT: ${{ needs.carry.outputs.result }}
-      TESTED: ${{ needs.carry.outputs.tested }}
-      PUSHED: ${{ needs.candidate.result }}
-    steps:
-      - name: Open an issue
-        run: |
-          case "$RESULT" in
-            conflict) why="a fix does not apply" ;;
-            upstreamed) why="the release holds every fix: Dew can return to it" ;;
-            rebased)
-              if [ "$PUSHED" != success ]; then
-                why="the stack rebased, but candidate/v$NEW was not pushed ($PUSHED)"
-              elif [ "$TESTED" = success ]; then
-                why="candidate/v$NEW is rebased and green, for its whole-stack review before publish"
-              else
-                why="candidate/v$NEW is rebased, its tests red"
-              fi ;;
-            *) why="the rebase failed" ;;
-          esac
-          # The run, linked: its logs say what the rebase and the tests said; no output of theirs is copied here.
-          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          printf 'Carrying the patch stack onto jax %s: %s.\n\nRun: %s\n' "${NEW:-?}" "$why" "$run" > issue.md
-          gh issue create --repo "$GITHUB_REPOSITORY" --title "Patch stack onto jax ${NEW:-?}: $why" --body-file issue.md
+          name: compose-request
+          path: compose-request.json
 
   assemble:
     needs: carry
@@ -326,21 +235,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A stack that patches native code (`patch_stack.py native`: jaxlib/, jax_plugins/, XLA's patches under
-          # third_party/) reaches a kernel only through its own CUDA and PJRT plugins (post42 shipped the plugin's
-          # patch alone, and kernels compiled through stock PJRT), and jax's own lowering only through its own
-          # jaxlib, where its plugin release carries one (post98): the set publishes whole or not at all, from the plugin release whose native code the stack holds
-          # (`patch_stack.py plugins`): the stack's own version's, or, for a post release of Python fixes alone,
-          # the earlier one's, whose files the index lists already are kept as they are, so a machine an earlier
-          # publish left out (`machines`) is added by the next (2026-11-08: post67's aarch64 plugins, built after
-          # its x86_64 publish, reached the index with post68's).
+          # Only a checked, publicly verified native receipt can select a release.
           mkdir -p native
-          # Built on an unreleased upstream (`base`), its jaxlib is its plugin release's whatever the stack patches:
-          # no stock one exists.
-          if [ -z "$BASE" ] && [ -z "$(cd jax && python3 ../dew/dew/patch_stack.py native "$RELEASE")" ]; then
-            echo "no native patch: jax alone"
-            exit 0
-          fi
           version=$(ls dist/jax-"$RELEASE".post*-py3-none-any.whl | sed -n 's|^dist/jax-\(.*\)-py3-none-any.whl$|\1|p')
           plugins=$(cd jax && python3 ../dew/dew/patch_stack.py plugins "$version")
           if [ -z "$plugins" ]; then
@@ -507,9 +403,8 @@ jobs:
           # which may be staged and not yet indexed (review).
           git clone -q --filter=blob:none --branch "release/$VERSION" "https://github.com/$GITHUB_REPOSITORY.git" jax
           plugins=$(cd jax && python3 ../dew/dew/patch_stack.py plugins "$VERSION")
-          if [ -n "$plugins" ]; then
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$plugins" > "assets/plugin.json"
-          fi
+          test -n "$plugins" || { echo 'no verified native cohort for this release' >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$plugins" > "assets/plugin.json"
           # The index's projects as its root lists them; none where it has no root yet (review).
           if aws s3 cp --endpoint-url "$R2" "s3://$BUCKET/simple/index.html" root.html > /dev/null 2> root.txt; then
             projects=$(sed -n 's|.*<a href="\([^/"]*\)/">.*|\1|p' root.html)
