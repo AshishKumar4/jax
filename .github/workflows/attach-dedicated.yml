@@ -1,0 +1,37 @@
+name: Attach dedicated build wheels
+on:
+  workflow_dispatch:
+    inputs:
+      version: {required: true, type: string}
+      arch: {required: true, type: choice, options: [x86_64, aarch64]}
+      native_source: {required: true, type: string}
+      source_host: {required: true, type: string}
+      host_key: {required: true, type: string}
+      manifest_sha: {required: true, type: string}
+permissions:
+  contents: write
+concurrency:
+  group: dedicated-wheel-release-${{ inputs.version }}
+  cancel-in-progress: false
+jobs:
+  attach:
+    if: github.ref == 'refs/heads/dew'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: dew/attach_dedicated.py
+          sparse-checkout-cone-mode: false
+      - name: Transfer the pinned manifest and verify anonymous public downloads
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_SOURCE_KEY: ${{ secrets.DEW_RELEASE_SOURCE_KEY }}
+          ARCH: ${{ inputs.arch }}
+          VERSION: ${{ inputs.version }}
+          NATIVE_SOURCE: ${{ inputs.native_source }}
+          SOURCE_HOST: ${{ inputs.source_host }}
+          HOST_KEY: ${{ inputs.host_key }}
+          MANIFEST_SHA: ${{ inputs.manifest_sha }}
+        run: python3 dew/attach_dedicated.py
