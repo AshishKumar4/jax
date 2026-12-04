@@ -7,8 +7,8 @@
 # through stock PJRT's nvJitLink); and jaxlib (CPU XLA and the Python extensions), each a Python, from the same tree,
 # since a patch to XLA (third_party/xla) reaches jax's own lowering and compile paths only through it (post98).
 # Bazel builds them with JAX's hermetic C++,
-# CUDA and Python toolchains (ci_linux_<machine>_cudaN, as JAX's CI builds its own) and reads and writes Dew's remote
-# cache, so a JAX version's cold build is paid once and a patch change rebuilds in minutes.
+# CUDA and Python toolchains (ci_linux_<machine>_cudaN) and Bazel's native disk cache.
+# On a mounted build node the cache outlives the node; otherwise it is local to this machine.
 #
 #   build_plugin.sh REF VERSION OUT [PYTHONS] [CUDAS]     on a Linux x86_64 or aarch64 host (its wheels' platform)
 #   DEW_PLUGIN_WHEELS=jaxlib DEW_PLUGIN_TESTS_BUILT=@xla//xla/service:hlo_cse_test_interpreter \
@@ -19,17 +19,14 @@
 # floor to its newest classifier: 3.12, 3.13 and 3.14), so one build is a release's whole set for its machine.
 # VERSION is every wheel's version: the commit's jax release (`_version`) and a suffix Bazel and the wheel
 # builder both name the wheel with (ML_WHEEL_VERSION_SUFFIX; the commit's own _release_version unset in the
-# build tree, so the builder takes the same suffix). DEW_BAZEL_TOKEN_FILE holds the
-# cache's bazel-scope token (else DEW_BAZEL_TOKEN, else bazel.token beside this script), which Bazel reads through
-# a credential helper when it calls the cache, so no rc file or command line holds it (JAX's .bazelrc announces every
-# rc line it reads); DEW_BAZEL_CACHE is the cache's URL. OUT receives the wheels (dist/), their sha256 list
+# build tree, so the builder takes the same suffix). DEW_BAZEL_DISK_CACHE names the action cache directory;
+# when unset it uses the user's cache, when empty no action cache is read or written. OUT receives the wheels (dist/),
+# their sha256 list
 # (wheels.sha256), their objects' debug files by build-id (debug/, debug-<machine>.tar.gz), each build's log and
 # seconds (builds.tsv) and the commit built (commit.txt).
 set -euo pipefail
 ref=$1 version=$2 out=$3 pythons=${4:-"3.12 3.13 3.14"} cudas=${5:-"12 13"}
 here=$(cd "$(dirname "$0")" && pwd)
-token_file=${DEW_BAZEL_TOKEN_FILE:-$here/bazel.token}
-cache=${DEW_BAZEL_CACHE:-https://dew-bazel.ashishkmr472.workers.dev/bazel}
 # DEW_PLUGIN_TREE names the build's tree, where a later build on the same node reuses the earlier's Bazel output base
 # (keyed by the tree's path) and so rebuilds only the targets its change reaches (post99 on post98, 2026-11-15);
 # by default a tree of its own. Its checkout is made afresh either way.
@@ -41,13 +38,7 @@ rm -rf "$tree/jax"
 # (Bazel's exit 36, its SIGKILL not taken in time) fails nothing: under errexit it ended the trap and turned a green
 # build's exit into 36 (post98 x86_64, 2026-11-15).
 trap '(cd "$tree/jax" 2>/dev/null && "${DEW_BAZEL:-bazel}" shutdown) || true
-      rm -rf "$tree/jax" "$tree/token" "$tree/credentials"' EXIT
-# Where the token is the secret DEW_BAZEL_TOKEN in the environment, it is kept in a file of the build's own for the
-# credential helper; a file named explicitly wins.
-if [ -z "${DEW_BAZEL_TOKEN_FILE:-}" ] && [ -n "${DEW_BAZEL_TOKEN:-}" ]; then
-  token_file="$tree/token"
-  (umask 077 && printf %s "$DEW_BAZEL_TOKEN" > "$token_file")
-fi
+      rm -rf "$tree/jax"' EXIT
 mkdir -p "$out/dist"
 # Fetched by name or sha alike (git clone --branch takes no sha), then checked out detached.
 git init -q "$tree/jax"
@@ -59,22 +50,10 @@ base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
 case "$version" in "$base"?*) suffix=${version#"$base"} ;; *) echo "$version is not $base with a suffix"; exit 1 ;; esac
 sed -i "s/^_release_version: str | None = .*/_release_version: str | None = None/" jax/version.py
 grep -q "^_release_version: str | None = None$" jax/version.py
-# Bazel's credential helper (dew/bazel_credentials.py): the request on stdin, its headers as JSON on stdout, the
-# token read from its file when Bazel calls it and on no line Bazel can echo (Dew ledger 6204). The launcher passes
-# the helper and the file as quoted arguments.
-helper="$tree/credentials"
-printf '#!/bin/sh\nexec python3 %q %q "$@"\n' "$here/bazel_credentials.py" "$(realpath "$token_file")" > "$helper"
-chmod 700 "$helper"
-host=${cache#https://}
-host=${host%%/*}
-# Read by JAX's .bazelrc (try-import .bazelrc.user), after its own configs. DEW_BAZEL_CACHE=off reads and writes no
-# remote cache (row 6204's containment, until its token is rotated); the node's own disk cache (DEW_BAZEL_DISK_CACHE)
-# serves either way, needing no token: an action's output is reused only for its exact inputs and command, as the
-# remote cache's are, so a second build on the node rebuilds only what its change reaches.
-printf 'common --disk_cache=%s\n' "${DEW_BAZEL_DISK_CACHE:-$HOME/.cache/dew-bazel-disk}" > .bazelrc.user
-[ "${DEW_BAZEL_CACHE:-}" = off ] || \
-  printf 'common --remote_cache=%s\ncommon --credential_helper=%s=%s\ncommon --remote_upload_local_results=true\n' \
-    "$cache" "$host" "$helper" >> .bazelrc.user
+# Pass these after the checkout's CI preset so it cannot select an HTTP cache. Bazel itself keys
+# dependent actions by their inputs, command and platform, also when two machines use the same disk.
+cache_dir=${DEW_BAZEL_DISK_CACHE-"$HOME/.cache/dew-bazel-disk"}
+cache=(--remote_cache= "--disk_cache=$cache_dir")
 # DEW_PLUGIN_TESTS: Bazel test targets run in the same tree before the builds, with the first CUDA's config, each
 # `target` or `target=FILTER` (its cases alone, --test_filter), every one with --keep_going so one pass reports every
 # compile error it reaches; each target's log and Bazel's exit in OUT/tests.tsv (0 passed, 3 a test failed, 1 a
@@ -87,7 +66,7 @@ if [ -n "${DEW_PLUGIN_TESTS:-}" ]; then
   for test in $DEW_PLUGIN_TESTS; do
     target=${test%%=*} filter=${test#*=} started=$(date +%s) code=0
     log="$out/test-$(echo "$target" | tr '/:@' '___').log"
-    "${DEW_BAZEL:-bazel}" test --config=ci_linux_"$(uname -m)"_cuda"${cudas%% *}" \
+    "${DEW_BAZEL:-bazel}" test --config=ci_linux_"$(uname -m)"_cuda"${cudas%% *}" "${cache[@]}" \
       --repo_env=HERMETIC_PYTHON_VERSION="${pythons%% *}" "$target" --test_output=all --keep_going \
       ${filter:+$([ "$filter" != "$test" ] && echo "--test_filter=$filter")} > "$log" 2>&1 || code=$?
     printf '%s\t%s\t%s\n' "$test" "$(( $(date +%s) - started ))" "$code" >> "$out/tests.tsv"
@@ -105,7 +84,7 @@ fi
 # 2026-11-18). Each `target` or `target=FILTER`, the filter only recorded beside it for the run.
 keep_built() {
   local target=$1 name=$2 binary
-  binary=$("${DEW_BAZEL:-bazel}" cquery --config=ci_linux_"$(uname -m)"_cuda"${cudas%% *}" \
+  binary=$("${DEW_BAZEL:-bazel}" cquery --config=ci_linux_"$(uname -m)"_cuda"${cudas%% *}" "${cache[@]}" \
     --repo_env=HERMETIC_PYTHON_VERSION="${pythons%% *}" "$target" --output=starlark \
     --starlark:expr='target.files_to_run.executable.path if target.files_to_run.executable else ""') || return 1
   # Each step checked by its own `|| return`: called as an `if`'s condition, set -e stops nothing inside it.
@@ -126,7 +105,7 @@ if [ -n "${DEW_PLUGIN_TESTS_BUILT:-}" ]; then
     target=${test%%=*} filter=${test#*=} started=$(date +%s) code=0
     [ "$filter" != "$test" ] || filter=
     name=$(echo "$target" | tr '/:@' '___')
-    "${DEW_BAZEL:-bazel}" build --config=ci_linux_"$(uname -m)"_cuda"${cudas%% *}" \
+    "${DEW_BAZEL:-bazel}" build --config=ci_linux_"$(uname -m)"_cuda"${cudas%% *}" "${cache[@]}" \
       --repo_env=HERMETIC_PYTHON_VERSION="${pythons%% *}" "$target" --keep_going > "$out/test-$name.log" 2>&1 || code=$?
     # The target's executable, its runfiles beside it with their manifest dropped (its absolute paths are this
     # node's, and a test's runfiles library reads the manifest over the tree), and the pair archived: a step that
@@ -155,6 +134,7 @@ for python in $pythons; do
     fi
     python3 build/build.py build --wheels="$wheels" --cuda_major_version="$cuda" --python_version="$python" \
       --bazel_options=--config="$config" --bazel_options=--repo_env=ML_WHEEL_TYPE=release \
+      "${cache[@]/#/--bazel_options=}" \
       --bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX="$suffix" \
       --bazel_options=--copt=-g1 --bazel_options=--strip=never --bazel_options=--linkopt=-Wl,--build-id \
       --bazel_options=--keep_going --output_path="$out/dist" --verbose > "$out/plugin-cp${python/./}-cuda$cuda.log" 2>&1 || code=$?

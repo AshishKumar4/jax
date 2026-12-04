@@ -1,7 +1,6 @@
 # Dew's JAX CUDA plugin wheels for one machine, built on GitHub's hosted runner of that machine (dew/build_plugin.sh)
 # and attached to the release `release`: every release's aarch64 build, on the free arm64 runner, where no Dew node is
-# one. With `cache` on, Bazel reads and writes Dew's remote cache (DEW_BAZEL_TOKEN), so a build cut off at the job's
-# limit leaves what it built there; off, the default while row 6204 holds that token as leaked, the build is cold.
+# one. With cache on, builds reuse actions on the runner's disk; with it off, they do not use an action cache.
 #
 # The build runs the fork's code and Bazel's, so its job holds no write token and keeps no Git credential: what it
 # made goes to `attach`, a job that runs nothing built and alone may write the release (Dew ledger 6204). Inputs reach
@@ -31,7 +30,7 @@ on:
         required: true
         default: "12 13"
       cache:
-        description: "on: Bazel reads and writes Dew's remote cache; off, the default while row 6204 holds its token as leaked: the build is cold and reads no result of it"
+        description: "on: reuse actions on this runner's disk; off: disable the action cache"
         required: true
         default: "off"
 
@@ -69,23 +68,9 @@ jobs:
           sparse-checkout: dew
           persist-credentials: false
       - name: Build
-        env:
-          DEW_BAZEL_TOKEN: ${{ secrets.DEW_BAZEL_TOKEN }}
         run: |
-          code=0
-          if [ "$CACHE" = on ]; then
-            (umask 077 && printf '%s' "$DEW_BAZEL_TOKEN" > "$RUNNER_TEMP/bazel.token")
-            unset DEW_BAZEL_TOKEN
-            DEW_BAZEL_TOKEN_FILE="$RUNNER_TEMP/bazel.token" bash dew/build_plugin.sh "$REF" "$VERSION" \
-              "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS" || code=$?
-            rm -f "$RUNNER_TEMP/bazel.token"
-          else
-            # Cold: no remote cache read or written, and no token of it in the job at all (row 6204).
-            unset DEW_BAZEL_TOKEN
-            DEW_BAZEL_CACHE=off bash dew/build_plugin.sh "$REF" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" \
-              "$CUDAS" || code=$?
-          fi
-          exit $code
+          if [ "$CACHE" = off ]; then export DEW_BAZEL_DISK_CACHE=; fi
+          bash dew/build_plugin.sh "$REF" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS"
       - name: What it made
         run: |
           cd "$RUNNER_TEMP/out"
