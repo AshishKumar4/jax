@@ -4539,6 +4539,19 @@ class APITest(jtu.JaxTestCase):
     self.assertEqual(count(), 0)
     self.assertIs(traced1.jaxpr, traced2.jaxpr)
 
+  def test_traced_call_binds_its_program(self):
+    x = jnp.arange(3, dtype=jnp.float32)
+    def f(y, n, *, z):
+      return y * x * n + z
+    traced = jit(f, static_argnums=1).trace(jnp.ones(3), 2, z=jnp.float32(1.))
+    self.assertAllClose(traced.call(jnp.ones(3), z=jnp.float32(1.)),
+                        jnp.array([1., 3., 5.], jnp.float32))
+    outer = jax.make_jaxpr(lambda y: traced.call(y, z=jnp.float32(1.)))(jnp.ones(3))
+    eqn, = (e for e in outer.eqns if e.primitive.name == 'jit')
+    self.assertIs(eqn.params['jaxpr'], traced.jaxpr)
+    self.assertEqual(eqn.params['name'], 'f')
+    self.assertLen(eqn.invars, 1 + traced._num_consts + 1)
+
   def test_traced_effects(self):
     traced_pure = jit(lambda x: x * 2.0).trace(jnp.float32(3.0))
     self.assertEqual(traced_pure.effects, frozenset())

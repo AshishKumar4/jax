@@ -488,6 +488,29 @@ class Traced(Stage):
                 else x for x in out_flat]
     return tree_unflatten(self.out_tree, out_flat)
 
+  def call(self, *args, **kwargs):
+    """Calls the traced program as its jit's own call binds it.
+
+    Unlike ``__call__``, which evaluates the traced jaxpr inline, this binds the
+    program as one call of the jit it was traced by: its constants, then the
+    dynamic arguments as the trace flattened them, under the jit's own
+    parameters (its shardings, donation, name and inlining). A caller that
+    traced a jit first, to read its program, binds that very program within an
+    enclosing trace without looking the jit's cache up again, whose entry
+    another trace at the same signature may have replaced in between.
+
+    Args:
+      *args, **kwargs: the dynamic arguments the program was traced at, its
+        static ones left out.
+
+    Returns:
+      The program's outputs in its output tree.
+    """
+    from jax._src import pjit  # pyrefly: ignore[missing-import]
+    args_flat = tree_util.tree_leaves_checked(self.in_tree, (args, kwargs))
+    out_flat = pjit.jit_p.bind(*self._consts, *args_flat, **self._params)
+    return tree_unflatten(self.out_tree, out_flat)
+
   def closure_convert(self):
     """Closure conversion: makes this Traced's captured constants explicit.
 
