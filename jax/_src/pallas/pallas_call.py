@@ -946,14 +946,24 @@ def _pallas_call_lowering(
     assert rule is not None
     return rule(ctx, *in_nodes, compiler_params=compiler_params, **params)
 
+  def observed(platform: str, rule: Callable[..., Any]) -> Callable[..., Any]:
+    def lowering(ctx: mlir.LoweringRuleContext, *in_nodes, **params):
+      # The kernel's name as every backend names it: the `name` given, else the
+      # kernel function's (`pallas_call` sets the kernel's debug info to either).
+      pallas_core.observe_lowering(
+          params["jaxpr"].debug_info.func_name, platform)
+      return rule(ctx, *in_nodes, **params)
+
+    return lowering
+
   return mlir.lower_per_platform(
       ctx,
       "pallas_call",
       dict(
           cpu=cpu_lowering,
-          tpu=tpu_lowering,
-          cuda=gpu_lowering,
-          rocm=gpu_lowering,
+          tpu=observed("tpu", tpu_lowering),
+          cuda=observed("cuda", gpu_lowering),
+          rocm=observed("rocm", gpu_lowering),
       ),
       None,  # default_rule
       effects.no_effects,

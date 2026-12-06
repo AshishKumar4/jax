@@ -98,6 +98,21 @@ jax_multiplatform_test(
     ]),
 )
 
+jax_multiplatform_test(
+    name = "pallas_lowering_observer_test",
+    srcs = ["pallas_lowering_observer_test.py"],
+    enable_backends = [
+        "cpu",
+        "tpu",
+    ],
+    enable_configs = [
+        "gpu_h100",
+    ],
+    deps = [
+        "//jax/experimental:pallas",
+    ] + py_deps("absl/testing"),
+)
+
 jax_py_test(
     name = "pallas_cost_estimate_test",
     srcs = [

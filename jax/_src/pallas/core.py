@@ -152,6 +152,44 @@ class CompilerParams(Protocol):
 enable_debug_checks = config.jax_pallas_enable_debug_checks
 
 
+_lowering_observers: list[Callable[[str, str], None]] = []
+_lowering_observers_lock = threading.Lock()
+
+
+def register_lowering_observer(
+    observer: Callable[[str, str], None],
+) -> Callable[[], None]:
+  """Registers ``observer(name, platform)`` to be called as kernels are lowered.
+
+  A kernel is a ``pallas_call`` or an ``mpmd_map`` lowered for a backend rather
+  than interpreted. ``name`` is the kernel's name and ``platform`` the platform it
+  is lowered for. The observer is called on every lowering of the kernel, before
+  the backend's own lowering rule and whether or not a lowering cache then
+  serves the kernel, so a tool can tell which kernels a program contains as it
+  is lowered without tracing it again. It runs on the lowering thread and must
+  not lower or compile there.
+
+  Returns:
+    A function that unregisters the observer.
+  """
+  with _lowering_observers_lock:
+    _lowering_observers.append(observer)
+
+  def unregister() -> None:
+    with _lowering_observers_lock:
+      _lowering_observers.remove(observer)
+
+  return unregister
+
+
+def observe_lowering(name: str, platform: str) -> None:
+  """Calls each registered lowering observer with a kernel being lowered."""
+  with _lowering_observers_lock:
+    observers = tuple(_lowering_observers)
+  for observer in observers:
+    observer(name, platform)
+
+
 def debug_checks_enabled() -> bool:
   """Returns runtime checks are enabled."""
   return config.jax_pallas_enable_debug_checks.value

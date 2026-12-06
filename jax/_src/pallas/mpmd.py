@@ -884,12 +884,24 @@ def _mpmd_map_lowering(ctx: mlir.LoweringRuleContext, *in_nodes, **params):
         "mpmd_map does not support multi-platform lowering"
     )
   [platform] = platforms
+
+  def observed() -> None:
+    # Each kernel function's name as the backend names it: the ``name`` given,
+    # else the function's (``mpmd_map`` sets each kernel's debug info to it).
+    for jaxpr in params["jaxprs"]:
+      pallas_core.observe_lowering(jaxpr.debug_info.func_name, platform)
+
   match platform:
     case "cuda" if not params.get("interpret"):
+      observed()
       return _mpmd_map_mgpu_lowering(ctx, *in_nodes, **params)
     case "cpu" | "cuda" | "rocm":
+      # Observed, where it is lowered for a backend, by the ``pallas_call``
+      # lowering it falls back to.
       return _mpmd_map_fallback_lowering(ctx, *in_nodes, **params)
     case "tpu":
+      if not params.get("interpret"):
+        observed()
       return _mpmd_map_tpu_lowering(ctx, *in_nodes, **params)
     case _:
       raise ValueError(f"Unsupported platform: {platform}")
