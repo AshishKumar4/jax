@@ -1,0 +1,105 @@
+diff --git a/xla/pjrt/pjrt_executable.cc b/xla/pjrt/pjrt_executable.cc
+index d5642c4..f8d9e50 100644
+--- a/xla/pjrt/pjrt_executable.cc
++++ b/xla/pjrt/pjrt_executable.cc
+@@ -671,7 +671,9 @@ absl::Status CompileOptions::ApplyOption(const std::string& key,
+     return InvalidArgument(
+         "No reflection object associated with xla::DebugOptions.");
+   }
+-  if (xla_field->is_repeated()) {
++  // A map's entries merge, as the flag's occurrences do; any other repeated
++  // field takes the override's values alone.
++  if (xla_field->is_repeated() && !xla_field->is_map()) {
+     debug_options.GetReflection()->ClearField(&debug_options, xla_field);
+   }
+   if (std::holds_alternative<std::string>(value)) {
+@@ -802,8 +804,45 @@ absl::Status ApplyOptionFromSingleString(
+       value, field->type_name());
+ }
+ 
++// Adds a map<string, string> field's entries from `value` in the flag's
++// syntax, comma-separated `key` or `key=value` parts (`-nvptx-prec-divf32=2`
++// of `xla_backend_extra_options`), a key already set taking the new value, as
++// the flag's occurrences merge.
++absl::Status ApplyMapOptionFromString(
++    const tsl::protobuf::FieldDescriptor* field, const std::string& value,
++    xla::DebugOptions& debug_options) {
++  const tsl::protobuf::FieldDescriptor* key_field =
++      field->message_type()->map_key();
++  const tsl::protobuf::FieldDescriptor* value_field =
++      field->message_type()->map_value();
++  if (key_field->type() != tsl::protobuf::FieldDescriptor::TYPE_STRING ||
++      value_field->type() != tsl::protobuf::FieldDescriptor::TYPE_STRING) {
++    return InvalidArgument(
++        "While setting option %s, only a map of strings to strings is set "
++        "from a string.",
++        field->name());
++  }
++  if (value.empty()) {
++    return absl::OkStatus();
++  }
++  const tsl::protobuf::Reflection* reflection = debug_options.GetReflection();
++  for (absl::string_view part : absl::StrSplit(value, ',')) {
++    std::pair<std::string, std::string> entry =
++        absl::StrSplit(part, absl::MaxSplits('=', 1));
++    tsl::protobuf::Message* added =
++        reflection->AddMessage(&debug_options, field);
++    added->GetReflection()->SetString(added, key_field, entry.first);
++    added->GetReflection()->SetString(added, value_field, entry.second);
++  }
++  return absl::OkStatus();
++}
++
+ absl::Status CompileOptions::ApplyOptionFromString(
+     const tsl::protobuf::FieldDescriptor* field, const std::string& value) {
++  if (field->is_map()) {
++    return ApplyMapOptionFromString(
++        field, value, *executable_build_options.mutable_debug_options());
++  }
+   if (!field->is_repeated()) {
+     return ApplyOptionFromSingleString(
+         field, value, *executable_build_options.mutable_debug_options());
+diff --git a/xla/pjrt/pjrt_executable_test.cc b/xla/pjrt/pjrt_executable_test.cc
+--- a/xla/pjrt/pjrt_executable_test.cc
++++ b/xla/pjrt/pjrt_executable_test.cc
+@@ -56,7 +56,7 @@
+   TF_ASSERT_OK_AND_ASSIGN(CompileOptionsProto proto, src.ToProto());
+   TF_ASSERT_OK_AND_ASSIGN(CompileOptions output,
+                           CompileOptions::FromProto(proto));
+-  ASSERT_OK_AND_ASSIGN(CompileOptionsProto output_proto, output.ToProto());
++  TF_ASSERT_OK_AND_ASSIGN(CompileOptionsProto output_proto, output.ToProto());
+ 
+   EXPECT_THAT(proto.individually_defined_output_indices(),
+               ::testing::ElementsAre(0, 4));
+@@ -136,7 +136,7 @@
+   MultiSliceConfigRef extra_ref = tsl::FormRef(copy.get_multi_slice_config());
+   EXPECT_FALSE(copy.get_multi_slice_config()->IsUnique());
+ 
+-  ASSERT_OK_AND_ASSIGN(CompileOptionsProto proto, copy.ToProto());
++  TF_ASSERT_OK_AND_ASSIGN(CompileOptionsProto proto, copy.ToProto());
+   EXPECT_EQ(proto.serialized_multi_slice_config(), "test_topology");
+ 
+   copy.set_multi_slice_config({});
+@@ -220,6 +220,22 @@
+   EXPECT_TRUE(debug_options.xla_gpu_enable_command_buffer().empty());
+ }
+ 
++TEST(ExecuteOptionsTest, ApplyOptionsMergeAMapsEntries) {
++  CompileOptions src;
++  (*src.executable_build_options.mutable_debug_options()
++        ->mutable_xla_backend_extra_options())["-xla-kept"] = "1";
++  src.env_option_overrides = {
++      {"xla_backend_extra_options",
++       std::string("-nvptx-prec-divf32=2,-bare,-xla-kept=3")}};
++  TF_EXPECT_OK(src.ApplyAllOptionOverrides());
++  const auto& extra =
++      src.executable_build_options.debug_options().xla_backend_extra_options();
++  EXPECT_EQ(extra.size(), 3);
++  EXPECT_EQ(extra.at("-nvptx-prec-divf32"), "2");
++  EXPECT_EQ(extra.at("-bare"), "");
++  EXPECT_EQ(extra.at("-xla-kept"), "3");
++}
++
+ TEST(CompiledMemoryStatsTest, Serialization) {
+   CompiledMemoryStats stats;
+   stats.generated_code_size_in_bytes = 2;

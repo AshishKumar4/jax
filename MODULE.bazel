@@ -223,6 +223,12 @@ archive_override(
         # it passes on (Dew row 14195: remat reduces a residual to its own type before naming it, so every saved
         # residual read unnamed on a GPU). Delete when upstream keeps a checkpoint name across the removal.
         "//third_party:xla/reduce_precision_checkpoint_name.patch",
+        # A compile option override sets a map<string, string> DebugOptions field from the flag's syntax, merging
+        # its entries as the flag's occurrences do: a jit's compiler_options can name xla_backend_extra_options
+        # (`-nvptx-prec-divf32=2`, fp32 division rounded to the nearest on a GPU) for its program alone, where the
+        # override met the map as an unsupported message field (Dew row 15448). Delete when upstream's
+        # CompileOptions::ApplyOption sets a map field.
+        "//third_party:xla/compile_option_maps.patch",
     ],
 )
 
