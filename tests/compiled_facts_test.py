@@ -15,6 +15,7 @@
 """The raw facts a compiled executable states for its readers: XLA's buffer
 assignment and which call argument each entry parameter holds."""
 
+import json
 import re
 
 from absl.testing import absltest
@@ -22,6 +23,7 @@ import jax
 from jax import lax
 from jax._src import test_util as jtu
 from jax.ad_checkpoint import checkpoint_name
+from jax._src.lib.mlir import ir
 import jax.numpy as jnp
 
 
@@ -83,13 +85,60 @@ class CheckpointNameTest(jtu.JaxTestCase):
         jnp.ones(4, jnp.float32))
     self.assertEqual(named, ["stablehlo.reduce_precision"])
 
-  def test_a_name_on_one_result_of_a_variadic_op_tags_nothing(self):
-    # sort's two results share one instruction: naming its op would name the
-    # unnamed sibling's buffer too.
+  def result_names(self, f, *args):
+    """Each op of the lowered module naming its results apart
+    (`RESULT_NAMES`), by its name, with that list."""
+    module = jax.jit(f).lower(*args).compiler_ir("stablehlo")
+    found = []
+
+    def walk(operation):
+      if "mhlo.frontend_attributes" in operation.attributes:
+        attributes = ir.DictAttr(operation.attributes["mhlo.frontend_attributes"])
+        if "checkpoint_result_names" in attributes:
+          found.append((operation.name, json.loads(
+              ir.StringAttr(attributes["checkpoint_result_names"]).value)))
+      for region in operation.regions:
+        for block in region.blocks:
+          for inner in block.operations:
+            walk(inner.operation)
+
+    walk(module.operation)
+    return found
+
+  def test_a_name_on_one_result_of_a_variadic_op_names_that_result_alone(self):
+    # sort's two results share one instruction: its own name would name the
+    # unnamed sibling's buffer too, so the result is named by its index.
     def f(keys, values):
       _, sorted_values = lax.sort((keys, values), num_keys=1)
       return checkpoint_name(sorted_values, "values")
-    self.assertEqual(self.named_ops(f, jnp.arange(8.0), jnp.arange(8.0)), [])
+    args = jnp.arange(8.0), jnp.arange(8.0)
+    self.assertEqual(self.named_ops(f, *args), [])
+    self.assertEqual(self.result_names(f, *args),
+                     [("stablehlo.sort", [[], ["values"]])])
+
+  def test_a_result_name_holding_a_comma_is_one_name(self):
+    def f(keys, values):
+      _, sorted_values = lax.sort((keys, values), num_keys=1)
+      return checkpoint_name(sorted_values, "q,k")
+    self.assertEqual(self.result_names(f, jnp.arange(8.0), jnp.arange(8.0)),
+                     [("stablehlo.sort", [[], ["q,k"]])])
+
+  def test_a_name_on_one_of_two_calls_of_one_body_names_that_call_alone(self):
+    # Two calls of one jaxpr share a lowered body; XLA inlines each into a
+    # buffer of its own. A name on one call's result names its own copy of the
+    # body, and the compiled program's buffers: one named, its sibling call's
+    # and its sibling result's not.
+    inner = jax.jit(lambda x: (jnp.tanh(x), jnp.sin(x)))
+    def f(x, y):
+      kept, dropped = inner(x)
+      other, _ = inner(y)
+      return checkpoint_name(kept, "kept") + dropped + other
+    args = jnp.ones(4), jnp.full(4, 2.0)
+    self.assertEqual(self.named_ops(f, *args), ["stablehlo.tanh"])
+    hlo = jax.jit(f).lower(*args).compile().as_text()
+    tanhs = [line for line in hlo.splitlines() if " tanh(" in line]
+    self.assertLen(tanhs, 2)
+    self.assertEqual(sum('checkpoint_name="kept"' in line for line in tanhs), 1)
 
 
 if __name__ == "__main__":

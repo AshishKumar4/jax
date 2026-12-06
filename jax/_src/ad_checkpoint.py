@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence, Iterable
 from functools import partial
+import json
 import logging
 from typing import Any
 import types
@@ -948,23 +949,71 @@ def _name_lowering(ctx, x, *, name):
   # through each reshape in turn. This is approximate: a reshape XLA copies
   # keeps its own name and its operand's buffer is named beside it, though the
   # two are allocations of their own. A producer of several results (a
-  # custom call's, a variadic sort's) is not named, since XLA reads one
-  # instruction's attribute for each of its results' buffers. A sharding
+  # custom call's, a variadic sort's) names the one result by its index
+  # (`RESULT_NAMES`), since XLA reads one instruction's attribute for each of
+  # its results' buffers, its own `checkpoint_name` naming them all. A nested
+  # call's result is the callee's returned value, whose producer is named:
+  # XLA inlines the call, its own attributes gone with it (a kernel launched
+  # in a jit of its own, its outputs read unnamed at no remat). A sharding
   # constraint is no defining op: XLA replaces it and keeps only its sharding,
-  # so its operand's producer carries the names (`mlir._get_owner`). A
-  # reduce-precision to the value's own exponent and mantissa (the anchor
-  # `_insert_reduce_precision` puts on a residual) rounds nothing, and XLA's
-  # simplifier removes it once it is fused, taking its attributes with it: on
-  # sm90 a scan's named tanh fused into the dynamic-update-slice writing its
-  # stack was read unnamed. Its operand's producer is named too.
+  # so its operand's producer carries the names. A reduce-precision to the
+  # value's own exponent and mantissa (the anchor `_insert_reduce_precision`
+  # puts on a residual) rounds nothing, and XLA's simplifier removes it once
+  # it is fused, taking its attributes with it: on sm90 a scan's named tanh
+  # fused into the dynamic-update-slice writing its stack was read unnamed.
+  # Its operand's producer is named too.
   aval, = ctx.avals_in
-  op = _defining(x)
-  while op is not None and _one_array(op):
-    _named(op, name)
-    if not _holds_operand(op, aval.dtype):
+  op, index = _defining_result(x)
+  while op is not None:
+    if op.name == "func.call":
+      op, index = _defining_result(_returned(ctx, op, index))
+    elif _one_array(op):
+      _named(op, name)
+      if not _holds_operand(op, aval.dtype):
+        break
+      op, index = _defining_result(op.operands[0])
+    else:
+      _named_result(op, index, name)
       break
-    op = _defining(op.operands[0])
   return [x]
+
+RESULT_NAMES = "checkpoint_result_names"
+"""The frontend attribute naming each result of an op of several results by
+its own checkpoint names: a JSON list by result index, as ``output_dims`` lists
+a custom call's results, each entry the list of that result's names."""
+
+def _defining_result(value):
+  """The operation defining ``value`` and which of its results it is, through
+  any sharding constraint on it; ``(None, 0)`` for no value, or a block's
+  argument (a parameter, a loop's carry), which no operation defines."""
+  while value is not None and not isinstance(value, ir.BlockArgument):
+    owner = value.owner
+    op = owner.operation if isinstance(owner, ir.OpView) else owner
+    if op.name != "sdy.sharding_constraint":
+      return op, ir.OpResult(value).result_number
+    value = op.operands[0]
+  return None, 0
+
+def _returned(ctx, call, index):
+  """The value ``call``'s own copy of the function it calls returns as its
+  result ``index``; None where the module holds no body of it. A lowered body
+  is shared by every call of the same jaxpr (`mlir.lower_jaxpr_to_fun`'s
+  cache), each call inlined by XLA into a buffer of its own: naming the
+  shared body would name every call's. So ``call`` is pointed at a copy of the
+  body of its own, which the name then marks alone."""
+  table = ctx.module_context.symbol_table
+  try:
+    function = table[ir.FlatSymbolRefAttr(call.attributes["callee"]).value]
+  except KeyError:
+    return None
+  if not len(function.regions[0].blocks):
+    return None
+  own = function.operation.clone(ir.InsertionPoint(function))
+  name = table.insert(own)
+  own.attributes["sym_visibility"] = ir.StringAttr.get("private")
+  call.attributes["callee"] = ir.FlatSymbolRefAttr.get(ir.StringAttr(name).value)
+  operations = own.regions[0].blocks[0].operations
+  return operations[len(operations) - 1].operands[index]
 
 def _holds_operand(op, dtype):
   """Whether ``op``, of a value of ``dtype``, holds its operand's values
@@ -980,13 +1029,6 @@ def _holds_operand(op, dtype):
           and ir.IntegerAttr(op.attributes["mantissa_bits"]).value
           >= finfo.nmant)
 
-def _defining(value):
-  """The operation defining ``value``, through any sharding constraint on it
-  (`mlir._get_owner`); None for a block's argument (a parameter, a loop's
-  carry), which no operation defines."""
-  op = mlir._get_owner(value)
-  return op if isinstance(op, ir.Operation) else None
-
 def _one_array(op):
   """Whether ``op`` makes one result, an array: its buffer is that result's."""
   return len(op.results) == 1 and not isinstance(op.results[0].type, ir.TupleType)
@@ -1001,6 +1043,21 @@ def _named(op, name):
   if name in names:
     return
   attributes["checkpoint_name"] = ir.StringAttr.get(",".join((*names, name)))
+  op.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(attributes)
+
+def _named_result(op, index, name):
+  """``op``, of several results, with ``name`` among its result ``index``'s
+  names (`RESULT_NAMES`), once."""
+  attributes = (
+      {a.name: a.attr for a in ir.DictAttr(op.attributes["mhlo.frontend_attributes"])}
+      if "mhlo.frontend_attributes" in op.attributes else {})
+  held = attributes.get(RESULT_NAMES)
+  listed = (json.loads(ir.StringAttr(held).value) if held
+            else [[] for _ in op.results])
+  if name in listed[index]:
+    return
+  listed[index].append(name)
+  attributes[RESULT_NAMES] = ir.StringAttr.get(json.dumps(listed))
   op.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(attributes)
 
 # Lowered in its caller's function, not a cached one of its own, where its
