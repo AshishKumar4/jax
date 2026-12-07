@@ -3683,7 +3683,7 @@ class FragmentedArray:
           else:
             raise NotImplementedError(self.mlir_dtype)
         case "max":
-          default_acc_ilp = 4
+          default_acc_ilp = 8
           if isinstance(self.mlir_dtype, ir.F32Type):
             op = self._lift_fast_instr("max.NaN.f32")
             if utils.get_arch().major == 10:
@@ -3703,7 +3703,7 @@ class FragmentedArray:
             raise NotImplementedError(self.mlir_dtype)
           splat_op = lambda x: x
         case "min":
-          default_acc_ilp = 4
+          default_acc_ilp = 8
           if isinstance(self.mlir_dtype, ir.F32Type):
             op = self._lift_fast_instr("min.NaN.f32")
             if utils.get_arch().major == 10:
@@ -3826,8 +3826,14 @@ class FragmentedArray:
         src_idx = tuple(o + r for o, r in zip(out_idx, red_idx))
         slot = i % num_parts
         part_regs[slot] = apply_op(part_regs[slot], self.registers[src_idx])
-      out_reg = functools.reduce(apply_op, part_regs)
-      assert out_reg is not None
+      regs = [r for r in part_regs if r is not None]
+      assert regs
+      while len(regs) > 1:
+        regs = [
+            op(regs[i], regs[i + 1]) if i + 1 < len(regs) else regs[i]
+            for i in range(0, len(regs), 2)
+        ]
+      out_reg = regs[0]
       # Reduce within the vector dimension, if necessary.
       if reduced_dims[layout.vector_dim]:
         [vec_len] = ir.VectorType(out_reg.type).shape

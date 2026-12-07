@@ -43,6 +43,7 @@ from jax.experimental.mosaic.gpu import launch_context
 from jax.experimental.mosaic.gpu import layouts
 from jax.experimental.mosaic.gpu import tcgen05
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
+import numpy as np
 
 try:
   import hypothesis as hp
@@ -3680,6 +3681,66 @@ class DialectLoweringTest(MosaicGpuTest):
           k_encoding = (idesc >> 29) & 1
         instr_ks.append({0: 32, 1: 64}[k_encoding])
     self.assertEqual(instr_ks, [64] * (k // 64))
+
+  def _wgmma_f32_reduction_depths(
+      self, op: str, *, acc_ilp: int | None = None
+  ) -> list[int]:
+    layout = mgpu.WGMMA_LAYOUT
+    f32 = ir.F32Type.get()
+    reg_ty = ir.VectorType.get((layout.vector_length,), f32)
+    reg_shape = layout.registers_shape((64, 128))
+    with self.kernel():
+      regs = np.empty(reg_shape, dtype=object)
+      for idx in np.ndindex(reg_shape):
+        regs[idx] = undefs(reg_ty)
+      arr = mgpu.FragmentedArray(
+          _registers=regs, _layout=layout, _is_signed=None
+      )
+      reduced = arr.reduce(op, axis=1, acc_ilp=acc_ilp)
+    self.assertTrue(self.module.operation.verify())
+
+    def is_reduction_op(op_view: ir.OpView) -> bool:
+      if op == "add":
+        return isinstance(op_view, arith.AddFOp)
+      if op == "prod":
+        return isinstance(op_view, arith.MulFOp)
+      if op in ("max", "min"):
+        return (
+            isinstance(op_view, llvm.InlineAsmOp)
+            and f"{op}.NaN.f32" in op_view.asm_string.value
+        )
+      raise ValueError(op)
+
+    memo: dict[ir.Value, int] = {}
+
+    def depth(val: ir.Value) -> int:
+      if val in memo:
+        return memo[val]
+      if not isinstance(val, ir.OpResult):
+        memo[val] = 0
+        return 0
+      op_view = val.owner.opview
+      best = max((depth(operand) for operand in op_view.operands), default=0)
+      memo[val] = best + (1 if is_reduction_op(op_view) else 0)
+      return memo[val]
+
+    return [depth(reg) for reg in reduced.registers.flat]
+
+  @parameterized.parameters("add", "max", "min", "prod")
+  def test_default_acc_ilp_breaks_reduction_chain(self, op):
+    # On WGMMA (64, 128) f32 (vec_len=2, num_reductions=2), default_acc_ilp=8
+    # splits the 16 per-row vector registers into 2 partial accumulators:
+    # 7 (partial) + 1 (merge) + 1 (vector extract) + 2 (warp shuffles) = 11.
+    self.assertEqual(self._wgmma_f32_reduction_depths(op), [11, 11])
+
+  @parameterized.parameters("add", "max", "min", "prod")
+  def test_partial_reduction_merges_pairwise(self, op):
+    # With acc_ilp=32 (num_parts=8), each bucket reduces 2 registers (depth 1)
+    # and pairwise merging takes log2(8)=3 levels instead of a 7-step linear
+    # chain: 1 (partial) + 3 (pairwise merge) + 1 (vector extract) + 2 (shfl).
+    self.assertEqual(
+        self._wgmma_f32_reduction_depths(op, acc_ilp=32), [7, 7]
+    )
 
 
 if hp is not None:
