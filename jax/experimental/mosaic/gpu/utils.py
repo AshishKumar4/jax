@@ -1783,9 +1783,14 @@ class CtaBarrierRef:
     i32 = ir.IntegerType.get_signless(32)
     return arith.addi(c(self.base_id, i32), self.offset)
 
+  # A named barrier is met from the code of roles apart (a producer's arrival
+  # against a consumer's wait, two consumers' turns, each from a branch of its
+  # own), which PTX's aligned forms (`bar.arrive`, `bar.sync`: every thread of
+  # the CTA executing the same barrier instruction) leave undefined: its
+  # non-aligned forms, which PTX states for that producer/consumer use.
   def arrive(self, *, predicate: ir.Value | None = None) -> None:
     inline_ptx(
-        f"bar.arrive $0, {self.arrival_count};",
+        f"barrier.arrive $0, {self.arrival_count};",
         self.get_barrier_id(),
         predicate=predicate,
         convergent=True,
@@ -1793,7 +1798,7 @@ class CtaBarrierRef:
 
   def arrive_and_wait(self) -> None:
     inline_ptx(
-        f"bar.sync $0, {self.arrival_count};",
+        f"barrier.sync $0, {self.arrival_count};",
         self.get_barrier_id(),
         convergent=True,
     )

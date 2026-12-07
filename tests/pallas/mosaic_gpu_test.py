@@ -211,6 +211,43 @@ class CtaBarrierLoweringTest(jtu.JaxTestCase):
       ):
         jax.jit(kernel).trace().lower(lowering_platforms=("cuda",))
 
+  def test_roles_meet_at_a_cta_barrier_in_its_non_aligned_forms(self):
+    # Warpgroups reach a named barrier from branches of their own, one waiting
+    # where the other arrives: PTX leaves its aligned forms undefined there
+    # (`bar.sync`, `bar.arrive`: every thread of the CTA at the same barrier
+    # instruction), so it lowers to `barrier.sync` and `barrier.arrive`.
+    @_kernel(
+        out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
+        num_threads=2,
+        thread_name="wg",
+        scratch_types=[plgpu.CtaBarrier(num_arrivals=2)],
+    )
+    def kernel(o_ref, barrier):
+      wg = lax.axis_index("wg")
+      pl.when(wg == 0)(lambda: plgpu.barrier_arrive_and_wait(barrier))
+      pl.when(wg == 1)(lambda: plgpu.barrier_arrive(barrier))
+
+      @pl.when(wg == 0)
+      def _():
+        o_ref[...] = jnp.ones_like(o_ref)
+
+    device = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA H100 80GB HBM3", platform="gpu", num_cores=132,
+        compute_capability="9.0",
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    # Lowered afresh: a lowering read back from the cache emits no PTX here.
+    with mock.patch.object(
+        mgpu.utils, "inline_ptx", wraps=mgpu.utils.inline_ptx
+    ) as ptx, jax.sharding.use_abstract_mesh(mesh), (
+        config.jax_pallas_lowering_cache_dir(None)
+    ):
+      jax.jit(kernel).trace().lower(lowering_platforms=("cuda",))
+    forms = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive")
+    emitted = [call.args[0].split()[0] for call in ptx.call_args_list
+               if call.args[0].split()[0] in forms]
+    self.assertCountEqual(emitted, ["barrier.sync", "barrier.arrive"])
+
 
 class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
   """CPU-runnable: a copy's own opt-out of the warpgroup barrier inserted before

@@ -118,7 +118,7 @@ class GpuPallasInterpretCtaBarrierTest(jtu.JaxTestCase):
     )
 
   def test_a_wait_apart_from_its_arrival_is_refused(self):
-    """A named barrier arrives and waits in one instruction (`bar.sync`): a
+    """A named barrier arrives and waits in one instruction (`barrier.sync`): a
     wait alone has nothing to lower to."""
 
     @functools.partial(

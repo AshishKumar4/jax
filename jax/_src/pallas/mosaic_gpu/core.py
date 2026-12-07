@@ -1799,7 +1799,7 @@ class Barrier:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CtaBarrier:
-  """Describes a named CTA barrier reference (`bar.arrive` and `bar.sync`).
+  """Describes a named CTA barrier reference (`barrier.arrive`, `barrier.sync`).
 
   A hardware barrier of the thread block, numbered past the ones Mosaic GPU
   reserves for the block and its warpgroups (`mgpu.CtaBarrier`): arriving does
