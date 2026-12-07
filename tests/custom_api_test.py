@@ -42,6 +42,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import hijax
 from jax._src import jaxpr_util
+from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import custom_derivatives
 from jax._src.lax import eval_jaxpr
@@ -2110,6 +2111,49 @@ class CustomVJPTest(jtu.JaxTestCase):
     g = jax.custom_vjp(f)
     self.assertIsInstance(g, jax.custom_vjp)
     self.assertIs(g.fun, f)
+
+  def test_staged_pullback_survives_a_raising_retrace(self):
+    # A staged custom_vjp_call differentiated at one pattern of nonzero
+    # tangents, its pullback kept, then at another pattern whose fwd rule's
+    # retrace raises: the kept pullback still transposes (its bwd's out_trees
+    # what they were, not emptied by the failed retrace). A retrace that
+    # raises after writing a store is test_stores_retraced_rolls_back_exactly.
+    raising = [False]
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      if raising[0]:
+        raise RuntimeError("fwd refused")
+      return x * y, (x, y)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged = lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0]
+    _, f_vjp = api.vjp(staged, 3., 4.)
+    raising[0] = True
+    with self.assertRaisesRegex(RuntimeError, "fwd refused"):
+      api.vjp(lambda x: staged(x, 4.), 3.)
+    raising[0] = False
+    self.assertAllClose(f_vjp(1.), (4., 3.))
+
+  def test_stores_retraced_rolls_back_exactly(self):
+    # A raising retrace returns every store to what it held before it: an
+    # occupied one to its value, an empty one to empty, whatever the retrace
+    # wrote to either.
+    occupied, empty = lu.Store(), lu.Store()
+    occupied.store("before")
+    with self.assertRaisesRegex(RuntimeError, "retrace refused"):
+      with pe._stores_retraced([occupied, None, empty]):
+        occupied.store("retraced")
+        empty.store("retraced")
+        raise RuntimeError("retrace refused")
+    self.assertEqual(occupied.val, "before")
+    self.assertFalse(empty)
 
   def test_invariance(self):
     @jax.custom_vjp

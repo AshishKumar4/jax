@@ -1954,13 +1954,13 @@ class DynamicJaxprTrace(core.Trace):
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
     @_memoize
     def fwd_jaxpr_from_zeros(*zeros):
-      for store in fwd.stores: store and store.reset()
-      fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
-      jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
-      for c in consts:
-        if isinstance(c, DynamicJaxprTracer) and c._trace is self:
-          raise _custom_vjp_closure_error(fun.debug_info.func_name, c)
-      return jaxpr, consts
+      with _stores_retraced(fwd.stores):
+        fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
+        jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
+        for c in consts:
+          if isinstance(c, DynamicJaxprTracer) and c._trace is self:
+            raise _custom_vjp_closure_error(fun.debug_info.func_name, c)
+        return jaxpr, consts
 
     def out_trees_():
       out_tree, res_tree, input_fwds = out_trees()
@@ -2001,6 +2001,31 @@ def _memoize(fn):
         out = cells[args] = fn(*args)
     return out
   return memoized
+
+@contextlib.contextmanager
+def _stores_retraced(stores):
+  """Empties `stores` for a staged custom rule's retrace at another pattern of
+  zeros, and returns each to what it held before if the retrace raises (one
+  empty before emptied again, whatever the failed retrace wrote to it): the
+  equation's thunks memoized at an earlier pattern never trace again, so a
+  pullback or a bwd rule kept from that pattern (its `out_trees`) would read
+  an empty store."""
+  stores = [store for store in stores if store is not None]
+  held = []
+  for store in stores:
+    try:
+      held.append((store, store.val))
+    except lu.StoreException:
+      pass
+    store.reset()
+  try:
+    yield
+  except BaseException:
+    for store in stores:
+      store.reset()
+    for store, val in held:
+      store.store(val)
+    raise
 
 def _custom_vjp_closure_error(name, tracer):
   return core.escaped_tracer_error(tracer, (
