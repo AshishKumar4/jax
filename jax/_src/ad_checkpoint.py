@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence, Iterable
 from functools import partial
+import json
 import logging
 from typing import Any
 import types
@@ -948,23 +949,119 @@ def _name_lowering(ctx, x, *, name):
   # through each reshape in turn. This is approximate: a reshape XLA copies
   # keeps its own name and its operand's buffer is named beside it, though the
   # two are allocations of their own. A producer of several results (a
-  # custom call's, a variadic sort's) is not named, since XLA reads one
-  # instruction's attribute for each of its results' buffers. A sharding
+  # custom call's, a variadic sort's) names the one result by its index
+  # (`RESULT_NAMES`), since XLA reads one instruction's attribute for each of
+  # its results' buffers, its own `checkpoint_name` naming them all. A nested
+  # call's result is the callee's returned value, whose producer is named:
+  # XLA inlines the call, its own attributes gone with it (a kernel launched
+  # in a jit of its own, its outputs read unnamed at no remat). A sharding
   # constraint is no defining op: XLA replaces it and keeps only its sharding,
-  # so its operand's producer carries the names (`mlir._get_owner`). A
-  # reduce-precision to the value's own exponent and mantissa (the anchor
-  # `_insert_reduce_precision` puts on a residual) rounds nothing, and XLA's
-  # simplifier removes it once it is fused, taking its attributes with it: on
-  # sm90 a scan's named tanh fused into the dynamic-update-slice writing its
-  # stack was read unnamed. Its operand's producer is named too.
+  # so its operand's producer carries the names. A reduce-precision to the
+  # value's own exponent and mantissa (the anchor `_insert_reduce_precision`
+  # puts on a residual) rounds nothing, and XLA's simplifier removes it once
+  # it is fused, taking its attributes with it: on sm90 a scan's named tanh
+  # fused into the dynamic-update-slice writing its stack was read unnamed.
+  # Its operand's producer is named too.
   aval, = ctx.avals_in
-  op = _defining(x)
-  while op is not None and _one_array(op):
-    _named(op, name)
-    if not _holds_operand(op, aval.dtype):
+  op, index = _defining_result(x)
+  while op is not None:
+    if op.name == "func.call":
+      op, index = _defining_result(_returned(ctx, op, index))
+    elif _one_array(op):
+      _named(op, name)
+      if not _holds_operand(op, aval.dtype):
+        break
+      op, index = _defining_result(op.operands[0])
+    else:
+      _named_result(op, index, name)
       break
-    op = _defining(op.operands[0])
   return [x]
+
+RESULT_NAMES = "checkpoint_result_names"
+"""The frontend attribute naming each result of an op of several results by
+its own checkpoint names: a JSON list by result index, as ``output_dims`` lists
+a custom call's results, each entry the list of that result's names."""
+
+def _defining_result(value):
+  """The operation defining ``value`` and which of its results it is, through
+  any sharding constraint on it; ``(None, 0)`` for no value, or a block's
+  argument (a parameter, a loop's carry), which no operation defines."""
+  value = None if value is None else _unconstrained(value)
+  if value is None or isinstance(value, ir.BlockArgument):
+    return None, 0
+  owner = value.owner
+  op = owner.operation if isinstance(owner, ir.OpView) else owner
+  return op, ir.OpResult(value).result_number
+
+def _unconstrained(value):
+  """``value`` through any sharding constraint on it: XLA replaces one and
+  keeps only its sharding, so the value it constrains holds the buffer."""
+  while not isinstance(value, ir.BlockArgument):
+    owner = value.owner
+    op = owner.operation if isinstance(owner, ir.OpView) else owner
+    if op.name != "sdy.sharding_constraint":
+      return value
+    value = op.operands[0]
+  return value
+
+_OWN_BODIES = "checkpoint_name: calls' own bodies"
+"""The key under which a module's lowering holds the names of the bodies a
+call was pointed at as its own (`_returned`), in its
+`cached_primitive_lowerings`."""
+
+def _returned(ctx, call, index):
+  """The value ``call``'s result ``index`` is made of: where its callee returns
+  one of its arguments as it is, the call's operand there, followed with no
+  body copied; else the value ``call``'s own copy of its callee returns, None
+  where the module holds no body of it. A lowered body is shared by every call
+  of the same jaxpr (`mlir.lower_jaxpr_to_fun`'s cache), each call inlined by
+  XLA into a buffer of its own: naming the shared body would name every
+  call's. So ``call`` is pointed at a copy of the body of its own, made once a
+  call, which its every name then marks alone, its sibling calls left on the
+  shared one."""
+  table = ctx.module_context.symbol_table
+  callee = ir.FlatSymbolRefAttr(call.attributes["callee"]).value
+  try:
+    function = table[callee]
+  except KeyError:
+    return None
+  if not len(function.regions[0].blocks):
+    return None
+  returned = _unconstrained(_terminator(function).operands[index])
+  if isinstance(returned, ir.BlockArgument):
+    return call.operands[ir.BlockArgument(returned).arg_number]
+  own = ctx.module_context.cached_primitive_lowerings.setdefault(
+      _OWN_BODIES, set())
+  if callee not in own:
+    function = function.operation.clone(ir.InsertionPoint(function))
+    callee = ir.StringAttr(table.insert(function)).value
+    function.attributes["sym_visibility"] = ir.StringAttr.get("private")
+    call.attributes["callee"] = ir.FlatSymbolRefAttr.get(callee)
+    own.add(callee)
+    # The copy calls what the body it copies calls: a callee one of them owned
+    # is shared now, so it is no call's own until one is pointed at a copy.
+    own.difference_update(_callees(function))
+  return _terminator(function).operands[index]
+
+def _callees(function):
+  """The functions ``function``'s body calls, by name, at any depth."""
+  found = set()
+
+  def walk(operation):
+    for region in operation.regions:
+      for block in region.blocks:
+        for inner in block.operations:
+          if inner.operation.name == "func.call":
+            found.add(ir.FlatSymbolRefAttr(inner.attributes["callee"]).value)
+          walk(inner.operation)
+
+  walk(function)
+  return found
+
+def _terminator(function):
+  """The operation ending ``function``'s body: its return."""
+  operations = function.regions[0].blocks[0].operations
+  return operations[len(operations) - 1]
 
 def _holds_operand(op, dtype):
   """Whether ``op``, of a value of ``dtype``, holds its operand's values
@@ -980,13 +1077,6 @@ def _holds_operand(op, dtype):
           and ir.IntegerAttr(op.attributes["mantissa_bits"]).value
           >= finfo.nmant)
 
-def _defining(value):
-  """The operation defining ``value``, through any sharding constraint on it
-  (`mlir._get_owner`); None for a block's argument (a parameter, a loop's
-  carry), which no operation defines."""
-  op = mlir._get_owner(value)
-  return op if isinstance(op, ir.Operation) else None
-
 def _one_array(op):
   """Whether ``op`` makes one result, an array: its buffer is that result's."""
   return len(op.results) == 1 and not isinstance(op.results[0].type, ir.TupleType)
@@ -1001,6 +1091,21 @@ def _named(op, name):
   if name in names:
     return
   attributes["checkpoint_name"] = ir.StringAttr.get(",".join((*names, name)))
+  op.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(attributes)
+
+def _named_result(op, index, name):
+  """``op``, of several results, with ``name`` among its result ``index``'s
+  names (`RESULT_NAMES`), once."""
+  attributes = (
+      {a.name: a.attr for a in ir.DictAttr(op.attributes["mhlo.frontend_attributes"])}
+      if "mhlo.frontend_attributes" in op.attributes else {})
+  held = attributes.get(RESULT_NAMES)
+  listed = (json.loads(ir.StringAttr(held).value) if held
+            else [[] for _ in op.results])
+  if name in listed[index]:
+    return
+  listed[index].append(name)
+  attributes[RESULT_NAMES] = ir.StringAttr.get(json.dumps(listed))
   op.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(attributes)
 
 # Lowered in its caller's function, not a cached one of its own, where its
