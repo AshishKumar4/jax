@@ -54,7 +54,6 @@ from jax._src.state import discharge
 from jax._src.state import indexing
 from jax._src.state import primitives as state_primitives
 from jax.experimental.mosaic import gpu as mgpu
-from jax.experimental.mosaic.gpu import dialect_lowering as mgpu_dialect_lowering
 from jax.experimental.mosaic.gpu import layouts as mgpu_layouts
 from jax.experimental.mosaic.gpu.mma import M_WARPS_ATTRIBUTE as MMA_M_WARPS_ATTRIBUTE
 from jax.experimental.mosaic.gpu import tcgen05
@@ -966,17 +965,6 @@ def _copy_gmem_to_smem_pp_eqn(
 jax_core.pp_eqn_rules[copy_gmem_to_smem_p] = _copy_gmem_to_smem_pp_eqn
 
 
-def _opted_out(load: Any, unsafe_no_auto_barrier: bool) -> None:
-  """Under Warpgroup semantics, a copy whose caller opts out of the warpgroup
-  barrier before it marks its async load so the dialect lowering inserts none
-  (`dialect_lowering.UNSAFE_NO_AUTO_BARRIER`), as Lane lowering skips its
-  own."""
-  if unsafe_no_auto_barrier:
-    getattr(load, "operation", load).attributes[
-        mgpu_dialect_lowering.UNSAFE_NO_AUTO_BARRIER
-    ] = ir.UnitAttr.get()
-
-
 @lowering.register_lowering_rule(
     copy_gmem_to_smem_p, mgpu.LoweringSemantics.Lane)
 @lowering.register_lowering_rule(
@@ -1300,7 +1288,7 @@ def _copy_gmem_to_smem_lowering(
         predicate=predicate,
         oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
     )
-    _opted_out(load, unsafe_no_auto_barrier)
+    lowering._opted_out(load, unsafe_no_auto_barrier)
     return ()
 
   match leader_tracked:
@@ -1345,7 +1333,7 @@ def _copy_gmem_to_smem_lowering(
         window_strides=[1] * len(window_lower_bounds),
         predicate=predicate,
     )
-    _opted_out(load, unsafe_no_auto_barrier)
+    lowering._opted_out(load, unsafe_no_auto_barrier)
     return ()
 
   load = mgpu.dialect.async_load(
@@ -1362,7 +1350,7 @@ def _copy_gmem_to_smem_lowering(
       oob_fill_mode=ir.IntegerAttr.get(i32, oob_mode.value),
       gmem_peer_id=copy_params.get("gmem_peer_id"),
   )
-  _opted_out(load, unsafe_no_auto_barrier)
+  lowering._opted_out(load, unsafe_no_auto_barrier)
   return ()
 
 def copy_gmem_to_smem(
@@ -4328,8 +4316,10 @@ store_p.multiple_results = True
 
 
 @store_p.def_effectful_abstract_eval
-def _store_abstract_eval(dst, val, *avals_flat, tree, optimized):
-  del optimized  # Unused.
+def _store_abstract_eval(
+    dst, val, *avals_flat, tree, optimized, unsafe_no_auto_barrier
+):
+  del optimized, unsafe_no_auto_barrier  # Unused.
   # `store` is `swap` without the result, so we can reuse its checks.
   _, effects = state_primitives._swap_abstract_eval(
       dst, val, *avals_flat, tree=tree
@@ -4342,18 +4332,37 @@ def _store_abstract_eval(dst, val, *avals_flat, tree, optimized):
 @lowering.register_lowering_rule(store_p, mgpu.LoweringSemantics.Warpgroup)
 @lowering.register_lowering_rule(store_p, *gpu_core.WGxWARP_SEMANTICS)
 def _store_lowering_rule(
-    ctx: lowering.LoweringRuleContext, dst, value, *leaves, tree, optimized
+    ctx: lowering.LoweringRuleContext,
+    dst,
+    value,
+    *leaves,
+    tree,
+    optimized,
+    unsafe_no_auto_barrier,
 ):
   if ctx.module_ctx.lowering_semantics == mgpu.LoweringSemantics.Warpgroup:
     rule = lowering._swap_lowering_rule_wg
   else:
     rule = lowering._swap_lowering_rule
   return rule(
-      ctx, dst, value, *leaves, tree=tree, optimized=optimized, return_old=False
+      ctx,
+      dst,
+      value,
+      *leaves,
+      tree=tree,
+      optimized=optimized,
+      return_old=False,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
 
 
-def store(dst: _Ref, value: jax.Array, *, optimized: bool = True) -> None:
+def store(
+    dst: _Ref,
+    value: jax.Array,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Stores an array to a reference in SMEM or GMEM.
 
   Currently, only unoptimized stores to GMEM are supported.
@@ -4363,6 +4372,10 @@ def store(dst: _Ref, value: jax.Array, *, optimized: bool = True) -> None:
     value: The array to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``CompilerParams``'s
+      ``unsafe_no_auto_barriers`` for this store alone): the caller orders
+      every access of ``dst`` around it.
   """
   dst, dst_transforms = state_primitives.get_ref_and_transforms(
       dst, None, "store"
@@ -4376,6 +4389,7 @@ def store(dst: _Ref, value: jax.Array, *, optimized: bool = True) -> None:
       *flat_dst_transforms,
       tree=dst_transforms_treedef,
       optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
 
 
@@ -5464,8 +5478,10 @@ atomic_store_p.multiple_results = True
 
 
 @atomic_store_p.def_effectful_abstract_eval
-def _atomic_store_abstract_eval(*avals_flat, args_tree, atomic_type, optimized):
-  del atomic_type, optimized
+def _atomic_store_abstract_eval(
+    *avals_flat, args_tree, atomic_type, optimized, unsafe_no_auto_barrier
+):
+  del atomic_type, optimized, unsafe_no_auto_barrier
   ref, transforms, val = args_tree.unflatten(avals_flat)
   if transforms is not None:
     ref = pallas_core.TransformedRef(ref, transforms)
@@ -5484,9 +5500,14 @@ def _atomic_store_abstract_eval(*avals_flat, args_tree, atomic_type, optimized):
 
 @discharge.register_discharge_rule(atomic_store_p)
 def _atomic_store_discharge_rule(
-    ctx, *args_flat, args_tree, atomic_type: AtomicOpType, optimized: bool
+    ctx,
+    *args_flat,
+    args_tree,
+    atomic_type: AtomicOpType,
+    optimized: bool,
+    unsafe_no_auto_barrier: bool,
 ):
-  del optimized
+  del optimized, unsafe_no_auto_barrier
   ref, transforms, val, mask = args_tree.unflatten(args_flat)
   *prev_transforms, idx = transforms
   ref = discharge.transform_array(ref, prev_transforms)
@@ -5537,6 +5558,7 @@ def _atomic_store(
     *,
     atomic_type: AtomicOpType,
     optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
 ):
   x_ref, transforms = state_primitives.get_ref_and_transforms(
       x_ref_or_view, None, "atomic_store"
@@ -5547,6 +5569,7 @@ def _atomic_store(
       args_tree=args_tree,
       atomic_type=atomic_type,
       optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
   )
 
 
@@ -5559,6 +5582,7 @@ def _atomic_store_lowering_rule_wg(
     args_tree,
     atomic_type: AtomicOpType,
     optimized: bool,
+    unsafe_no_auto_barrier: bool,
 ):
   ref, transforms, value = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, value_aval = args_tree.unflatten(ctx.avals_in)
@@ -5573,11 +5597,14 @@ def _atomic_store_lowering_rule_wg(
         f"Unsupported transforms for atomic_store: {remaining_transforms}"
     )
 
-  mgpu.dialect.vector_store(
-      value,
-      ref,
-      optimized=optimized,
-      atomic_type=_atomic_op_type_to_int(atomic_type),
+  lowering._opted_out(
+      mgpu.dialect.vector_store(
+          value,
+          ref,
+          optimized=optimized,
+          atomic_type=_atomic_op_type_to_int(atomic_type),
+      ),
+      unsafe_no_auto_barrier,
   )
   return ()
 
@@ -5589,7 +5616,9 @@ def _atomic_store_lowering_rule(
     args_tree,
     atomic_type: AtomicOpType,
     optimized: bool,
+    unsafe_no_auto_barrier: bool,
 ):
+  del unsafe_no_auto_barrier  # Lane lowering puts no barrier around it.
   ref, transforms, value = args_tree.unflatten(args_flat)
   ref_aval, transforms_avals, value_aval = args_tree.unflatten(ctx.avals_in)
   value = lowering._ensure_fa(value, value_aval.dtype)
@@ -5627,7 +5656,13 @@ def _atomic_store_lowering_rule(
   return ()
 
 
-def atomic_add(ref: _Ref, val, *, optimized: bool = True) -> None:
+def atomic_add(
+    ref: _Ref,
+    val,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Performs an atomic store-add of the value to the reference.
 
   Note that atomicity is only guaranteed on the element-level
@@ -5639,11 +5674,26 @@ def atomic_add(ref: _Ref, val, *, optimized: bool = True) -> None:
     val: The value to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``store``'s): the caller orders
+      every access of ``ref`` around it.
   """
-  _atomic_store(ref, val, atomic_type=AtomicOpType.ADD, optimized=optimized)
+  _atomic_store(
+      ref,
+      val,
+      atomic_type=AtomicOpType.ADD,
+      optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+  )
 
 
-def atomic_max(ref: _Ref, val, *, optimized: bool = True) -> None:
+def atomic_max(
+    ref: _Ref,
+    val,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Performs an atomic store-max of the value to the reference.
 
   Note that atomicity is only guaranteed on the element-level.
@@ -5653,11 +5703,26 @@ def atomic_max(ref: _Ref, val, *, optimized: bool = True) -> None:
     val: The value to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``store``'s): the caller orders
+      every access of ``ref`` around it.
   """
-  _atomic_store(ref, val, atomic_type=AtomicOpType.MAX, optimized=optimized)
+  _atomic_store(
+      ref,
+      val,
+      atomic_type=AtomicOpType.MAX,
+      optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+  )
 
 
-def atomic_min(ref: _Ref, val, *, optimized: bool = True) -> None:
+def atomic_min(
+    ref: _Ref,
+    val,
+    *,
+    optimized: bool = True,
+    unsafe_no_auto_barrier: bool = False,
+) -> None:
   """Performs an atomic store-min of the value to the reference.
 
   Note that atomicity is only guaranteed on the element-level.
@@ -5667,8 +5732,17 @@ def atomic_min(ref: _Ref, val, *, optimized: bool = True) -> None:
     val: The value to store.
     optimized: If True, a compilation error will be raised if no optimized
       implementation for the store is available.
+    unsafe_no_auto_barrier: If True, the warpgroup barriers auto barriers put
+      before and after the store are omitted (``store``'s): the caller orders
+      every access of ``ref`` around it.
   """
-  _atomic_store(ref, val, atomic_type=AtomicOpType.MIN, optimized=optimized)
+  _atomic_store(
+      ref,
+      val,
+      atomic_type=AtomicOpType.MIN,
+      optimized=optimized,
+      unsafe_no_auto_barrier=unsafe_no_auto_barrier,
+  )
 
 
 def atomic_and(ref: _Ref, val, *, optimized: bool = True) -> None:

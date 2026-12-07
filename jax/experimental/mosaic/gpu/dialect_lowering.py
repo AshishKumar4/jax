@@ -512,9 +512,11 @@ def _vector_store_op_lowering_rule(
     atomic = None
 
   [to_store_layout] = inference_utils.in_layouts(op)
+  # None where its caller orders its destination's accesses itself.
+  barriered = ctx.auto_barriers and UNSAFE_NO_AUTO_BARRIER not in op.attributes
   fragmented_array = _fragmented_array_from_ir(op.valueToStore, to_store_layout)
 
-  if ctx.auto_barriers:
+  if barriered:
     utils.warpgroup_barrier(collective=True)  # Make sure the reads have completed.
 
   ref = op.destination
@@ -546,7 +548,7 @@ def _vector_store_op_lowering_rule(
   else:
     raise ValueError(f"Unsupported memory space: {ref_type.memory_space}")
 
-  if ctx.auto_barriers:
+  if barriered:
     utils.warpgroup_barrier(collective=True)  # Make sure the writes have completed.
 
   return []
@@ -1368,10 +1370,10 @@ def _is_warpgroup_barrier(op: ir.Operation) -> bool:
 
 
 UNSAFE_NO_AUTO_BARRIER = "mosaic_gpu.unsafe_no_auto_barrier"
-"""An async load's unit attribute: its caller orders every read of its
-destination before it, so its lowering inserts no warpgroup barrier before it
-(Pallas's `copy_gmem_to_smem(unsafe_no_auto_barrier=True)`), every other
-copy's kept."""
+"""An async load's or a vector store's unit attribute: its caller orders every
+access of its destination around it, so its lowering inserts no warpgroup
+barrier for it (Pallas's `copy_gmem_to_smem(unsafe_no_auto_barrier=True)`,
+`store` and `atomic_add`'s), every other op's kept."""
 
 
 def _auto_barrier_for(ctx: LoweringContext, op: ir.OpView) -> bool:

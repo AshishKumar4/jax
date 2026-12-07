@@ -395,6 +395,75 @@ class CopyAutoBarrierLoweringTest(jtu.JaxTestCase):
     )
 
 
+class StoreAutoBarrierLoweringTest(jtu.JaxTestCase):
+  """CPU-runnable: a store's or an atomic add's own opt-out of the warpgroup
+  barriers auto barriers put before and after it (`unsafe_no_auto_barrier`),
+  by Pallas under Lane semantics and by the dialect lowering under Warpgroup
+  semantics, the kernel's other barriers kept."""
+
+  def _barriers(self, semantics, opted_out):
+    # The kernel's writes, in order: a store into shared memory and an atomic
+    # add into its output, each entry of `opted_out` whether that write opts
+    # out. Lane lowering's barriers are Pallas's, Warpgroup lowering's the
+    # dialect lowering's.
+    store_opted_out, add_opted_out = opted_out
+
+    @_kernel(
+        out_type=jax.ShapeDtypeStruct((256,), jnp.float32),
+        scratch_types=[plgpu.SMEM((256,), jnp.float32)],
+        compiler_params=plgpu.CompilerParams(lowering_semantics=semantics),
+    )
+    def kernel(x_ref, o_ref, scratch_ref):
+      value = plgpu.load(
+          x_ref,
+          layout=plgpu.Layout.WG_STRIDED((256,), vec_size=1),
+          optimized=False,
+      )
+      plgpu.store(
+          scratch_ref, value, unsafe_no_auto_barrier=store_opted_out
+      )
+      plgpu.atomic_add(
+          o_ref, value, optimized=False, unsafe_no_auto_barrier=add_opted_out
+      )
+
+    device = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA A100-SXM4-80GB", platform="gpu", num_cores=108,
+        compute_capability="8.0",
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    lane = semantics == plgpu.LoweringSemantics.Lane
+    barriers = mgpu if lane else mgpu.utils
+    with mock.patch.object(
+        barriers, "warpgroup_barrier", wraps=barriers.warpgroup_barrier
+    ) as barrier, jax.sharding.use_abstract_mesh(mesh):
+      jax.jit(kernel).trace(
+          jax.ShapeDtypeStruct((256,), jnp.float32)
+      ).lower(lowering_platforms=("cuda",))
+    return barrier.call_count
+
+  @parameterized.product(
+      semantics=(
+          plgpu.LoweringSemantics.Lane,
+          plgpu.LoweringSemantics.Warpgroup,
+      ),
+      opted_out=((True, False), (False, True), (True, True)),
+  )
+  def test_an_opted_out_write_drops_only_its_own_barriers(
+      self, semantics, opted_out
+  ):
+    # A store takes a barrier before it and one after it, and so does an
+    # atomic add under Warpgroup semantics; under Lane semantics an atomic add
+    # takes none. An opted-out write drops its own two, and every other
+    # barrier of the kernel stays.
+    own = (2, 0 if semantics == plgpu.LoweringSemantics.Lane else 2)
+    kept = self._barriers(semantics, (False, False))
+    self.assertGreaterEqual(kept, 2)
+    self.assertEqual(
+        self._barriers(semantics, opted_out),
+        kept - sum(count for count, out in zip(own, opted_out) if out),
+    )
+
+
 class PredicateReductionLoweringTest(jtu.JaxTestCase):
 
   @parameterized.product(

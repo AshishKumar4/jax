@@ -2138,6 +2138,7 @@ def _swap_lowering_rule(
     tree,
     optimized: bool = True,
     return_old: bool = True,
+    unsafe_no_auto_barrier: bool = False,
 ):
   if isinstance(x_ref, tcgen05.TMEMRef):
     raise RuntimeError(
@@ -2157,7 +2158,7 @@ def _swap_lowering_rule(
   transforms = jax.tree.unflatten(tree, leaves)
   transform_avals = jax.tree.unflatten(tree, ctx.avals_in[2:])
 
-  if ctx.module_ctx.auto_barriers:
+  if ctx.module_ctx.auto_barriers and not unsafe_no_auto_barrier:
     barrier()  # Make sure reads have completed before we write.
 
   assert isinstance(ctx.avals_in[0], state_types.AbstractRef)
@@ -2255,7 +2256,7 @@ def _swap_lowering_rule(
           value.store_untiled(x_smem)
     case _:
       raise NotImplementedError(f"Unsupported transforms: {transforms}")
-  if ctx.module_ctx.auto_barriers:
+  if ctx.module_ctx.auto_barriers and not unsafe_no_auto_barrier:
     barrier()  # Make sure the writes have completed.
   return old_value
 
@@ -2270,6 +2271,7 @@ def _swap_lowering_rule_wg(
     tree,
     optimized: bool = True,
     return_old: bool = True,
+    unsafe_no_auto_barrier: bool = False,
 ):
   v_aval = ctx.avals_in[1]
   shape = v_aval.shape
@@ -2298,12 +2300,26 @@ def _swap_lowering_rule_wg(
   if shape:
     if return_old:
       old_value = mgpu.dialect.vector_load(x_smem, optimized=optimized)
-    mgpu.dialect.vector_store(value, x_smem, optimized=optimized)
+    _opted_out(
+        mgpu.dialect.vector_store(value, x_smem, optimized=optimized),
+        unsafe_no_auto_barrier,
+    )
   else:
     if return_old:
       old_value = memref_dialect.load(x_smem, [])
     memref_dialect.store(value, x_smem, [])
   return old_value
+
+
+def _opted_out(op: Any, unsafe_no_auto_barrier: bool) -> None:
+  """Under Warpgroup semantics, an async load or a vector store whose caller
+  opts out of the warpgroup barriers around it marked so the dialect lowering
+  inserts none (`dialect_lowering.UNSAFE_NO_AUTO_BARRIER`), as Lane lowering
+  skips its own."""
+  if unsafe_no_auto_barrier:
+    getattr(op, "operation", op).attributes[
+        mgpu_dialect_lowering.UNSAFE_NO_AUTO_BARRIER
+    ] = ir.UnitAttr.get()
 
 
 @register_lowering_rule(pjit.jit_p, mgpu.LoweringSemantics.Lane)
