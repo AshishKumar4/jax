@@ -597,7 +597,7 @@ class GPUSharedMemory(
 
   def access(self, key: MemKey, transforms) -> interpret_utils.Access:
     """What `transforms` touches of `key`'s buffer, in its coordinates."""
-    return interpret_utils.to_access(
+    return interpret_utils.access_of(
         transforms, self.buffer_shape_and_dtype(key).shape
     )
 
