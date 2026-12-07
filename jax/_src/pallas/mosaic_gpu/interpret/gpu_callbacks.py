@@ -606,6 +606,8 @@ def _is_dynamic(indexer: indexing.NDIndexer) -> bool:
 
 
 def _validate_transforms(transforms):
+  if isinstance(transforms, interpret_utils.DecodedTransforms):
+    return  # Validated as decoded (`_decoded_access`).
   for transform in transforms:
     match transform:
       case indexing.NDIndexer():
@@ -693,11 +695,15 @@ _DECODED_HELD = 1 << 14
 
 def _decoded_access(mesh_location, allocation_key_as_array, transforms, *rest):
   """An access's arguments as its callback takes them: its buffer's key, its
-  transforms with their indices as Python ints, and each index tuple as one."""
+  transforms with their indices as Python ints, validated once and keeping
+  each buffer shape's access (`interpret_utils.DecodedTransforms`), and each
+  index tuple as one."""
+  transforms = jax.tree.map(int, transforms)
+  _validate_transforms(transforms)
   return (
       mesh_location,
       HostAllocationKey.from_array(allocation_key_as_array),
-      jax.tree.map(int, transforms),
+      interpret_utils.DecodedTransforms(transforms),
       *(None if part is None else tuple(int(x) for x in part)
         for part in rest),
   )
