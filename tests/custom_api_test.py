@@ -15,6 +15,7 @@
 import collections
 from collections.abc import Callable
 import concurrent.futures
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -23,6 +24,7 @@ import itertools as it
 import re
 import unittest
 import textwrap
+import threading
 
 from absl.testing import absltest, parameterized
 import numpy as np
@@ -42,6 +44,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import hijax
 from jax._src import jaxpr_util
+from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import custom_derivatives
 from jax._src.lax import eval_jaxpr
@@ -2110,6 +2113,205 @@ class CustomVJPTest(jtu.JaxTestCase):
     g = jax.custom_vjp(f)
     self.assertIsInstance(g, jax.custom_vjp)
     self.assertIs(g.fun, f)
+
+  def test_staged_pullback_survives_a_raising_retrace(self):
+    # A staged custom_vjp_call differentiated at one pattern of nonzero
+    # tangents, its pullback kept, then at another pattern whose fwd rule's
+    # retrace raises: the kept pullback still transposes (its bwd's out_trees
+    # what they were, not emptied by the failed retrace). A retrace that
+    # raises after writing a store is
+    # test_stores_apart_publish_only_a_block_that_ends.
+    raising = [False]
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      if raising[0]:
+        raise RuntimeError("fwd refused")
+      return x * y, (x, y)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged = lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0]
+    _, f_vjp = api.vjp(staged, 3., 4.)
+    raising[0] = True
+    with self.assertRaisesRegex(RuntimeError, "fwd refused"):
+      api.vjp(lambda x: staged(x, 4.), 3.)
+    raising[0] = False
+    self.assertAllClose(f_vjp(1.), (4., 3.))
+
+  def test_stores_apart_publish_only_a_block_that_ends(self):
+    # Within the block a store is read and written apart from its shared
+    # value, which every other thread still reads, one started in the block's
+    # own context too; a block that raises leaves it, one that ends replaces
+    # it with what it wrote (empty where it wrote none).
+    occupied, empty = lu.Store(), lu.Store()
+    occupied.store("before")
+    seen = []
+    with self.assertRaisesRegex(RuntimeError, "retrace refused"):
+      with lu.stores_apart([occupied, None, empty]):
+        self.assertFalse(occupied)
+        occupied.store("retraced")
+        empty.store("retraced")
+        read = lambda: seen.append(occupied.val)
+        inherited = contextvars.copy_context()
+        for target in (read, lambda: inherited.run(read)):
+          reader = threading.Thread(target=target)
+          reader.start()
+          reader.join()
+        raise RuntimeError("retrace refused")
+    self.assertEqual((occupied.val, seen), ("before", ["before", "before"]))
+    self.assertFalse(empty)
+    with lu.stores_apart([occupied, empty]):
+      empty.store("retraced")
+    self.assertFalse(occupied)
+    self.assertEqual(empty.val, "retraced")
+
+  def test_stores_apart_nested_publish_to_the_block_around_them(self):
+    # A block nested in one holding the same store apart (a retrace of an
+    # equation within its own fwd rule's) publishes to it, and to the shared
+    # value: the outer block reads it where it wrote none, then writes its
+    # own, other metadata, which no nested publish occupies. An outer block
+    # that raises leaves the nested one's publish, one that ends its own.
+    store = lu.EqualStore()
+    with self.assertRaisesRegex(RuntimeError, "outer refused"):
+      with lu.stores_apart([store]):
+        with lu.stores_apart([store]):
+          store.store(("nested",))
+        self.assertEqual(store.val, ("nested",))
+        raise RuntimeError("outer refused")
+    self.assertEqual(store.val, ("nested",))
+    with lu.stores_apart([store]):
+      with lu.stores_apart([store]):
+        store.store(("nested again",))
+      store.store(("own",))
+      self.assertEqual(store.val, ("own",))
+    self.assertEqual(store.val, ("own",))
+
+  def test_stores_apart_release_displaced_values_past_their_lock(self):
+    # A value a publish displaces goes only once the publish has released its
+    # lock: its last reference's finalizer may run anything, a staged rule's
+    # retrace and its own publish among it.
+    store = lu.Store()
+    locked = []
+
+    class Finalized:
+      def __del__(self):
+        locked.append(lu._publishing.locked())
+
+    store.store(Finalized())
+    with lu.stores_apart([store]):
+      store.store("replaced")
+    self.assertEqual((store.val, locked), ("replaced", [False]))
+
+  def test_staged_pullback_of_a_pattern_retraced_within_a_raising_one(self):
+    # A staged custom_vjp_call's fwd rule, retraced at one pattern of zeros,
+    # differentiates the same equation at another within its trace, then
+    # raises: the other pattern's retrace, memoized, keeps what it stored, so
+    # a later differentiation there transposes.
+    staged = []
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      if not y.perturbed:
+        with jax.ensure_compile_time_eval():
+          api.vjp(staged[0], 3., 4.)
+        raise RuntimeError("fwd refused")
+      return x.value * y.value, (x.value, y.value)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd, symbolic_zeros=True)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged.append(
+        lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0])
+    with self.assertRaisesRegex(RuntimeError, "fwd refused"):
+      api.vjp(lambda x: staged[0](x, 4.), 3.)
+    _, f_vjp = api.vjp(staged[0], 3., 4.)
+    self.assertAllClose(f_vjp(1.), (4., 3.))
+
+  def _overlapping_retraces(self, first_raises):
+    # One staged custom_vjp_call retraced at two patterns of zeros on two
+    # threads, the second begun while the first's fwd rule waits to be
+    # released. Where the first raises, the second runs to its end before the
+    # first is released; else the second waits in its own fwd rule, which
+    # raises, until the first has kept its pullback. Each thread's pullback,
+    # or the error its retrace raised, by name.
+    started = {"first": threading.Event(), "second": threading.Event()}
+    released = {"first": threading.Event(), "second": threading.Event()}
+    if first_raises:
+      released["second"].set()
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      name = threading.current_thread().name
+      started[name].set()
+      released[name].wait()
+      if (name == "first") == first_raises:
+        raise RuntimeError("fwd refused")
+      return x * y, (x, y)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged = lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0]
+    calls = {"first": lambda: api.vjp(lambda x: staged(x, 4.), 3.)[1],
+             "second": lambda: api.vjp(staged, 3., 4.)[1]}
+    outcomes = {}
+
+    def run(name):
+      try:
+        outcomes[name] = calls[name]()
+      except RuntimeError as error:
+        outcomes[name] = error
+
+    threads = {name: threading.Thread(target=run, args=(name,), name=name,
+                                      daemon=True) for name in calls}
+    try:
+      threads["first"].start()
+      self.assertTrue(started["first"].wait(60))
+      threads["second"].start()
+      if first_raises:
+        threads["second"].join(60)
+        self.assertIn("second", outcomes)
+      else:
+        self.assertTrue(started["second"].wait(60))
+      released["first"].set()
+      threads["first"].join(60)
+    finally:
+      # No thread left waiting at its release, whatever failed above.
+      for event in released.values():
+        event.set()
+      for thread in threads.values():
+        if thread.is_alive():
+          thread.join(60)
+    self.assertEqual(set(outcomes), {"first", "second"})
+    return outcomes
+
+  def test_staged_pullback_survives_an_earlier_retrace_raising_after_it(self):
+    # The first retrace raises once the second has kept its pullback, which
+    # still transposes.
+    outcomes = self._overlapping_retraces(first_raises=True)
+    self.assertIsInstance(outcomes["first"], RuntimeError)
+    self.assertAllClose(outcomes["second"](1.), (4., 3.))
+
+  def test_staged_pullback_survives_a_later_retrace_raising_after_it(self):
+    # The second retrace, begun while the first is under way, raises once the
+    # first has kept its pullback, which still transposes.
+    outcomes = self._overlapping_retraces(first_raises=False)
+    self.assertIsInstance(outcomes["second"], RuntimeError)
+    self.assertAllClose(outcomes["first"](1.), (4.,))
 
   def test_invariance(self):
     @jax.custom_vjp
