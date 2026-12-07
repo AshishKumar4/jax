@@ -194,6 +194,23 @@ class CheckpointNameTest(jtu.JaxTestCase):
     self.assertLen(self.functions(f, *args),
                    len(self.functions(plain, *args)) + 1)
 
+  def test_a_name_on_a_call_launching_a_kernel_names_its_shared_body(self):
+    # A callee launching a kernel (a custom call: LAPACK's Cholesky on a CPU)
+    # is never copied for a call naming its result: the launch lowers once, as
+    # in its unnamed twin's module, its shared body named, so every call's
+    # buffer carries the name.
+    inner = jax.jit(lambda x: jnp.linalg.cholesky(x @ x.T + 4 * jnp.eye(4)))
+    def f(x, y):
+      return checkpoint_name(inner(x), "factor") + inner(y)
+    plain = lambda x, y: inner(x) + inner(y)
+    args = jnp.ones((4, 4)), jnp.full((4, 4), 2.0)
+    self.assertLen(self.functions(f, *args), len(self.functions(plain, *args)))
+    text = str(jax.jit(f).lower(*args).compiler_ir("stablehlo"))
+    launches = [line for line in text.splitlines()
+                if "stablehlo.custom_call" in line]
+    self.assertLen(launches, 1)
+    self.assertNotEmpty(self.named_ops(f, *args))
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

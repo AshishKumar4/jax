@@ -1018,7 +1018,11 @@ def _returned(ctx, call, index):
   XLA into a buffer of its own: naming the shared body would name every
   call's. So ``call`` is pointed at a copy of the body of its own, made once a
   call, which its every name then marks alone, its sibling calls left on the
-  shared one."""
+  shared one; but for a callee that launches a kernel (a custom call, at any
+  depth of what it calls), which is named on its shared body, every call's
+  buffer named alike: a copy would lower the launch once more a call, where a
+  kernel library lowers each launch once (a model's layers' each calling its
+  own copy of every named launch)."""
   table = ctx.module_context.symbol_table
   callee = ir.FlatSymbolRefAttr(call.attributes["callee"]).value
   try:
@@ -1032,6 +1036,8 @@ def _returned(ctx, call, index):
     return call.operands[ir.BlockArgument(returned).arg_number]
   own = ctx.module_context.cached_primitive_lowerings.setdefault(
       _OWN_BODIES, set())
+  if callee not in own and _launches(function, table):
+    return returned
   if callee not in own:
     function = function.operation.clone(ir.InsertionPoint(function))
     callee = ir.StringAttr(table.insert(function)).value
@@ -1042,6 +1048,41 @@ def _returned(ctx, call, index):
     # is shared now, so it is no call's own until one is pointed at a copy.
     own.difference_update(_callees(function))
   return _terminator(function).operands[index]
+
+def _launches(function, table):
+  """Whether ``function``'s body, or any function it calls at any depth (by
+  ``table``, the module's symbol table), launches a kernel: holds a custom
+  call."""
+  seen = set()
+  pending = [function]
+  while pending:
+    body = pending.pop()
+    for operation in _operations(body):
+      if operation.name == "stablehlo.custom_call":
+        return True
+      if operation.name == "func.call":
+        name = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
+        if name not in seen:
+          seen.add(name)
+          try:
+            pending.append(table[name])
+          except KeyError:
+            pass
+  return False
+
+def _operations(function):
+  """Every operation of ``function``'s body, at any depth of its regions."""
+  found = []
+
+  def walk(operation):
+    for region in operation.regions:
+      for block in region.blocks:
+        for inner in block.operations:
+          found.append(inner.operation)
+          walk(inner.operation)
+
+  walk(function)
+  return found
 
 def _callees(function):
   """The functions ``function``'s body calls, by name, at any depth."""
