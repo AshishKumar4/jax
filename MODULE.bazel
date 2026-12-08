@@ -231,6 +231,11 @@ archive_override(
         # override met the map as an unsupported message field (Dew row 15448). Delete when upstream's
         # CompileOptions::ApplyOption sets a map field.
         "//third_party:xla/compile_option_maps.patch",
+        # Stream profiler XSpace data across the C API plugin boundary and to Riegeli disk archives without
+        # hitting protobuf's 2 GiB single-message wire limit, keeping native whole-plane Riegeli compatibility
+        # for xprof and preserving per-plane identity, oversized events/stats, unknown fields, and atomic writes
+        # (Dew row 15978). Delete when upstream XLA/TSL streams XSpace past 2 GiB end to end.
+        "//third_party:xla/xspace_no_2gb_limit.patch",
     ],
 )
 

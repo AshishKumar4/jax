@@ -592,6 +592,54 @@ class ProfilerTest(unittest.TestCase):
     returned_config = options.advanced_configuration
     self.assertDictEqual(returned_config, advanced_config)
 
+  @jtu.thread_unsafe_test()
+  def test_failed_collection_unwinds_session_state_for_fresh_start(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      session = jax.profiler.start_trace(tmpdir)
+      assert session is not None
+      failing = unittest.mock.MagicMock()
+      failing.stop_and_get_profile_data.side_effect = RuntimeError(
+          "collection failed"
+      )
+      orig_raw = session._raw_session
+      session._raw_session = failing
+      try:
+        with self.assertRaisesRegex(RuntimeError, "collection failed"):
+          session.stop()
+      finally:
+        # Release the real C++ ProfilerLock held by orig_raw so a new trace can
+        # start cleanly on the same process.
+        if orig_raw is not None:
+          orig_raw.stop_and_get_profile_data()
+
+      self.assertFalse(session.is_running)
+      self.assertIsNone(session._raw_session)
+      self.assertIsNone(jax._src.profiler._profile_state.session)
+
+      # A subsequent trace must start and stop cleanly without being stranded.
+      with jax.profiler.trace(tmpdir):
+        jnp.add(1, 1).block_until_ready()
+
+      # Same unwind guarantee on stop_and_get_fdo_profile().
+      session2 = jax.profiler.start_trace(tmpdir)
+      assert session2 is not None
+      failing_fdo = unittest.mock.MagicMock()
+      failing_fdo.stop.side_effect = RuntimeError("fdo collection failed")
+      orig_raw2 = session2._raw_session
+      session2._raw_session = failing_fdo
+      try:
+        with self.assertRaisesRegex(RuntimeError, "fdo collection failed"):
+          jax.profiler.stop_and_get_fdo_profile()
+      finally:
+        if orig_raw2 is not None:
+          orig_raw2.stop_and_get_profile_data()
+
+      self.assertFalse(session2.is_running)
+      self.assertIsNone(session2._raw_session)
+      self.assertIsNone(jax._src.profiler._profile_state.session)
+      with jax.profiler.trace(tmpdir):
+        jnp.add(2, 2).block_until_ready()
+
   @jtu.run_on_devices("rocm")
   @jtu.thread_unsafe_test()
   def test_rocm_profiling(self):
