@@ -547,6 +547,19 @@ def call_deallocate_buffer(
   )
 
 
+def _logging_info(
+    shared_memory: memory.GPUSharedMemory,
+    mesh_location: memory.MeshLocation | None,
+    thread: memory.Thread | None,
+    source_info,
+) -> memory.GPULoggingInfo | None:
+  """An access's logging info where its shared memory logs (`enable_logging`):
+  none where it does not, which reads none, so no access builds one for it."""
+  if not shared_memory.enable_logging:
+    return None
+  return memory.GPULoggingInfo(mesh_location, thread, source_info)
+
+
 def _handle_out_of_bounds_read(
     ret: np.ndarray | None,
     full_read_shape: tuple[int, ...],
@@ -742,7 +755,9 @@ def _get(
       read_range,
       thread,
       increment_clock=increment_clock,
-      logging_info=memory.GPULoggingInfo(mesh_location, thread, source_info),
+      logging_info=_logging_info(
+          shared_memory, mesh_location, thread, source_info
+      ),
   )
   clock = clock if clock is not None else clock_
 
@@ -794,7 +809,7 @@ def call_get(
        grid_loop_idx),
       _decoded_access,
   )
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(
           _get, access=access, source_info=source_info, input_name=input_name
       ),
@@ -837,7 +852,9 @@ def _swap(
       np.array(mask) if mask is not None else None,
       thread,
       increment_clock=increment_clock,
-      logging_info=memory.GPULoggingInfo(mesh_location, thread, source_info),
+      logging_info=_logging_info(
+          shared_memory, mesh_location, thread, source_info
+      ),
   )
   clock = clock if clock is not None else clock_
 
@@ -889,7 +906,7 @@ def call_swap(
   access = _Packed(
       (mesh_location, allocation_key_as_array, transforms), _decoded_access
   )
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(_swap, access=access, source_info=source_info),
       (TOKEN_SHAPE_DTYPE, result_shape_and_dtype),
       token,

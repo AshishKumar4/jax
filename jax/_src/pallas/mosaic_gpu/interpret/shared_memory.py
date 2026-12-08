@@ -17,6 +17,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import functools
 import itertools
 import logging
 import math
@@ -60,12 +61,16 @@ def _to_int(x):
   2. By io_callback at runtime with tuples of jax or NumPy array scalars
   3. By the user at runtime with python integer tuples
   """
-  if isinstance(x, jax.core.Tracer):
-    return x
-  if isinstance(x, (jax.Array, np.ndarray, np.generic)):
+  # NumPy's and Python's first: every callback rebuilds its threads and
+  # locations from NumPy scalars, and `jax.Array`'s check is the slowest.
+  if isinstance(x, (np.ndarray, np.generic)):
     return x.item()
   if isinstance(x, int):
     return x
+  if isinstance(x, jax.core.Tracer):
+    return x
+  if isinstance(x, jax.Array):
+    return x.item()
   raise ValueError(f"Unsupported type: {type(x)}")
 
 
@@ -255,6 +260,19 @@ class GPULoggingInfo(interpret_utils.LoggingInfo):
     return f"Mesh location: {self.mesh_location}, Thread: {self.thread}"
 
 
+@functools.cache
+def _field_names(cls) -> tuple[str, ...]:
+  """`cls`'s dataclass field names, in order: `from_array`'s, whose struct
+  (`HostAllocationRequest.shape_and_dtype`) has one entry a field."""
+  return tuple(field.name for field in dataclasses.fields(cls))
+
+
+@functools.cache
+def _is_int_dtype(dtype: np.dtype) -> bool:
+  """`interpret_utils.is_int(dtype)`, once a dtype."""
+  return interpret_utils.is_int(dtype)
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class HostAllocationRequest:
   """Request for an allocation on a device/thread and in a memory space."""
@@ -308,15 +326,18 @@ class HostAllocationRequest:
 
   @classmethod
   def from_array(cls, request: jax.Array | np.ndarray) -> Self:
-    if request.shape != cls.shape_and_dtype().shape:
+    # The class's field names once (`_field_names`): the interpreter's
+    # callbacks decode a key at nearly every step, and building the class's
+    # `shape_and_dtype` struct and fields at each was most of that.
+    arg_names = _field_names(cls)
+    if request.shape != (len(arg_names),):
       raise ValueError(
           f"Expected shape {cls.shape_and_dtype().shape} but got"
           f" {request.shape}"
       )
-    if not interpret_utils.is_int(request.dtype):
+    if not _is_int_dtype(request.dtype):
       raise ValueError(f"Expected integer dtype but got {request.dtype}")
 
-    arg_names = [f.name for f in dataclasses.fields(cls)]
     values = map(int, np.asarray(request).tolist())
     return cls(**dict(zip(arg_names, values)))
 
