@@ -440,10 +440,8 @@ def _allocate_buffer(
         ref_count=ref_count,
         value=value,
         logical_shape=logical_shape,
-        logging_info=interpret_utils.TPULoggingInfo(
-            device_id=device_id,
-            local_core_id=lci,
-            source_info=source_info,
+        logging_info=_logging_info(
+            shared_memory.enable_logging, device_id, lci, source_info
         ),
     )
     local_core_id_to_buffer_id[lci] = buffer_id
@@ -475,7 +473,7 @@ def _call_allocate_buffer(
       and memory_space is not mosaic_core.MemorySpace.SMEM
   ):
     padded_shape = _get_padded_shape(val.shape, np.dtype(val.dtype))
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(
           _allocate_buffer, padded_shape=padded_shape, source_info=source_info
       ),
@@ -509,10 +507,8 @@ def _deallocate_buffer(
   key = (memory_space, buffer_id, device_id, local_core_id)
   shared_memory.deallocate_buffer(
       key,
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id,
-          local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          shared_memory.enable_logging, device_id, local_core_id, source_info
       ),
   )
   return token
@@ -620,6 +616,18 @@ def get_barrier_semaphore(token, device_id, collective_id):
   return token, np.int16(collective_id)
 
 
+def _logging_info(
+    enabled: bool, device_id: int, local_core_id: int, source_info
+) -> interpret_utils.TPULoggingInfo | None:
+  """An operation's logging info where its logger logs (`enabled`): none where
+  it does not, which then reads none, so no operation builds one for it."""
+  if not enabled:
+    return None
+  return interpret_utils.TPULoggingInfo(
+      device_id=device_id, local_core_id=local_core_id, source_info=source_info
+  )
+
+
 def _to_int(x: int | Array | None) -> int | None:
   """Converts a value to an integer, or returns None if the value is None."""
   if x is None:
@@ -649,7 +657,9 @@ def get(
   memory_space = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   buffer_id = int(buffer_id)
   try:
-    transforms = jax.tree.map(int, transforms)
+    # Each index read as an integer where the range reads it, the indexers not
+    # rebuilt with integer leaves first.
+    read_range = interpret_utils.to_range(transforms)
   except:
     raise ValueError('Advanced indexers are not supported on TPU')
   src_device_id = _to_int(src_device_id)
@@ -670,15 +680,12 @@ def get(
   )
 
   key = (memory_space, buffer_id, device_id, local_core_id_for_buffer)
-  read_range = interpret_utils.to_range(transforms)
   ret, (shape, dtype), clock_ = shared_memory.get_buffer_content(
       key,
       read_range,
       (device_id, local_core_id),
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id,
-          local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          shared_memory.enable_logging, device_id, local_core_id, source_info
       ),
   )
   clock = clock if clock is not None else clock_
@@ -781,7 +788,7 @@ def store(
   memory_space = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   buffer_id = int(buffer_id)
   try:
-    transforms = jax.tree.map(int, transforms)
+    write_range = interpret_utils.to_range(transforms)
   except:
     raise ValueError('Advanced indexers are not supported on TPU')
   val = np.array(val)
@@ -803,16 +810,13 @@ def store(
   )
 
   key = (memory_space, buffer_id, device_id, local_core_id_for_buffer)
-  write_range = interpret_utils.to_range(transforms)
   in_bounds, (shape, _), clock_ = shared_memory.store_buffer_content(
       key,
       write_range,
       val,
       (device_id, local_core_id),
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id,
-          local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          shared_memory.enable_logging, device_id, local_core_id, source_info
       ),
   )
   clock = clock if clock is not None else clock_
@@ -869,7 +873,7 @@ def swap(
   memory_space = TPU_MEMORY_SPACE_NAMES[int(memory_space)]
   buffer_id = int(buffer_id)
   try:
-    transforms = jax.tree.map(int, transforms)
+    read_write_range = interpret_utils.to_range(transforms)
   except:
     raise ValueError('Advanced indexers are not supported on TPU')
   val = np.array(val)
@@ -884,17 +888,14 @@ def swap(
   )
 
   key = (memory_space, buffer_id, device_id, local_core_id_for_buffer)
-  read_write_range = interpret_utils.to_range(transforms)
   ret, (shape, _), clock = shared_memory.swap_buffer_content(
       key,
       read_write_range,
       val,
       mask,
       (device_id, local_core_id),
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id,
-          local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          shared_memory.enable_logging, device_id, local_core_id, source_info
       ),
   )
 
@@ -1016,10 +1017,11 @@ class DMA:
       if self.src_sem is not None:
         self.src_sem.signal(
             self.data_size, self.src_global_core_id, clock=self.clock,
-            logging_info=interpret_utils.TPULoggingInfo(
-                device_id=self.src_device_id,
-                local_core_id=self.src_local_core_id,
-                source_info=self.source_info,
+            logging_info=_logging_info(
+                self.src_sem.enable_logging,
+                self.src_device_id,
+                self.src_local_core_id,
+                self.source_info,
             ),
         )
 
@@ -1062,10 +1064,11 @@ class DMA:
 
       self.dst_sem.signal(
           self.data_size, self.dst_global_core_id, clock=self.clock,
-          logging_info=interpret_utils.TPULoggingInfo(
-              device_id=self.dst_device_id,
-              local_core_id=self.dst_local_core_id,
-              source_info=self.source_info,
+          logging_info=_logging_info(
+              self.dst_sem.enable_logging,
+              self.dst_device_id,
+              self.dst_local_core_id,
+              self.source_info,
           ),
       )
 
@@ -1198,9 +1201,8 @@ def dma_wait(token, device_id, local_core_id, sem_id, size, source_info=None):
       size,
       global_core_id,
       has_tasks=True,
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id, local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          sem.enable_logging, device_id, local_core_id, source_info
       ),
   )
   return token
@@ -1243,10 +1245,8 @@ def semaphore_signal(
       inc,
       shared_memory.get_global_core_id(target_device_id, target_local_core_id),
       clock,
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id,
-          local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          sem.enable_logging, device_id, local_core_id, source_info
       ),
   )
   return token
@@ -1271,10 +1271,8 @@ def semaphore_wait(
   sem.wait(
       value,
       global_core_id,
-      logging_info=interpret_utils.TPULoggingInfo(
-          device_id=device_id,
-          local_core_id=local_core_id,
-          source_info=source_info,
+      logging_info=_logging_info(
+          sem.enable_logging, device_id, local_core_id, source_info
       ),
   )
   return token
@@ -1398,7 +1396,7 @@ def _interpret_jaxpr(
         )
         ref, ref_transforms = mosaic_primitives._get_ref_and_transforms(ref)
         transforms = (*ref_transforms, *transforms)
-        token, out = callback.io_callback_numpy_inputs(
+        token, out = callback.io_callback_host(
             functools.partial(get, source_info=eqn.source_info),
             (TOKEN_SHAPE_DTYPE, eqn.outvars[0].aval),
             token,
@@ -1417,7 +1415,7 @@ def _interpret_jaxpr(
         )
         ref, ref_transforms = mosaic_primitives._get_ref_and_transforms(ref)
         transforms = (*ref_transforms, *transforms)
-        token, out = callback.io_callback_numpy_inputs(
+        token, out = callback.io_callback_host(
             functools.partial(swap, source_info=eqn.source_info),
             (TOKEN_SHAPE_DTYPE, eqn.outvars[0].aval),
             token,
@@ -1527,7 +1525,7 @@ def _interpret_jaxpr(
         allocs = []
         for v in scoped:
           if v.aval.memory_space is _SEMAPHORE:
-            token, alloc = callback.io_callback_numpy_inputs(
+            token, alloc = callback.io_callback_host(
                 _allocate_semaphores,
                 (TOKEN_SHAPE_DTYPE,
                  jax.ShapeDtypeStruct(v.aval.shape, jnp.int16)),
@@ -1573,7 +1571,7 @@ def _interpret_jaxpr(
             #     a)
             pass
           else:
-            token = callback.io_callback_numpy_inputs(
+            token = callback.io_callback_host(
                 functools.partial(
                     _deallocate_buffer, source_info=eqn.source_info
                 ),
@@ -1600,7 +1598,7 @@ def _interpret_jaxpr(
             *ref_transforms,
             *jax.tree.unflatten(eqn.params['tree'], invals[1:]),
         )
-        token, out = callback.io_callback_numpy_inputs(
+        token, out = callback.io_callback_host(
             functools.partial(get, source_info=eqn.source_info),
             (TOKEN_SHAPE_DTYPE, eqn.outvars[0].aval),
             token,
@@ -1623,7 +1621,7 @@ def _interpret_jaxpr(
             *ref_transforms,
             *jax.tree.unflatten(eqn.params['tree'], invals[2:]),
         )
-        token, out = callback.io_callback_numpy_inputs(
+        token, out = callback.io_callback_host(
             functools.partial(swap, source_info=eqn.source_info),
             (TOKEN_SHAPE_DTYPE, eqn.outvars[0].aval),
             token,
@@ -1711,7 +1709,7 @@ def _interpret_jaxpr(
         if dst_memory_space is None:
           # TODO(nrink): See comment for `src_memory_space` above.
           dst_memory_space = mosaic_core.MemorySpace.HBM
-        token = callback.io_callback_numpy_inputs(
+        token = callback.io_callback_host(
             functools.partial(dma_start, source_info=eqn.source_info),
             TOKEN_SHAPE_DTYPE,
             token,
@@ -1742,7 +1740,7 @@ def _interpret_jaxpr(
         assert isinstance(src_ref_aval, state.AbstractRef)
         read_shape = src_ref_aval.shape
         read_dtype = src_ref_aval.dtype
-        token = callback.io_callback_numpy_inputs(
+        token = callback.io_callback_host(
             functools.partial(dma_wait, source_info=eqn.source_info),
             TOKEN_SHAPE_DTYPE,
             token,
@@ -1755,7 +1753,7 @@ def _interpret_jaxpr(
 
       elif prim is mosaic_primitives.get_barrier_semaphore_p:
         # TODO(rdyro): Support barrier semaphore tags in interpret mode.
-        token, out = callback.io_callback_numpy_inputs(
+        token, out = callback.io_callback_host(
             get_barrier_semaphore,
             (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct((), jnp.int16)),
             token,
@@ -1781,7 +1779,7 @@ def _interpret_jaxpr(
                 'Cannot specify both core_index and a core axis in device_id.'
             )
           core_index = dict_core_index
-        token = callback.io_callback_numpy_inputs(
+        token = callback.io_callback_host(
             functools.partial(semaphore_signal, source_info=eqn.source_info),
             TOKEN_SHAPE_DTYPE,
             token,
@@ -1799,7 +1797,7 @@ def _interpret_jaxpr(
             jax.tree.unflatten(eqn.params['args_tree'], deferred_invals()))
         if not eqn.params['decrement']:
           raise NotImplementedError('Non-decrementing wait is not supported.')
-        token = callback.io_callback_numpy_inputs(
+        token = callback.io_callback_host(
             semaphore_wait,
             TOKEN_SHAPE_DTYPE,
             token,
@@ -2065,10 +2063,10 @@ def interpret_pallas_call(
   # We pass our `token` through an ordered IO callback at the start and end of
   # the interpreted kernel, to ensure that execution of this interpreted kernel
   # cannot overlap with the interpretation of any other kernel.
-  token = callback.io_callback_numpy_inputs(
+  token = callback.io_callback_host(
       ordering_barrier, TOKEN_SHAPE_DTYPE, token, ordered=True)
 
-  token = callback.io_callback_numpy_inputs(
+  token = callback.io_callback_host(
       functools.partial(
           _initialize_shared_memory, interpret_params=interpret_params
       ),
@@ -2176,7 +2174,7 @@ def interpret_pallas_call(
     else:
       memory_space = _forward_any_to_hbm(aval.memory_space)  # pyrefly: ignore[missing-attribute]
     if memory_space is _SEMAPHORE:
-      token, sem_id = callback.io_callback_numpy_inputs(
+      token, sem_id = callback.io_callback_host(
           _allocate_semaphores,
           (TOKEN_SHAPE_DTYPE, jax.ShapeDtypeStruct(aval.shape, jnp.int16)),  # pyrefly: ignore[missing-attribute]
           token,
@@ -2217,7 +2215,7 @@ def interpret_pallas_call(
   if mosaic_params.collective_id is None:
     # The kernel doesn't specify its own barrier semaphore, so we do a global
     # barrier before running the first iteration of the kernel.
-    token = callback.io_callback_numpy_inputs(
+    token = callback.io_callback_host(
         _barrier, TOKEN_SHAPE_DTYPE, token, device_id)
 
   _, input_ids, kernel_output_ids, _  = split_list(
@@ -2393,7 +2391,7 @@ def interpret_pallas_call(
               shape=input_args[index].shape,
               int_indexer_shape=(),
           )
-          token, sliced_val = callback.io_callback_numpy_inputs(
+          token, sliced_val = callback.io_callback_host(
               # TODO(jburnim): Pass source_info from the pallas_call, in case this
               # read is involved in a data race.
               functools.partial(get, input_name=input_names[index]),
@@ -2412,7 +2410,7 @@ def interpret_pallas_call(
               cur_block_indices[index],
               grid_point,
           )
-          token = callback.io_callback_numpy_inputs(
+          token = callback.io_callback_host(
               # TODO(jburnim): Pass source_info from the pallas_call, in case this
               # store is involved in a data race.
               store,
@@ -2463,7 +2461,7 @@ def interpret_pallas_call(
         def _store_to_output_buffer(
             index, output_var, transform, memory_space, token
         ):
-          token, kernel_output_val = callback.io_callback_numpy_inputs(
+          token, kernel_output_val = callback.io_callback_host(
               # TODO(jburnim): Pass source_info from the pallas_call, in case this
               # get is involved in a data race.
               get,
@@ -2475,7 +2473,7 @@ def interpret_pallas_call(
               kernel_output_ids[index],
               (),
           )
-          token = callback.io_callback_numpy_inputs(
+          token = callback.io_callback_host(
               # TODO(jburnim): Pass source_info from the pallas_call, in case this
               # store is involved in a data race.
               functools.partial(store, output_name=output_names[index]),
@@ -2539,7 +2537,7 @@ def interpret_pallas_call(
               lambda t: t,
               token,
           )
-        token = callback.io_callback_numpy_inputs(
+        token = callback.io_callback_host(
             _check_for_revisiting,
             TOKEN_SHAPE_DTYPE,
             token,
@@ -2592,7 +2590,7 @@ def interpret_pallas_call(
 
   # TODO(jburnim): Should we only create happens-before here from core 0 to
   # the other cores?
-  token = callback.io_callback_numpy_inputs(
+  token = callback.io_callback_host(
       _update_clocks_for_device_barrier, TOKEN_SHAPE_DTYPE, token, device_id
   )
 
@@ -2608,7 +2606,7 @@ def interpret_pallas_call(
 
   # TODO(jburnim): Should we only create happens-before here from the other
   # # cores to core 0?
-  token = callback.io_callback_numpy_inputs(
+  token = callback.io_callback_host(
       _update_clocks_for_device_barrier, TOKEN_SHAPE_DTYPE, token, device_id
   )
 
@@ -2617,7 +2615,7 @@ def interpret_pallas_call(
   for val, output_buffer_id, output_buffer_shape in zip(
       output_vals, output_buffer_ids, output_buffer_shapes
   ):
-    token, r = callback.io_callback_numpy_inputs(
+    token, r = callback.io_callback_host(
         # TODO(jburnim): Pass source_info from the pallas_call, in case this
         # get is involved in a data race.
         get,
@@ -2636,7 +2634,7 @@ def interpret_pallas_call(
     )
     ret.append(r)
 
-  token = callback.io_callback_numpy_inputs(
+  token = callback.io_callback_host(
       _validate, TOKEN_SHAPE_DTYPE, token, device_id)
 
   # For now, when we're done with a pallas_call, we delete the shared memory.
@@ -2645,10 +2643,10 @@ def interpret_pallas_call(
   # TODO(jburnim): Get rid of this barrier.  And figure out how this should
   # work if we want to invoke successive pallas_calls that use the same
   # shared memory.
-  token = callback.io_callback_numpy_inputs(
+  token = callback.io_callback_host(
       _clean_up_shared_memory, TOKEN_SHAPE_DTYPE, token, device_id)
 
-  callback.io_callback_numpy_inputs(
+  callback.io_callback_host(
       ordering_barrier, TOKEN_SHAPE_DTYPE, token, ordered=True)
 
   return ret

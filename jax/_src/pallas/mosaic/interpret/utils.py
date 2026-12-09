@@ -310,13 +310,13 @@ class JaxprEnv:
 
 
 def _transform_slice_or_index(slice_or_idx):
-  if isinstance(slice_or_idx, int):
-    return slice_or_idx
-  else:
+  if isinstance(slice_or_idx, indexing.Slice):
     start = int(slice_or_idx.start)
     size = int(slice_or_idx.size)
     stride = int(slice_or_idx.stride)
     return slice(start, start + size * stride, stride)
+  # An integer index, as a callback is handed it (a NumPy scalar or 0-d array).
+  return int(slice_or_idx)
 
 
 def _compose_slice_or_index(slice_or_idx1, slice_or_idx2):
