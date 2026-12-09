@@ -1634,6 +1634,25 @@ share_binary_between_hosts_timeout_ms = int_state(
     help='Timeout for the compiled module share.',
 )
 
+agree_cache_reads_between_hosts = bool_state(
+    name='jax_agree_cache_reads_between_hosts',
+    default=False,
+    help=(
+        'If set to True, the processes compiling a multi-process program agree '
+        'whether to read it from the persistent compilation cache: each states '
+        'whether its cache holds the program, and where any lacks it every '
+        'process compiles it, so no process skips a compile its peers enter '
+        'together (GPU autotuning sharded across hosts waits for every process).'
+    ),
+)
+
+agree_cache_reads_between_hosts_timeout_ms = int_state(
+    name='jax_agree_cache_reads_between_hosts_timeout_ms',
+    default=20 * 60 * 1000,
+    help=('How long a process waits for every process of a multi-process '
+          'program to state whether its persistent cache holds the program.'),
+)
+
 enable_pgle = bool_state(
     name='jax_enable_pgle',
     default=False,

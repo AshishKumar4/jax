@@ -22,6 +22,7 @@ import copy
 import enum
 from functools import partial
 import logging
+import threading
 import time
 from typing import Any
 import warnings
@@ -514,6 +515,17 @@ def compile_or_get_cached(
       host_callbacks)
   cache_retrieval_time = time.monotonic() - cache_retrieval_start
 
+  # Every process reads a multi-process program, or every process compiles it:
+  # one reading it while its peers compile would leave them waiting inside a
+  # compile it never enters.
+  if (config.agree_cache_reads_between_hosts.value
+      and is_multi_process
+      and distributed.global_state.client is not None
+      and not _cache_read_agreed(
+          distributed.global_state.client, executable_devices, module_name,
+          cache_key, retrieved_executable is not None)):
+    retrieved_executable = None
+
   if retrieved_executable is not None:
     assert retrieved_compile_time is not None
     log_persistent_cache_hit(module_name, cache_key)
@@ -875,6 +887,67 @@ def _should_raise_persistent_cache_error(ex: Exception) -> bool:
       config.raise_persistent_cache_errors.value or
       isinstance(ex, compilation_cache.CacheVerificationError)
   )
+
+
+def _cache_read_agreed(
+    global_client: lib._jax.DistributedRuntimeClient,
+    executable_devices: xc.DeviceList,
+    module_name: str,
+    cache_key: str,
+    held: bool,
+) -> bool:
+  """Whether every process of the multi-process program `module_name` reads it
+  from its persistent cache: each states over `global_client` whether its cache
+  holds it under `cache_key` (`held`, this process's), and where any does not,
+  every process compiles it, and writes it. Each process logs the key, what
+  each process holds and the choice, a warning where the processes' caches
+  differ. A process that has not stated its own within
+  `jax_agree_cache_reads_between_hosts_timeout_ms` fails the compile, named,
+  with what it stated meanwhile: a process computing another key for the same
+  program states under that key."""
+  processes = sorted(executable_devices.process_indices)
+  with _cache_read_agreed.lock:  # pyrefly: ignore[missing-attribute]
+    occurrences = _cache_read_agreed.occurrences  # pyrefly: ignore[missing-attribute]
+    occurrence = occurrences[cache_key] = occurrences.get(cache_key, -1) + 1
+  directory = f"jax_cache_read/{cache_key}/{occurrence}"
+  process_id = distributed.global_state.process_id
+  global_client.key_value_set(f"{directory}/{process_id}", "1" if held else "0")
+  timeout_ms = config.agree_cache_reads_between_hosts_timeout_ms.value
+  deadline = time.monotonic() + timeout_ms / 1000
+  holders, silent = [], []
+  for process in processes:
+    left_ms = max(int((deadline - time.monotonic()) * 1000), 1)
+    try:
+      stated = global_client.blocking_key_value_get(
+          f"{directory}/{process}", left_ms)
+    except _jax.JaxRuntimeError:
+      silent.append(process)
+      continue
+    if stated == "1":
+      holders.append(process)
+  if silent:
+    # What the silent processes stated meanwhile, the most recent of each.
+    said = [entry for entry, _ in global_client.key_value_dir_get(
+        "jax_cache_read/") if entry.rsplit("/", 1)[-1] in map(str, silent)]
+    raise RuntimeError(
+        f"processes {silent} did not state within {timeout_ms / 1000:.0f} s "
+        f"whether their persistent compilation cache holds '{module_name}' "
+        f"(key {cache_key!r}, its occurrence {occurrence}); what they stated "
+        f"meanwhile: {said[-8:]}")
+  agreed = len(holders) == len(processes)
+  if held and not agreed:
+    monitoring.record_event('/jax/compilation_cache/cache_reads_declined')
+  logger.log(
+      logging.WARNING if holders and not agreed else logging.DEBUG,
+      "Persistent compilation cache for '%s' with key %r: processes %s of %s "
+      "hold it, process %d %s, so every process %s it", module_name, cache_key,
+      holders, processes, process_id, "among them" if held else "not",
+      "reads" if agreed else "compiles")
+  return agreed
+
+
+_cache_read_agreed.lock = threading.Lock()  # pyrefly: ignore[missing-attribute]
+_cache_read_agreed.occurrences = {}  # pyrefly: ignore[missing-attribute]
 
 
 def _is_executable_in_cache(backend, cache_key) -> bool:
