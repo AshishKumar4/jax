@@ -52,10 +52,9 @@ repos:
         - opt-einsum~=3.4.0
         - tensorstore
         - scipy-stubs
-        - --pre
         - --extra-index-url
-        - https://us-python.pkg.dev/ml-oss-artifacts-published/jax/simple/
-        - jaxlib
+        - https://pypi.dewml.dev/simple/
+        - jaxlib==0.12.2.post14
         # mosaic_gpu_records reads Mosaic GPU's kernel record with it.
         - protobuf==6.33.6
 
