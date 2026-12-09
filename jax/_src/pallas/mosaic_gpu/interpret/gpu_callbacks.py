@@ -978,7 +978,9 @@ def _allocate_scope(
   Returns the allocations' keys, a row a buffer or barrier, in their order.
   """
   shared_memory = _get_shared_memory()
-  logging_info = memory.GPULoggingInfo(mesh_location, thread, source_info)
+  logging_info = _logging_info(
+      shared_memory, mesh_location, thread, source_info
+  )
   regs_id = memory.get_memory_space_idx(mosaic_gpu_core.MemorySpace.REGS)
   smem_id = memory.IDX_BY_GPU_MEMORY_SPACE[mosaic_gpu_core.SMEM]
   keys = []
@@ -1076,7 +1078,7 @@ def call_allocate_scope(
   keys_shape = (
       _num_keys(allocations), *HostAllocationKey.shape_and_dtype().shape
   )
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(
           _allocate_scope,
           allocations=tuple(allocations),
@@ -1108,7 +1110,9 @@ def _deallocate_scope(
   # TODO(paulbib): Add race-check validation on deallocation, i.e.: make sure
   # there are no outstanding async copies from or to the deallocated buffer.
   shared_memory = _get_shared_memory()
-  logging_info = memory.GPULoggingInfo(mesh_location, thread, source_info)
+  logging_info = _logging_info(
+      shared_memory, mesh_location, thread, source_info
+  )
   rows = iter(keys)
   for allocation in allocations:
     if isinstance(allocation, ScopedBuffer):
@@ -1141,7 +1145,7 @@ def call_deallocate_scope(
 ) -> jax.Array:
   """Releases a `run_scoped`'s allocations (`call_allocate_scope`'s) in one
   callback."""
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(
           _deallocate_scope,
           allocations=tuple(allocations),
@@ -1174,7 +1178,9 @@ def _barrier_wait(
   )
   barrier.wait(
       thread,
-      logging_info=memory.GPULoggingInfo(mesh_location, thread, source_info),
+      logging_info=_logging_info(
+          shared_memory, mesh_location, thread, source_info
+      ),
       phase=None if int(phase) < 0 else int(phase),
   )
   return token
@@ -1190,7 +1196,7 @@ def call_barrier_wait(
     phase: jax.Array | None = None,
 ):
   """Waits at a barrier; at `phase` where given (`barrier_wait`'s)."""
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(_barrier_wait, source_info=source_info),
       TOKEN_SHAPE_DTYPE,
       token,
@@ -1217,19 +1223,18 @@ def _barrier_arrive(
   barrier, clock = shared_memory.get_barrier_and_increment_clock(
       barrier_key, thread
   )
+  logging_info = _logging_info(
+      shared_memory, mesh_location, thread, source_info
+  )
   if isinstance(barrier, memory.ClusterBarrier):
     barrier.arrive(
         mesh_location=mesh_location,
         thread=thread,
         clock=clock,
-        logging_info=memory.GPULoggingInfo(mesh_location, thread, source_info),
+        logging_info=logging_info,
     )
   elif isinstance(barrier, memory.Barrier):
-    barrier.arrive(
-        thread,
-        clock,
-        memory.GPULoggingInfo(mesh_location, thread, source_info),
-    )
+    barrier.arrive(thread, clock, logging_info)
   else:
     raise ValueError(f"Unsupported barrier type: {type(barrier)}")
   return token
@@ -1243,7 +1248,7 @@ def call_barrier_arrive(
     allocation_key_as_array: jax.Array,
     source_info: source_info_util.SourceInfo | None = None,
 ):
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(_barrier_arrive, source_info=source_info),
       TOKEN_SHAPE_DTYPE,
       token,
@@ -1284,7 +1289,9 @@ def _named_barrier(
       thread, int(barrier_id), num_threads // gpu_primitives.WARPGROUP_SIZE
   )
   clock = shared_memory.incr_clock(thread) if shared_memory.detect_races else None
-  logging_info = memory.GPULoggingInfo(mesh_location, thread, source_info)
+  logging_info = _logging_info(
+      shared_memory, mesh_location, thread, source_info
+  )
   barrier.arrive(thread, clock, logging_info)
   if sync:
     barrier.wait(thread, logging_info)
@@ -1301,7 +1308,7 @@ def call_named_barrier(
     sync: bool,
     source_info: source_info_util.SourceInfo | None = None,
 ):
-  return callback.io_callback_numpy_inputs(
+  return callback.io_callback_host(
       functools.partial(
           _named_barrier,
           num_threads=num_threads,
