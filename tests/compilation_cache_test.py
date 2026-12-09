@@ -214,6 +214,81 @@ class CompilationCacheTest(CompilationCacheTestCase):
     self.assertIsNotNone(cc._cache)
     self.assertTrue(cc._cache_initialized)
 
+  def test_reentrant_listener_and_logger_can_reset_cache_without_deadlock(self):
+    # Synchronous monitoring listeners and logging handlers run after
+    # `_cache_initialized_mutex` is released, so calling `reset_cache()` inside
+    # them cannot self-deadlock on the non-reentrant lock.
+    backend = xla_bridge.get_backend()
+    path = self.create_tempdir().full_path
+    seen_events: list[str] = []
+    seen_logs: list[str] = []
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def listener(event: str) -> None:
+      if event in (
+          "/jax/compilation_cache/tasks_using_cache",
+          "/jax/compilation_cache/task_disabled_cache",
+      ):
+        seen_events.append(event)
+        cc.reset_cache()
+
+    class ReentrantHandler(logging.Handler):
+      def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        if "Initialized persistent compilation cache" in msg and not seen_logs:
+          seen_logs.append(msg)
+          cc.reset_cache()
+
+    handler = ReentrantHandler(level=logging.DEBUG)
+    prev_level = cc.logger.level
+
+    def run_checks() -> None:
+      try:
+        cc.reset_cache()
+        with config.enable_compilation_cache(True):
+          results.append(cc.is_cache_used(backend))
+        with config.enable_compilation_cache(False):
+          results.append(cc.is_cache_used(backend))
+        with (
+            config.enable_compilation_cache(True),
+            config.compilation_cache_dir(path),
+        ):
+          cc._initialize_cache()
+      except BaseException as exc:  # pylint: disable=broad-exception-caught
+        errors.append(exc)
+
+    monitoring.register_event_listener(listener)
+    cc.logger.addHandler(handler)
+    cc.logger.setLevel(logging.DEBUG)
+    try:
+      worker = threading.Thread(target=run_checks, daemon=True)
+      worker.start()
+      worker.join(timeout=10)
+      self.assertFalse(
+          worker.is_alive(),
+          "listener or logger calling reset_cache() deadlocked",
+      )
+    finally:
+      cc.logger.removeHandler(handler)
+      cc.logger.setLevel(prev_level)
+      monitoring.unregister_event_listener(listener)
+
+    self.assertEqual(errors, [])
+    self.assertEqual(results, [True, False])
+    self.assertEqual(
+        seen_events,
+        [
+            "/jax/compilation_cache/tasks_using_cache",
+            "/jax/compilation_cache/task_disabled_cache",
+        ],
+    )
+    self.assertLen(seen_logs, 1)
+    self.assertIsNone(cc._cache)
+    self.assertFalse(cc._cache_initialized)
+    self.assertFalse(cc._cache_checked)
+    self.assertFalse(cc._cache_used)
+
   def test_get_no_executable(self):
     computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
     devices = xc.DeviceList((jax.local_devices()[0],))
