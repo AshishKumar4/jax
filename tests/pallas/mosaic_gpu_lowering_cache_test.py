@@ -403,6 +403,87 @@ class LoweringCacheTest(harness.LoweringCacheTestCase):
     self.assertIn("sha256", result["seal"]["reason"])
     self.assertIn("lowering.py", result["seal"]["reason"])
 
+  def test_a_warm_seal_cache_skips_rehashing_and_still_catches_in_place_edits(self):
+    site = self.tmp / "site"
+    shutil.copytree(self._site, site)
+    first = self.run_child(site=site, report_seal=True)
+    second = self.run_child(site=site, report_seal=True)
+    self.assertEqual(first["runs"][0]["events"], ["miss"], first)
+    self.assertEqual(second["runs"][0]["events"], ["hit"], second)
+    self.assertTrue(first["seal"]["sealed"], first["seal"])
+    self.assertTrue(second["seal"]["sealed"], second["seal"])
+    self.assertEqual(first["seal"]["digest"], second["seal"]["digest"])
+    self.assertEqual(first["seal"]["files"], second["seal"]["files"])
+    self.assertEqual(first["seal"]["bytes"], second["seal"]["bytes"])
+    self.assertGreater(first["seal"]["hashed_files"], 0)
+    self.assertEqual(second["seal"]["hashed_files"], 0)
+
+    # Corrupting the on-disk seal cache (including deeply nested JSON that
+    # exceeds the parser's recursion limit) falls back to hashing and heals it.
+    seal_dir = self.cache_dir / "mosaic_gpu_lowering_seal"
+    (seal_file,) = sorted(seal_dir.glob("v1-*.json"))
+    for bad in ("{corrupt", "[" * 2000 + "]" * 2000):
+      seal_file.write_text(bad)
+      healed = self.run_child(site=site, report_seal=True)
+      self.assertEqual(healed["runs"][0]["events"], ["hit"], healed)
+      self.assertEqual(healed["seal"]["hashed_files"], healed["seal"]["files"])
+      reused = self.run_child(site=site, report_seal=True)
+      self.assertEqual(reused["seal"]["hashed_files"], 0)
+
+    # Editing an installed file in place with identical byte length and a
+    # restored mtime still changes ctime and must unseal the next process.
+    victim = site / "jax" / "_src" / "pallas" / "mosaic_gpu" / "lowering.py"
+    before = victim.stat()
+    data = victim.read_bytes()
+    edited = data.replace(b"Copyright 2024", b"Copyright 2025", 1)
+    self.assertNotEqual(edited, data)
+    self.assertEqual(len(edited), len(data))
+    victim.write_bytes(edited)
+    os.utime(victim, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = victim.stat()
+    self.assertEqual((after.st_size, after.st_mtime_ns),
+                     (before.st_size, before.st_mtime_ns))
+    tampered = self.run_child(site=site, report_seal=True)
+    self.assertEqual(tampered["runs"][0]["events"], ["unsealed"], tampered)
+    self.assertFalse(tampered["seal"]["sealed"])
+    self.assertIn("sha256", tampered["seal"]["reason"])
+    self.assertIn("lowering.py", tampered["seal"]["reason"])
+
+  def test_racy_clean_timestamps_and_read_only_seal_cache_dir_are_safe(self):
+    import time as time_mod  # pylint: disable=g-import-not-at-top
+
+    site = self.tmp / "site-racy"
+    shutil.copytree(self._site, site)
+
+    # Read-only seal cache directory must still seal cleanly without crashing.
+    self.cache_dir = self.tmp / "ro-cache"
+    ro_seal_dir = self.cache_dir / "mosaic_gpu_lowering_seal"
+    ro_seal_dir.mkdir(parents=True)
+    if os.geteuid() != 0:
+      ro_seal_dir.chmod(0o555)
+      self.addCleanup(ro_seal_dir.chmod, 0o755)
+      ro_result = self.run_child(site=site, report_seal=True)
+      self.assertEqual(ro_result["runs"][0]["events"], ["miss"], ro_result)
+      self.assertTrue(ro_result["seal"]["sealed"], ro_result["seal"])
+      self.assertEqual(
+          ro_result["seal"]["hashed_files"], ro_result["seal"]["files"]
+      )
+
+    # A file whose timestamp is not strictly before the racy-clean cutoff
+    # (here, stamped ahead of current wall time) is verified by hashing on
+    # every process and never trusted from the stat cache, while all settled
+    # sibling files still reuse the stat cache.
+    self.cache_dir = self.tmp / "racy-cache"
+    victim = site / "jax" / "_src" / "pallas" / "mosaic_gpu" / "lowering.py"
+    future_ns = time_mod.time_ns() + 60_000_000_000
+    os.utime(victim, ns=(future_ns, future_ns))
+    first = self.run_child(site=site, report_seal=True)
+    second = self.run_child(site=site, report_seal=True)
+    self.assertTrue(first["seal"]["sealed"], first["seal"])
+    self.assertTrue(second["seal"]["sealed"], second["seal"])
+    self.assertEqual(second["runs"][0]["events"], ["hit"], second)
+    self.assertEqual(second["seal"]["hashed_files"], 1)
+
   def test_an_installation_with_no_record_is_unsealed(self):
     site = self.tmp / "site"
     harness.make_site(site, with_record=False)

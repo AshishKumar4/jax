@@ -49,11 +49,14 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import csv
 import enum
 import hashlib
 import importlib.metadata
 import importlib.util
+import json
 import os
+import platform
 import posixpath
 import re
 import stat
@@ -77,6 +80,12 @@ SEALED_MODULE_ROOTS = frozenset({"jax", "jaxlib"})
 _SEAL_ROOTS: Sequence[str] | None = None
 
 _LEN = struct.Struct("<Q")
+
+_SEAL_CACHE_SUBDIRECTORY = "mosaic_gpu_lowering_seal"
+_SEAL_CACHE_VERSION = 1
+_SEAL_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_RACY_CLEAN_MARGIN_NS = 100_000_000
+_COARSE_RACY_CLEAN_MARGIN_NS = 1_100_000_000
 
 EXTENSION_SUFFIXES = (".so", ".pyd", ".dylib")
 
@@ -132,6 +141,7 @@ class Seal:
       verified_modules: frozenset[str] = frozenset(),
       sources: dict[str, tuple[str, str]] | None = None,
       source_digests: dict[str, bytes] | None = None,
+      hashed_file_count: int | None = None,
   ):
     # The sha256 of the distributions' RECORDs; None if unsealed.
     self.digest = digest
@@ -144,6 +154,9 @@ class Seal:
     self.seconds = seconds
     self.file_count = file_count
     self.byte_count = byte_count
+    self.hashed_file_count = (
+        file_count if hashed_file_count is None else hashed_file_count
+    )
     # The sha256 RECORD lists for each file, by the name it gives it.
     self._hashes = hashes or {}
     # The loaded modules whose files were checked against RECORD, and the lock
@@ -520,11 +533,278 @@ def _hash_file(item: tuple[str, str]) -> tuple[str | None, int]:
   return None, size
 
 
-def _compute_seal() -> Seal:
+_StatCacheEntry = tuple[str, str, int, int, int, int, int]
+
+
+def _racy_clean_margin_ns(mtime_ns: int, ctime_ns: int) -> int:
+  # Filesystems with 1-second timestamp granularity yield exact-second stamps;
+  # require a >1s quiet window there instead of the sub-second jiffy margin.
+  if mtime_ns % 1_000_000_000 == 0 and ctime_ns % 1_000_000_000 == 0:
+    return _COARSE_RACY_CLEAN_MARGIN_NS
+  return _RACY_CLEAN_MARGIN_NS
+
+
+def _is_stat_settled(st: os.stat_result, before_ns: int) -> bool:
+  margin = _racy_clean_margin_ns(st.st_mtime_ns, st.st_ctime_ns)
+  cutoff = before_ns - margin
+  return st.st_mtime_ns < cutoff and st.st_ctime_ns < cutoff
+
+
+def _stat_tuple(st: os.stat_result) -> tuple[int, int, int, int, int]:
+  return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _lstat_regular(path: str) -> os.stat_result | None:
+  try:
+    st = os.lstat(path)
+  except OSError:
+    return None
+  return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _resolve_path(
+    path: str,
+    lst: os.stat_result | None,
+    parent_cache: dict[str, str],
+) -> str:
+  if lst is not None:
+    parent, base = os.path.split(path)
+    if parent and base not in ("", ".", ".."):
+      real_parent = parent_cache.get(parent)
+      if real_parent is None:
+        real_parent = parent_cache[parent] = os.path.realpath(parent)
+      return os.path.join(real_parent, base)
+  return os.path.realpath(path)
+
+
+def _read_distribution_record(
+    name: str, dist: importlib.metadata.Distribution
+) -> tuple[bytes, list[tuple[str, str, str]], str, str | None]:
+  """Reads a distribution's RECORD bytes and sha256 entries once."""
+  raw_path = getattr(dist, "_path", None)
+  if (
+      isinstance(dist, importlib.metadata.PathDistribution)
+      and isinstance(raw_path, (str, os.PathLike))
+  ):
+    dist_info = os.fspath(raw_path)
+    if os.path.basename(dist_info).endswith(".dist-info"):
+      site_root = os.path.dirname(dist_info)
+      record_path = os.path.join(dist_info, "RECORD")
+      try:
+        with open(record_path, "rb") as f:
+          record = f.read()
+      except FileNotFoundError:
+        return (
+            b"", [], site_root,
+            f"{name} has no RECORD (an editable or source install)",
+        )
+      except OSError as e:
+        return b"", [], site_root, f"{name}'s RECORD cannot be read ({e.strerror})"
+      try:
+        text = record.decode("utf-8")
+      except UnicodeDecodeError:
+        return b"", [], site_root, f"{name}'s RECORD is not valid UTF-8"
+      record_rows = 0
+      parsed: list[tuple[str, str, str]] = []
+      for row in csv.reader(text.splitlines()):
+        if not row:
+          continue
+        rel_raw = row[0]
+        rel_posix = rel_raw.replace("\\", "/")
+        if (
+            posixpath.basename(rel_posix) == "RECORD"
+            and posixpath.basename(posixpath.dirname(rel_posix)).endswith(".dist-info")
+        ):
+          record_rows += 1
+        hash_spec = row[1] if len(row) > 1 else ""
+        if not hash_spec:
+          continue
+        mode, sep, value = hash_spec.partition("=")
+        if not sep or mode != "sha256":
+          return (
+              b"", [], site_root,
+              f"{name}'s RECORD lists {mode} for {rel_posix}",
+          )
+        path = os.path.join(site_root, rel_raw)
+        parsed.append((path, rel_posix, value))
+      if record_rows != 1:
+        return (
+            b"", [], site_root,
+            f"{name} has no RECORD (an editable or source install)",
+        )
+      if not parsed:
+        return b"", [], site_root, f"{name}'s RECORD lists no file hashes"
+      return record, parsed, site_root, None
+
+  files = dist.files
+  records = [
+      f for f in files or ()
+      if f.name == "RECORD" and f.parent.name.endswith(".dist-info")
+  ]
+  if len(records) != 1:
+    return (
+        b"", [], "",
+        f"{name} has no RECORD (an editable or source install)",
+    )
+  record_loc = dist.locate_file(records[0])
+  try:
+    record = record_loc.read_bytes()
+  except OSError as e:
+    return b"", [], "", f"{name}'s RECORD cannot be read ({e.strerror})"
+  site_root = os.path.dirname(os.path.dirname(str(record_loc)))
+  parsed = []
+  for f in files or ():
+    if f.hash is None:
+      continue
+    if f.hash.mode != "sha256":
+      return b"", [], site_root, f"{name}'s RECORD lists {f.hash.mode} for {f}"
+    parsed.append((str(dist.locate_file(f)), f.as_posix(), f.hash.value))
+  if not parsed:
+    return b"", [], site_root, f"{name}'s RECORD lists no file hashes"
+  return record, parsed, site_root, None
+
+
+def _seal_cache_path(
+    cache_dir: str,
+    manifest_digest: bytes,
+    dist_roots: Sequence[tuple[str, str]],
+) -> str:
+  key = hashlib.sha256()
+  key.update(_framed(
+      f"v{_SEAL_CACHE_VERSION}".encode(),
+      manifest_digest,
+      platform.node().encode("utf-8", "surrogatepass"),
+  ))
+  for dist_name, root in dist_roots:
+    real_root = os.path.realpath(root) if root else ""
+    try:
+      st = os.stat(real_root) if real_root else None
+      root_id = f"{st.st_dev}:{st.st_ino}" if st is not None else ""
+    except OSError:
+      root_id = ""
+    key.update(_framed(
+        dist_name.encode(),
+        root.encode("utf-8", "surrogatepass"),
+        real_root.encode("utf-8", "surrogatepass"),
+        root_id.encode(),
+    ))
+  return os.path.join(
+      cache_dir,
+      _SEAL_CACHE_SUBDIRECTORY,
+      f"v{_SEAL_CACHE_VERSION}-{key.hexdigest()[:32]}.json",
+  )
+
+
+def _load_seal_cache(
+    path: str, manifest_hex: str
+) -> dict[str, _StatCacheEntry]:
+  try:
+    with open(path, "rb") as f:
+      raw = f.read(_SEAL_CACHE_MAX_BYTES + 1)
+    if len(raw) > _SEAL_CACHE_MAX_BYTES:
+      return {}
+    doc = json.loads(raw)
+  except (OSError, ValueError, TypeError, RecursionError):
+    return {}
+  if (
+      not isinstance(doc, dict)
+      or doc.get("version") != _SEAL_CACHE_VERSION
+      or doc.get("manifest") != manifest_hex
+  ):
+    return {}
+  raw_entries = doc.get("entries")
+  if not isinstance(raw_entries, dict):
+    return {}
+  loaded: dict[str, _StatCacheEntry] = {}
+  for entry_path, values in raw_entries.items():
+    if (
+        isinstance(entry_path, str)
+        and isinstance(values, list)
+        and len(values) == 7
+        and isinstance(values[0], str)
+        and isinstance(values[1], str)
+        and all(type(v) is int for v in values[2:])
+    ):
+      loaded[entry_path] = (
+          values[0], values[1], values[2], values[3],
+          values[4], values[5], values[6],
+      )
+  return loaded
+
+
+def _write_seal_cache(
+    path: str,
+    manifest_hex: str,
+    entries: dict[str, _StatCacheEntry],
+) -> None:
+  directory = os.path.dirname(path)
+  tmp = os.path.join(
+      directory,
+      f".{os.path.basename(path)}.{os.getpid()}.{threading.get_ident()}"
+      f".{time.monotonic_ns()}.tmp",
+  )
+  payload = json.dumps(
+      {
+          "version": _SEAL_CACHE_VERSION,
+          "manifest": manifest_hex,
+          "entries": {k: list(v) for k, v in entries.items()},
+      },
+      sort_keys=True,
+      separators=(",", ":"),
+  ).encode("utf-8")
+  try:
+    os.makedirs(directory, exist_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+      with os.fdopen(fd, "wb") as f:
+        f.write(payload)
+    except BaseException:
+      try:
+        os.unlink(tmp)
+      except OSError:
+        pass
+      raise
+    os.replace(tmp, path)
+  except OSError:
+    try:
+      os.unlink(tmp)
+    except OSError:
+      pass
+
+
+def _verify_and_stat(
+    item: tuple[str, str, str, int],
+) -> tuple[str | None, int, _StatCacheEntry | None]:
+  path, expected, real_path, hash_start_ns = item
+  before = _lstat_regular(path)
+  problem, size = _hash_file((path, expected))
+  if problem is not None:
+    return problem, size, None
+  after = _lstat_regular(path)
+  if (
+      before is not None
+      and after is not None
+      and _stat_tuple(before) == _stat_tuple(after)
+      and before.st_size == size
+      and _is_stat_settled(before, hash_start_ns)
+  ):
+    return None, size, (
+        expected,
+        real_path,
+        before.st_dev,
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    )
+  return None, size, None
+
+
+def _compute_seal(cache_dir: str | None = None) -> Seal:
   start = time.perf_counter()
 
   def unsealed(reason: str) -> Seal:
-    return Seal(None, reason, {}, time.perf_counter() - start, 0, 0)
+    return Seal(None, reason, {}, time.perf_counter() - start, 0, 0, hashed_file_count=0)
 
   roots = _SEAL_ROOTS
   found = (
@@ -547,50 +827,92 @@ def _compute_seal() -> Seal:
   manifest = hashlib.sha256()
   entries: list[tuple[str, str]] = []
   names: dict[str, str] = {}
+  dist_roots: list[tuple[str, str]] = []
   for name in sorted(dists):
-    dist = dists[name]
-    files = dist.files
-    records = [
-        f for f in files or ()
-        if f.name == "RECORD" and f.parent.name.endswith(".dist-info")
-    ]
-    if len(records) != 1:
-      return unsealed(f"{name} has no RECORD (an editable or source install)")
-    try:
-      record = dist.locate_file(records[0]).read_bytes()
-    except OSError as e:
-      return unsealed(f"{name}'s RECORD cannot be read ({e.strerror})")
+    record, parsed, site_root, problem = _read_distribution_record(name, dists[name])
+    if problem is not None:
+      return unsealed(problem)
+    dist_roots.append((name, site_root))
     manifest.update(name.encode())
     manifest.update(b"\0")
     manifest.update(_LEN.pack(len(record)))
     manifest.update(record)
-    hashed = 0
-    for f in files or ():
-      if f.hash is None:
-        continue
-      if f.hash.mode != "sha256":
-        return unsealed(f"{name}'s RECORD lists {f.hash.mode} for {f}")
-      path = str(dist.locate_file(f))
-      entries.append((path, f.hash.value))
-      names[path] = f.as_posix()
-      hashed += 1
-    if not hashed:
-      return unsealed(f"{name}'s RECORD lists no file hashes")
+    for path, rel_posix, expected in parsed:
+      entries.append((path, expected))
+      names[path] = rel_posix
 
-  workers = min(8, os.cpu_count() or 1)
+  manifest_digest = manifest.digest()
+  manifest_hex = manifest_digest.hex()
+  cache_path = (
+      _seal_cache_path(cache_dir, manifest_digest, dist_roots)
+      if cache_dir else None
+  )
+  cached_entries = (
+      _load_seal_cache(cache_path, manifest_hex) if cache_path else {}
+  )
+
+  check_start_ns = time.time_ns()
+  parent_cache: dict[str, str] = {}
+  real_paths: dict[str, str] = {}
+  to_hash: list[tuple[str, str, str, int]] = []
+  next_cache_entries: dict[str, _StatCacheEntry] = {}
   total_bytes = 0
-  with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-    for problem, size in pool.map(_hash_file, entries):
+
+  for path, expected in entries:
+    lst = _lstat_regular(path)
+    real_path = _resolve_path(path, lst, parent_cache)
+    real_paths[path] = real_path
+    cached = cached_entries.get(path)
+    if (
+        cached is not None
+        and lst is not None
+        and cached[0] == expected
+        and cached[1] == real_path
+        and cached[2:] == _stat_tuple(lst)
+        and _is_stat_settled(lst, check_start_ns)
+    ):
+      total_bytes += lst.st_size
+      next_cache_entries[path] = cached
+    else:
+      to_hash.append((path, expected, real_path, 0))
+
+  hashed_file_count = len(to_hash)
+  if to_hash:
+    hash_start_ns = time.time_ns()
+    work = [(p, e, r, hash_start_ns) for p, e, r, _ in to_hash]
+    if len(work) == 1:
+      problem, size, cache_record = _verify_and_stat(work[0])
       total_bytes += size
       if problem is not None:
         return unsealed(problem)
+      if cache_record is not None:
+        next_cache_entries[work[0][0]] = cache_record
+    else:
+      workers = min(8, os.cpu_count() or 1)
+      with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for (path, _, _, _), (problem, size, cache_record) in zip(
+            work, pool.map(_verify_and_stat, work)
+        ):
+          total_bytes += size
+          if problem is not None:
+            return unsealed(problem)
+          if cache_record is not None:
+            next_cache_entries[path] = cache_record
+
+  if (
+      cache_path is not None
+      and next_cache_entries
+      and next_cache_entries != cached_entries
+  ):
+    _write_seal_cache(cache_path, manifest_hex, next_cache_entries)
 
   sealed_files: dict[str, str] = {}
   hashes: dict[str, str] = {}
   for path, expected in entries:
-    sealed_files[os.path.normpath(path)] = names[path]
-    sealed_files[os.path.realpath(path)] = names[path]
-    hashes[names[path]] = expected
+    rel = names[path]
+    sealed_files[os.path.normpath(path)] = rel
+    sealed_files[real_paths[path]] = rel
+    hashes[rel] = expected
   verified = set()
   for name, module in list(sys.modules.items()):
     verified.add(name)
@@ -611,9 +933,10 @@ def _compute_seal() -> Seal:
   if problem is not None:
     return unsealed(problem)
   return Seal(
-      manifest.digest(), None, sealed_files,
+      manifest_digest, None, sealed_files,
       time.perf_counter() - start, len(entries), total_bytes,
       hashes, frozenset(verified), sources=sources, source_digests=source_digests,
+      hashed_file_count=hashed_file_count,
   )
 
 
@@ -664,7 +987,7 @@ _lock = threading.RLock()
 _seal: Seal | None = None
 
 
-def seal() -> Seal:
+def seal(cache_dir: str | None = None) -> Seal:
   """The process's code identity, computed on first use.
 
   What it cannot establish (a file that differs or cannot be read, no RECORD) is
@@ -674,5 +997,5 @@ def seal() -> Seal:
   global _seal
   with _lock:
     if _seal is None:
-      _seal = _compute_seal()
+      _seal = _compute_seal(cache_dir=cache_dir)
     return _seal

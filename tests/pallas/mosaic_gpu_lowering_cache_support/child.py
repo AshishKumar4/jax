@@ -540,7 +540,9 @@ def run(case):
     seal = cache_seal.seal()
     result["seal"] = {
         "sealed": seal.digest is not None, "reason": seal.reason,
+        "digest": None if seal.digest is None else seal.digest.hex(),
         "seconds": seal.seconds, "files": seal.file_count,
+        "hashed_files": seal.hashed_file_count,
         "bytes": seal.byte_count,
     }
   return result

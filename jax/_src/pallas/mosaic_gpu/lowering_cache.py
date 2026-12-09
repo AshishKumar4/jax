@@ -669,7 +669,7 @@ def lower_unpipelined_jaxpr_to_module(
     _verification.ask()
 
   try:
-    code = sealing.seal()
+    code = sealing.seal(cache_dir=directory)
     if code.digest is None:
       raise sealing.Unsealed(code.reason)
     code.verify_loaded()
