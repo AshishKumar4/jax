@@ -21,11 +21,15 @@ from collections.abc import Sequence
 import copy
 import enum
 from functools import partial
+import hashlib
+import json
 import logging
+import threading
 import time
 from typing import Any
 import warnings
 
+from jax._src import cache_key as cache_key_lib
 from jax._src import compilation_cache
 from jax._src import config as config
 from jax._src import distributed
@@ -479,15 +483,35 @@ def compile_or_get_cached(
   is_multi_process = len(executable_devices.process_indices) > 1
 
   # An early-exit compile (XLA stops after a pass, as a peak-memory probe asks)
-  # serializes its options alone, which deserialize as no executable: where the
-  # persistent cache is used, it reads nothing of it (a PGLE profile's entry
-  # included) and writes nothing to it. A stock jaxlib states no early exit,
-  # and makes none.
-  if (compilation_cache.is_cache_used(backend)
-      and getattr(compile_options, "is_early_exit", False)):
+  # serializes its options alone, which deserialize as no executable: it reads
+  # nothing of the persistent cache (a PGLE profile's entry included), writes
+  # nothing to it and takes part in no agreement on it, whether or not this
+  # process uses the cache, as each of its peers compiles it the same way. A
+  # stock jaxlib states no early exit, and makes none.
+  if getattr(compile_options, "is_early_exit", False):
     return backend_compile_and_load(
         backend, computation, executable_devices, compile_options,
         host_callbacks)
+
+  # A multi-process program's processes settle together each choice the
+  # persistent cache makes (`_CacheAgreement`): whether to use it, whether to
+  # take a PGLE-optimized entry, whether to read the program or compile it.
+  agreement = None
+  if (config.agree_cache_reads_between_hosts.value
+      and is_multi_process
+      and distributed.global_state.client is not None):
+    try:
+      agreement = _CacheAgreement(
+          distributed.global_state.client, backend, executable_devices,
+          computation, compile_options, module_name, host_callbacks)
+    except _jax.JaxRuntimeError as ex:
+      # The request has no identity to agree under, as it has no cache key:
+      # this process, as each of its peers would, compiles it uncached.
+      logger.error("compile_or_get_cached: unable to name the cache agreement "
+                   "for '%s', compiling it uncached: %s", module_name, ex)
+      return backend_compile_and_load(
+          backend, computation, executable_devices, compile_options,
+          host_callbacks)
 
   # cache_key: may be None if compilation caching is disabled
   cache_key, compile_options = _resolve_compilation_strategy(
@@ -498,7 +522,11 @@ def compile_or_get_cached(
     pgle_profiler,
     is_multi_process,
     module_name,
+    agreement,
   )
+
+  if agreement is not None:
+    agreement.settled(cache_key)
 
   if cache_key is None:
     return backend_compile_and_load(
@@ -507,12 +535,18 @@ def compile_or_get_cached(
 
   monitoring.record_event('/jax/compilation_cache/compile_requests_use_cache')
 
-  # A compile-only client reads an entry back as an unloaded executable.
-  cache_retrieval_start = time.monotonic()
-  retrieved_executable, retrieved_compile_time = _cache_read(
-      module_name, cache_key, compile_options, backend, executable_devices,
-      host_callbacks)
-  cache_retrieval_time = time.monotonic() - cache_retrieval_start
+  # A compile-only client reads an entry back as an unloaded executable. Under
+  # an agreement, each process takes the executable it loaded before it stated
+  # its cache, where every process loaded it, and none where they compile.
+  if agreement is None:
+    cache_retrieval_start = time.monotonic()
+    retrieved_executable, retrieved_compile_time = _cache_read(
+        module_name, cache_key, compile_options, backend, executable_devices,
+        host_callbacks)
+    cache_retrieval_time = time.monotonic() - cache_retrieval_start
+  else:
+    retrieved_executable, retrieved_compile_time, cache_retrieval_time = (
+        agreement.taken(cache_key))
 
   if retrieved_executable is not None:
     assert retrieved_compile_time is not None
@@ -528,8 +562,12 @@ def compile_or_get_cached(
 
     return retrieved_executable
   util.test_event("compile_after_persistent_compilation_miss")
+  # Under an agreement every process compiles: a compile only the first
+  # process entered would leave its peers waiting for its binary while it
+  # waits inside a compile they never enter.
   if (
       config.share_binary_between_hosts.value
+      and agreement is None
       and is_multi_process
       and distributed.global_state.client is not None
   ):
@@ -588,6 +626,7 @@ def _resolve_compilation_strategy(
     pgle_profiler: profiler.PGLEProfiler | None,
     is_multi_process: bool,
     module_name: str,
+    agreement: _CacheAgreement | None = None,
 ) -> tuple[str | None, xc.CompileOptions]:
   is_auto_pgle_used = (
       config.enable_pgle.value and config.pgle_profiling_runs.value > 0
@@ -619,9 +658,19 @@ def _resolve_compilation_strategy(
   # This can be None if cache key generation fails or caching is disabled
   cache_key = get_cache_key(first_pass_compile_options)
 
+  if agreement is not None:
+    # Every process states what its cache gave it, and uses its cache only
+    # where every process can: one that could not derive a key, or uses no
+    # cache, states so and compiles beside its peers.
+    agreement.state(cache_key, first_pass_compile_options,
+                    pgle_optimized_cache_key, compile_options)
+    if not agreement.cached:
+      cache_key = pgle_optimized_cache_key = None
+
   if cache_key is not None and pgle_optimized_cache_key is not None:
     # The compilation cache is enabled and AutoPGLE is enabled/expected
-    if _is_executable_in_cache(backend, pgle_optimized_cache_key):
+    if (agreement.held(pgle_optimized_cache_key) if agreement is not None
+        else _is_executable_in_cache(backend, pgle_optimized_cache_key)):
       if config.compilation_cache_expect_pgle.value:
         logger.info(f"PGLE-optimized {module_name} loaded from compilation cache")
       # No need to record N profiles in this case
@@ -875,6 +924,150 @@ def _should_raise_persistent_cache_error(ex: Exception) -> bool:
       config.raise_persistent_cache_errors.value or
       isinstance(ex, compilation_cache.CacheVerificationError)
   )
+
+
+class _CacheAgreement:
+  """What the processes of one multi-process program settle together of their
+  persistent caches (`jax_agree_cache_reads_between_hosts`), in one round over
+  the distributed client: each states whether it uses its cache with a key, and
+  which of the program's entries its cache gave it, loaded (`state`): the
+  PGLE-optimized one, else the first pass's, as JAX reads them. The processes
+  use their caches only where every one does (`cached`), and take an entry only
+  where every one loaded it (`held`), each the executable it loaded
+  (`taken`): otherwise every process compiles, so none skips a compile its
+  peers enter together (GPU autotuning sharded across hosts waits for every
+  process), as one whose entry is present but unreadable, or evicted between
+  a probe and a read, otherwise would. JAX writes every entry from process 0
+  alone (`_cache_write`): processes that read one cache hold what process 0
+  wrote, and where each keeps a cache of its own, only process 0's holds a
+  program, so every process compiles it again.
+
+  The round is named by the program's processes and the request itself: its
+  key as the persistent cache derives it, invariant across processes (the
+  module canonicalized, device assignment stripped), with its FDO profile
+  overridden, which each process holds locally until PGLE shares it, and the
+  memory limit that key leaves out (`_memory_limit`). A process that uses no
+  cache names it so too, and requests at two limits never pair; requests alike,
+  made again, take rounds in turn. It is two barriers of the coordination
+  service among those processes, each bounded by
+  `jax_agree_cache_reads_between_hosts_timeout_ms`, whose expiry fails the
+  compile with the service's account of the processes that never stated (one
+  naming another request among them); the first process deletes the round once
+  every process has read it. Once the key is chosen (`settled`), each process
+  logs the keys stated, the processes holding it and the choice, a warning
+  where the processes' caches or keys differ, and records a read it declined
+  (/jax/compilation_cache/cache_reads_declined)."""
+
+  _occurrences: dict[str, int] = {}
+  _occurring = threading.Lock()
+
+  def __init__(self, global_client: lib._jax.DistributedRuntimeClient,
+               backend: xc.Client, executable_devices: xc.DeviceList,
+               computation: ir.Module, compile_options: xc.CompileOptions,
+               module_name: str, host_callbacks: Sequence[Any]):
+    self._client = global_client
+    self._backend = backend
+    self._devices = executable_devices
+    self._processes = sorted(executable_devices.process_indices)
+    self._module_name = module_name
+    self._host_callbacks = host_callbacks
+    unprofiled = copy.deepcopy(compile_options)
+    unprofiled.executable_build_options.fdo_profile = b"agreed"
+    request = cache_key_lib.get(
+        computation, executable_devices, unprofiled, backend,
+        ignore_custom_partitioning=(
+            config.remove_custom_partitioning_ptr_from_cache_key.value))
+    participants = ",".join(map(str, self._processes))
+    self._request = (
+        hashlib.sha256(participants.encode()).hexdigest()[:16] + "/"
+        + hashlib.sha256(
+            f"{request}/limit{_memory_limit(compile_options)}".encode()
+        ).hexdigest())
+    self._loaded: dict[str, tuple[xc.LoadedExecutable, int, float]] = {}
+    self._stated: dict[int, dict] = {}
+    self.cached = False
+
+  def _load(self, key: str, compile_options: xc.CompileOptions) -> bool:
+    """Whether this process's cache gave it the program under `key`, loaded
+    with `compile_options` and kept for `taken`."""
+    began = time.monotonic()
+    executable, compile_time = _cache_read(
+        self._module_name, key, compile_options, self._backend, self._devices,
+        self._host_callbacks)
+    if executable is None:
+      return False
+    assert compile_time is not None
+    self._loaded[key] = (executable, compile_time, time.monotonic() - began)
+    return True
+
+  def state(self, cache_key: str | None,
+            first_pass_options: xc.CompileOptions, pgle_key: str | None,
+            pgle_options: xc.CompileOptions) -> None:
+    """State this process's cache, its PGLE-optimized entry loaded where it
+    holds one and its first pass's entry where not, and read every process's,
+    in one round."""
+    if cache_key is not None and not (
+        pgle_key is not None and self._load(pgle_key, pgle_options)):
+      self._load(cache_key, first_pass_options)
+    word = json.dumps({"key": cache_key, "held": sorted(self._loaded)})
+    with self._occurring:
+      occurrence = self._occurrences[self._request] = (
+          self._occurrences.get(self._request, -1) + 1)
+    directory = f"jax_cache_read/{self._request}/{occurrence}"
+    process_id = distributed.global_state.process_id
+    timeout_ms = config.agree_cache_reads_between_hosts_timeout_ms.value
+    self._client.key_value_set(f"{directory}/{process_id}", word)
+    try:
+      self._client.wait_at_barrier(f"{directory}/stated", timeout_ms,
+                                   self._processes)
+      self._stated = {
+          int(entry.rsplit("/", 1)[-1]): json.loads(value)
+          for entry, value in self._client.key_value_dir_get(directory)}
+      self._client.wait_at_barrier(f"{directory}/read", timeout_ms,
+                                   self._processes)
+    except _jax.JaxRuntimeError as error:
+      raise RuntimeError(
+          f"the processes {self._processes} compiling '{self._module_name}' did "
+          f"not all state within {timeout_ms / 1000:.0f} s whether their "
+          f"persistent compilation caches hold it (its request "
+          f"{self._request}, occurrence {occurrence}): {error}") from error
+    if process_id == self._processes[0]:
+      self._client.key_value_delete(directory)
+    self.cached = None not in {said["key"] for said in self._stated.values()}
+
+  def _holders(self, key: str | None) -> list[int]:
+    """The processes that loaded the program under `key`."""
+    return [process for process, said in sorted(self._stated.items())
+            if key is not None and key in said["held"]]
+
+  def held(self, key: str) -> bool:
+    """Whether every process loaded the program under `key`."""
+    return self.cached and len(self._holders(key)) == len(self._processes)
+
+  def settled(self, key: str | None) -> None:
+    """Log the choice made for `key`, the entry the processes read or compile
+    (None, uncached), and record a read this process declined."""
+    reads = key is not None and self.held(key)
+    holders = self._holders(key)
+    stated_keys = {said["key"] for said in self._stated.values()}
+    differ = len(stated_keys) > 1 or 0 < len(holders) < len(self._processes)
+    if self._loaded and not reads:
+      monitoring.record_event('/jax/compilation_cache/cache_reads_declined')
+    logger.log(
+        logging.WARNING if differ else logging.DEBUG,
+        "Persistent compilation cache for '%s': the processes state keys %s "
+        "and processes %s of %s loaded %r, so every process %s it",
+        self._module_name, sorted(map(str, stated_keys)), holders,
+        self._processes, key, "reads" if reads else "compiles")
+
+  def taken(self, key: str) -> tuple[xc.LoadedExecutable | None, int | None,
+                                     float]:
+    """The executable this process loaded under `key`, its compile time and
+    its load's seconds, where every process loaded it; else none. What it
+    loaded under any other key is dropped."""
+    loaded = self._loaded.pop(key, None) if self.held(key) else None
+    self._loaded.clear()
+    return (None, None, 0.0) if loaded is None else loaded
 
 
 def _is_executable_in_cache(backend, cache_key) -> bool:
