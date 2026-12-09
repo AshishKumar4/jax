@@ -233,6 +233,14 @@ index 6f847c2501c..06873ea9e12 100644
  xla_cc_test(
      name = "thunk_emitter_test",
      srcs = ["thunk_emitter_test.cc"],
+@@ -1098,6 +1140,7 @@ xla_cc_test(
+         "@com_google_absl//absl/synchronization",
+         "@com_google_absl//absl/types:optional_ref",
+         "@com_google_googletest//:gtest_main",
++        "@llvm-project//llvm:Support",
+         "@llvm-project//llvm:TargetParser",
+         "@llvm-project//llvm:ir_headers",
+     ],
 diff --git a/xla/service/gpu/instantiate_concurrently_test.cc b/xla/service/gpu/instantiate_concurrently_test.cc
 new file mode 100644
 index 00000000000..0ba4bb40cfe
@@ -956,6 +964,32 @@ index 1510cc0b48d..b51fc7f9c48 100644
    return EmitHloComputation(module->entry_computation());
  }
  
+@@ -3303,10 +3503,23 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+     VLOG(2) << "Constants LLVM module is empty; skipping target compilation.";
+   }
+ 
+-  absl::StatusOr<ThunkSequence> thunks = std::move(future_thunks).Await();
++  absl::StatusOr<ThunkSequence> thunks;
++  absl::StatusOr<std::vector<uint8_t>> constants_binary;
++  {
++    // Backend tasks on the shared compile thread pool acquire their own
++    // LLVMCommandLineOptionsLock before compiling to target code. Holding this
++    // thread's lock across Await() deadlocks when every compile-pool worker is
++    // blocked acquiring the lock with another compile's options ahead of these
++    // queued futures.
++    auto released_lock_keeper = llvm_options_lock.TemporarilyReleaseLock();
++    thunks = std::move(future_thunks).Await();
++    if (has_constants_module) {
++      constants_binary = std::move(future_constants_binary).Await();
++    }
++  }
+   if (has_constants_module) {
+     ABSL_ASSIGN_OR_RETURN(results.constants_binary,
+-                          std::move(future_constants_binary).Await());
++                          std::move(constants_binary));
+   }
+   ABSL_RETURN_IF_ERROR(thunks.status());
+   results.executable =
 diff --git a/xla/service/gpu/thunk_emitter.h b/xla/service/gpu/thunk_emitter.h
 index edbc9cdc6ab..442803b08b5 100644
 --- a/xla/service/gpu/thunk_emitter.h
@@ -1030,3 +1064,109 @@ index edbc9cdc6ab..442803b08b5 100644
    // Stores HloFusionAnalysis objects to ensure they outlive any asynchronous
    // operations that may hold references to them.
    std::vector<std::unique_ptr<HloFusionAnalysis>> analysis_garbage_collector_;
+diff --git a/xla/service/gpu/thunk_emitter_test.cc b/xla/service/gpu/thunk_emitter_test.cc
+index b855a454f85..847656d0217 100644
+--- a/xla/service/gpu/thunk_emitter_test.cc
++++ b/xla/service/gpu/thunk_emitter_test.cc
+@@ -21,6 +21,7 @@ limitations under the License.
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -32,6 +33,7 @@ limitations under the License.
+ #include "absl/types/optional_ref.h"
+ #include "llvm/IR/LLVMContext.h"
+ #include "llvm/IR/Module.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/TargetParser/Triple.h"
+ #include "xla/backends/cpu/target_machine_options.h"
+ #include "xla/backends/gpu/codegen/cubin_custom_kernel_compiler.h"
+@@ -58,6 +60,13 @@ namespace {
+ using ::absl_testing::StatusIs;
+ using ::testing::HasSubstr;
+ 
++llvm::cl::opt<int>& GetTestLlvmOption() {
++  static llvm::cl::opt<int>* option = new llvm::cl::opt<int>(
++      "xla-thunk-emitter-test-llvm-cl-opt", llvm::cl::init(0),
++      llvm::cl::Hidden);
++  return *option;
++}
++
+ constexpr absl::string_view kScheduledHloWithConstantAndFusion = R"hlo(
+ HloModule test, is_scheduled=true
+ 
+@@ -186,5 +195,71 @@ TEST_F(CompileModuleToLlvmIrTest,
+   EXPECT_TRUE(constants_compile_finished.load(std::memory_order_seq_cst));
+ }
+ 
++TEST_F(CompileModuleToLlvmIrTest,
++       ReleasesLlvmOptionsLockWhileAwaitingCompilePoolFutures) {
++  llvm::cl::opt<int>& test_option = GetTestLlvmOption();
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<VerifiedHloModule> module,
++      ParseAndReturnVerifiedModule(kScheduledHloWithConstantAndFusion));
++  ASSERT_OK_AND_ASSIGN(
++      GpuTopology gpu_topology,
++      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
++                                /*num_hosts_per_partition=*/1,
++                                /*num_devices_per_host=*/1));
++
++  // Acquire LLVMCommandLineOptionsLock with distinct options inside both the
++  // fusion and constants compile tasks on the single-threaded compile pool.
++  // Holding the caller's lock across either Await() deadlocks deterministically.
++  std::atomic<int> fusion_opt = 0;
++  std::atomic<int> constants_opt = 0;
++  auto llvm_compiler =
++      [&](llvm::Module& llvm_module,
++          absl::optional_ref<const GpuKernelSpec> spec,
++          absl::string_view kernel_fingerprint,
++          const se::DeviceDescription& descr,
++          const DebugOptions& opts) -> absl::StatusOr<std::vector<uint8_t>> {
++    llvm_ir::LLVMCommandLineOptionsLock other_options(
++        {"-xla-thunk-emitter-test-llvm-cl-opt=3"});
++    if (llvm_module.empty()) {
++      constants_opt.store(test_option.getValue(), std::memory_order_seq_cst);
++    } else {
++      fusion_opt.store(test_option.getValue(), std::memory_order_seq_cst);
++    }
++    return std::vector<uint8_t>{1};
++  };
++
++  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "compile", 1);
++  CubinCustomKernelCompiler kernel_compiler(
++      std::move(llvm_compiler),
++      gpu_topology.gpu_target_config().device_description,
++      module->config().debug_options(), gpu_topology,
++      llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), &thread_pool);
++
++  llvm::LLVMContext llvm_context;
++  GpuAliasInfo alias_info(gpu_topology.gpu_target_config().device_description);
++  BufferValue::SizeFunction buffer_size_bytes_function =
++      [](const BufferValue& buffer_value) {
++        return ShapeUtil::ByteSizeOf(buffer_value.shape(), /*pointer_size=*/8);
++      };
++  llvm_ir::LLVMCommandLineOptionsReleasableLock llvm_options_lock(
++      {"-xla-thunk-emitter-test-llvm-cl-opt=2"});
++  ASSERT_EQ(test_option.getValue(), 2);
++  MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
++
++  ASSERT_OK_AND_ASSIGN(
++      CompileModuleResults results,
++      CompileModuleToThunks(
++          module.get(), &llvm_context, nvptx::TargetTriple(),
++          nvptx::DataLayout(), se::cuda::kCudaPlatformId, gpu_topology,
++          &alias_info, std::move(buffer_size_bytes_function), llvm_options_lock,
++          &kernel_compiler, xla::cpu::TargetMachineOptions{},
++          &mlir_context_pool));
++  EXPECT_NE(results.executable, nullptr);
++  EXPECT_EQ(fusion_opt.load(std::memory_order_seq_cst), 3);
++  EXPECT_EQ(constants_opt.load(std::memory_order_seq_cst), 3);
++  EXPECT_TRUE(llvm_options_lock.IsLocked());
++  EXPECT_EQ(test_option.getValue(), 2);
++}
++
+ }  // namespace
+ }  // namespace xla::gpu

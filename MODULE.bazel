@@ -85,6 +85,9 @@ archive_override(
         # as the emitter's own dispatch decides (SpecializedCustomCall). They run on a pool of their own, never
         # the compile threads: a Mosaic GPU instantiation waits on the LLVM options lock with its own options
         # while another compile holds it and waits for its kernels on those threads (Dew row 8602).
+        # CompileModuleToThunks also releases llvm_options_lock across future_thunks.Await() and
+        # future_constants_binary.Await(), since backend tasks on the shared compile pool acquire their own
+        # LLVMCommandLineOptionsLock and would otherwise deadlock when another compile uses distinct options.
         "//third_party:xla/instantiate_concurrently.patch",
         # A compile over xla_gpu_memory_limit_early_exit_bytes stops after buffer assignment: one check there,
         # whose bytes the executable carries (and serializes), states its memory and buffer assignment and
