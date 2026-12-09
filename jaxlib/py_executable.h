@@ -166,6 +166,9 @@ class PyExecutable {
   absl::StatusOr<xla::CompiledMemoryStats> GetCompiledMemoryStats() const {
     return ifrt_executable_->GetCompiledMemoryStats();
   }
+  xla::ifrt::Executable* ifrt_executable() const {
+    return ifrt_executable_.get();
+  }
   absl::StatusOr<std::string> Serialize() const {
     return ifrt_executable_->Serialize();
   }
