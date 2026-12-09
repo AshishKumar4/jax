@@ -1,0 +1,380 @@
+# One part of build-plugin.yml's multi-part build of Dew's Linux JAX wheels (jaxlib, jax-cudaN-plugin,
+# jax-cudaN-pjrt, and split debug symbols) on a GitHub-hosted runner: restores any earlier part's finished
+# wheels, split debug symbols, and Bazel disk cache, builds each remaining (python, cuda) pair using
+# --config=public_cache and --disk_cache until the part's soft deadline, and uploads progress for the next
+# part (or final wheels, checksums, and debug tarball once complete). Holds no write token.
+name: build plugin part
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      pythons:
+        type: string
+        required: true
+      cudas:
+        type: string
+        required: true
+      cache:
+        type: string
+        default: "on"
+      part:
+        type: number
+        required: true
+      last:
+        type: boolean
+        default: false
+      state:
+        description: "artifact ID of the earlier part's finished stripped wheels and split debug symbols"
+        type: string
+        default: ""
+      disk:
+        description: "artifact ID of the earlier part's Bazel disk cache"
+        type: string
+        default: ""
+    outputs:
+      done:
+        description: "true when every (python, cuda) wheel, checksum file, and debug archive is uploaded"
+        value: ${{ jobs.build.outputs.done }}
+      made:
+        value: ${{ jobs.build.outputs.made }}
+      state:
+        value: ${{ jobs.build.outputs.state }}
+      disk:
+        value: ${{ jobs.build.outputs.disk }}
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.made.outcome == 'success' && steps.build.outputs.done || 'false' }}
+      made: ${{ steps.made.outputs.artifact-id }}
+      state: ${{ steps.state.outputs.artifact-id }}
+      disk: ${{ steps.disk.outputs.artifact-id }}
+    env:
+      REF: ${{ inputs.ref }}
+      VERSION: ${{ inputs.version }}
+      RUNNER: ${{ inputs.runner }}
+      PYTHONS: ${{ inputs.pythons }}
+      CUDAS: ${{ inputs.cudas }}
+      CACHE: ${{ inputs.cache }}
+      PART: ${{ inputs.part }}
+      LAST: ${{ inputs.last }}
+      STATE_ID: ${{ inputs.state }}
+      DISK_ID: ${{ inputs.disk }}
+    steps:
+      - name: Validate inputs and workspace paths
+        run: |
+          echo "STARTED=$(date +%s)" >> "$GITHUB_ENV"
+          [[ "$REF" =~ ^release/[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ || "$REF" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::ref: a release branch, or a commit's full sha"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]] || { echo "::error::version"; exit 1; }
+          [[ "$PYTHONS" =~ ^(3\.1[0-9])( 3\.1[0-9])*$ ]] || { echo "::error::pythons"; exit 1; }
+          [[ "$CUDAS" =~ ^(1[2-9])( 1[2-9])*$ ]] || { echo "::error::cudas"; exit 1; }
+          [[ "$CACHE" =~ ^(on|off)$ ]] || { echo "::error::cache: on or off"; exit 1; }
+          [[ "$PART" =~ ^[1-9]$ ]] || { echo "::error::part"; exit 1; }
+          [[ -z "$STATE_ID" || "$STATE_ID" =~ ^[0-9]+$ ]] || { echo "::error::state: an artifact ID"; exit 1; }
+          [[ -z "$DISK_ID" || "$DISK_ID" =~ ^[0-9]+$ ]] || { echo "::error::disk: an artifact ID"; exit 1; }
+          [[ "$PART" == 1 || "$CACHE" == off || -n "$DISK_ID" ]] || { echo "::error::part $PART has no disk cache"; exit 1; }
+          printf 'STATE_DIR=%s/state\nDIST=%s/state/dist\nDEBUG=%s/state/debug\nDISK=%s/disk\nSCRATCH=%s/scratch\nBASE=%s/base\nMADE=%s/made\nSCRIPTS=%s/dew-scripts\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup 2>/dev/null || true
+          df -h "$RUNNER_TEMP"
+      - uses: actions/checkout@v4
+        with:
+          ref: dew
+          sparse-checkout: dew
+          path: dew-scripts
+          persist-credentials: false
+      - name: Stage build helpers outside source checkout
+        run: |
+          mkdir -p "$SCRIPTS"
+          cp -r dew-scripts/dew "$SCRIPTS/dew"
+          rm -rf dew-scripts
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Restore earlier part's finished wheels and debug symbols
+        if: inputs.state != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$STATE_DIR"
+          zip="$RUNNER_TEMP/state.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$STATE_ID/zip" > "$zip"
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$zip" "$STATE_DIR"
+          rm -f "$zip"
+          ls -la "$DIST" || true
+      - name: Restore earlier part's Bazel disk cache
+        if: inputs.disk != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DISK"
+          zip="$RUNNER_TEMP/disk.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$DISK_ID/zip" > "$zip"
+          ls -lh "$zip"
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$zip" "$DISK"
+          rm -f "$zip"
+          du -sh "$DISK" | tail -1
+      - name: Build
+        id: build
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIST" "$DEBUG" "$DISK" "$SCRATCH" "$MADE"
+          suffix=$(python3 - "$VERSION" <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path("jax/version.py")
+          text = path.read_text()
+          base = re.search(r'^_version = "(.*)"$', text, re.M).group(1)
+          version = sys.argv[1]
+          assert version.startswith(base) and version != base, f"{version} is not {base} with a suffix"
+          text, count = re.subn(r"^_release_version: str \| None = .*$", "_release_version: str | None = None",
+                                text, count=1, flags=re.M)
+          assert count == 1, "jax/version.py states no _release_version"
+          path.write_text(text)
+          print(version[len(base):])
+          PY
+          )
+          python3 - "$suffix" <<'PY'
+          import glob, os, platform, shutil, signal, subprocess, sys, time
+          suffix = sys.argv[1]
+          env = os.environ
+          dist, debug, disk, scratch, base = env["DIST"], env["DEBUG"], env["DISK"], env["SCRATCH"], env["BASE"]
+          version = env["VERSION"]
+          pythons = env["PYTHONS"].split()
+          cudas = env["CUDAS"].split()
+          cache_on = env["CACHE"] == "on"
+          machine = platform.machine()
+          debug_split = os.path.join(env["SCRIPTS"], "dew", "debug_split.py")
+          # Stop builds 285 minutes into the job, leaving 70 minutes for Bazel shutdown and cache upload.
+          deadline = int(env["STARTED"]) + 285 * 60
+          bazel = shutil.which("bazel") or shutil.which("bazelisk") or "bazel"
+          startup = [f"--output_base={base}"]
+
+          def py_tag(python: str) -> str:
+              short = "cp" + python.replace(".", "")
+              return f"{short}-{short}"
+
+          def wheel_glob(wheel: str, python: str, cuda: str) -> str:
+              if wheel == "jaxlib":
+                  return f"jaxlib-{version}-{py_tag(python)}-*.whl"
+              if wheel == "jax-cuda-plugin":
+                  return f"jax_cuda{cuda}_plugin-{version}-{py_tag(python)}-*.whl"
+              if wheel == "jax-cuda-pjrt":
+                  return f"jax_cuda{cuda}_pjrt-{version}-py3-none-*.whl"
+              raise ValueError(wheel)
+
+          def wanted_wheels(python: str, cuda: str) -> list[str]:
+              wheels = ["jax-cuda-plugin"]
+              if python == pythons[0]:
+                  wheels.append("jax-cuda-pjrt")
+              if cuda == cudas[0]:
+                  wheels.insert(0, "jaxlib")
+              return wheels
+
+          def built(wheel: str, python: str, cuda: str) -> bool:
+              return bool(glob.glob(os.path.join(dist, wheel_glob(wheel, python, cuda))))
+
+          def all_built() -> bool:
+              return all(built(w, py, cu) for py in pythons for cu in cudas for w in wanted_wheels(py, cu))
+
+          def alive(pid: int) -> bool:
+              try:
+                  os.kill(pid, 0)
+              except ProcessLookupError:
+                  return False
+              return True
+
+          def stopped() -> None:
+              try:
+                  subprocess.run([bazel, *startup, "shutdown"], timeout=300, check=False)
+              except subprocess.TimeoutExpired:
+                  print("bazel shutdown passed 300 s")
+              recorded = os.path.join(base, "server", "server.pid.txt")
+              if not os.path.exists(recorded):
+                  return
+              pid = int(open(recorded).read().strip())
+              until = time.monotonic() + 120
+              if alive(pid):
+                  print(f"Bazel's server {pid} outlived its shutdown: killed")
+                  try:
+                      os.kill(pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+              while time.monotonic() < until:
+                  if not alive(pid):
+                      return
+                  time.sleep(2)
+              raise SystemExit(f"Bazel's server {pid} still runs: no disk cache is kept")
+
+          volume = env["RUNNER_TEMP"]
+          ROOM_FLOOR = 4 * 2**30
+          print(f"{volume}: {shutil.disk_usage(volume).free / 2**30:.1f} GiB free before build")
+          hit_deadline = False
+          for python in pythons:
+              for cuda in cudas:
+                  missing = [w for w in wanted_wheels(python, cuda) if not built(w, python, cuda)]
+                  if not missing:
+                      continue
+                  left = deadline - time.time()
+                  if left < 600:
+                      hit_deadline = True
+                      break
+                  out = os.path.join(scratch, f"cp{python.replace('.', '')}-cuda{cuda}")
+                  shutil.rmtree(out, ignore_errors=True)
+                  os.makedirs(out, exist_ok=True)
+                  started = time.time()
+                  log_path = os.path.join(env["RUNNER_TEMP"], f"plugin-cp{python.replace('.', '')}-cuda{cuda}.log")
+                  config = f"ci_linux_{machine}_cuda{cuda}"
+                  cache_opts = (["--bazel_options=--config=public_cache", f"--bazel_options=--disk_cache={disk}"]
+                                if cache_on else ["--bazel_options=--remote_cache=", "--bazel_options=--disk_cache="])
+                  cmd = [
+                      sys.executable, "build/build.py", "build",
+                      f"--wheels={','.join(missing)}",
+                      f"--cuda_major_version={cuda}",
+                      f"--python_version={python}",
+                      f"--bazel_options=--config={config}",
+                      *cache_opts,
+                      "--bazel_options=--repo_env=ML_WHEEL_TYPE=release",
+                      f"--bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX={suffix}",
+                      "--bazel_options=--copt=-g1",
+                      "--bazel_options=--strip=never",
+                      "--bazel_options=--linkopt=-Wl,--build-id",
+                      "--bazel_options=--keep_going",
+                      f"--bazel_startup_options=--output_base={base}",
+                      f"--output_path={out}",
+                      "--verbose",
+                  ]
+                  with open(log_path, "w") as log:
+                      process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                      code = None
+                      while code is None:
+                          try:
+                              code = process.wait(timeout=max(1.0, min(60.0, left - (time.time() - started))))
+                          except subprocess.TimeoutExpired:
+                              stop = ("the deadline" if time.time() - started >= left else
+                                      "the disk" if shutil.disk_usage(volume).free < ROOM_FLOOR else None)
+                              if stop is None:
+                                  continue
+                              os.killpg(process.pid, signal.SIGINT)
+                              try:
+                                  process.wait(timeout=300)
+                              except subprocess.TimeoutExpired:
+                                  os.killpg(process.pid, signal.SIGKILL)
+                              process.wait(timeout=120)
+                              code = stop
+                  free = shutil.disk_usage(volume).free / 2**30
+                  print(f"cp{python} cuda{cuda} ({','.join(missing)}): exit {code} after {time.time() - started:.0f} s; {free:.1f} GiB free")
+                  with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+                      summary.write(f"| {env['RUNNER']} | part {env['PART']} | cp{python} cuda{cuda} | "
+                                    f"{','.join(missing)} | {time.time() - started:.0f} s | exit {code} | {free:.1f} GiB free |\n")
+                  with open(log_path, errors="replace") as log:
+                      said = [line for line in log if line.startswith(("ERROR: ", "INFO: Elapsed", "INFO: Build completed"))
+                              or " processes: " in line]
+                  print("".join(said[-30:]))
+                  if code == "the deadline":
+                      hit_deadline = True
+                      break
+                  if code == "the disk":
+                      stopped()
+                      sys.exit(f"cp{python} cuda{cuda}: stopped with {free:.1f} GiB free on {volume}")
+                  if code != 0:
+                      stopped()
+                      with open(env["GITHUB_OUTPUT"], "a") as output:
+                          output.write("failed=true\n")
+                      sys.exit(f"cp{python} cuda{cuda}: build exited {code}")
+                  # Verify every built wheel matches version and strip/split its debug symbols immediately.
+                  fresh_dir = os.path.join(scratch, f"fresh-{python}-{cuda}")
+                  shutil.rmtree(fresh_dir, ignore_errors=True)
+                  os.makedirs(fresh_dir, exist_ok=True)
+                  for wheel in missing:
+                      matched = glob.glob(os.path.join(out, wheel_glob(wheel, python, cuda)))
+                      if len(matched) != 1:
+                          sys.exit(f"cp{python} cuda{cuda}: expected 1 {wheel} wheel, got {os.listdir(out)}")
+                      shutil.move(matched[0], os.path.join(fresh_dir, os.path.basename(matched[0])))
+                  subprocess.run([sys.executable, debug_split, fresh_dir, debug], check=True)
+                  for path in glob.glob(os.path.join(fresh_dir, "*.whl")):
+                      shutil.move(path, os.path.join(dist, os.path.basename(path)))
+                  shutil.rmtree(fresh_dir, ignore_errors=True)
+                  shutil.rmtree(out, ignore_errors=True)
+              if hit_deadline:
+                  break
+          stopped()
+          done = all_built()
+          with open(env["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"done={'true' if done else 'false'}\n")
+              output.write(f"short={'true' if not done and env['LAST'] == 'true' else 'false'}\n")
+          PY
+          ls -lh "$DIST" || true
+      - name: Pack final wheels, checksums, and debug symbols
+        if: steps.build.outputs.done == 'true'
+        run: |
+          set -euo pipefail
+          machine=$(uname -m)
+          cp "$DIST"/*.whl "$MADE/"
+          tar -C "$DEBUG" -czf "$MADE/debug-$machine.tar.gz" .build-id
+          (cd "$MADE" && sha256sum *.whl > "wheels-$machine-py$(echo "$PYTHONS" | tr ' ' '-').sha256")
+          ls -lh "$MADE"
+          cat "$MADE"/wheels-*.sha256
+      - uses: actions/upload-artifact@v4
+        id: made
+        if: ${{ !cancelled() && steps.build.outputs.done == 'true' }}
+        with:
+          name: made-${{ inputs.runner }}-${{ inputs.part }}
+          path: ${{ env.MADE }}/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        id: state
+        if: ${{ !cancelled() && steps.build.outputs.done == 'false' }}
+        with:
+          name: state-${{ inputs.runner }}-${{ inputs.part }}
+          path: ${{ env.STATE_DIR }}/
+          compression-level: 1
+          retention-days: 3
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        id: disk
+        if: ${{ !cancelled() && inputs.cache == 'on' && ((steps.build.outputs.done == 'false' && !inputs.last) || (failure() && steps.build.outputs.failed == 'true')) }}
+        with:
+          name: disk-${{ inputs.runner }}-${{ inputs.part }}
+          path: |
+            ${{ env.DISK }}
+            !${{ env.DISK }}/tmp
+          compression-level: 1
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Fail if the last part left wheels unbuilt
+        if: steps.build.outputs.short == 'true'
+        run: |
+          echo "::error::the last part ended with wheels unbuilt; finished wheels are kept in the state artifact"
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: log-${{ inputs.runner }}-${{ inputs.part }}
+          path: ${{ runner.temp }}/plugin-*.log
+          retention-days: 7
+          if-no-files-found: ignore
