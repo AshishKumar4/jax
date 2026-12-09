@@ -1245,6 +1245,7 @@ cc_library(
         "@xla//xla/pjrt:raw_buffer",
         "@xla//xla/pjrt:status_casters",
         "@xla//xla/pjrt/c_api_client:pjrt_c_api_client",
+        "@xla//xla/pjrt/proto:executable_metadata_proto_cc",
         "@xla//xla/python:bytes_dtype",
         "@xla//xla/python:nb_absl_flat_hash_map",
         "@xla//xla/python:nb_absl_inlined_vector",

@@ -239,6 +239,11 @@ archive_override(
         # for xprof and preserving per-plane identity, oversized events/stats, unknown fields, and atomic writes
         # (Dew row 15978). Delete when upstream XLA/TSL streams XSpace past 2 GiB end to end.
         "//third_party:xla/xspace_no_2gb_limit.patch",
+        # Read a GPU executable's thunks one at a time (PJRT_ExecutableMetadata_Extension v2's
+        # get_carried_thunks, PjRtCApiExecutable::GetSerializedCarriedThunks), its kernels' binaries read
+        # without its serialized form, which protobuf cannot hold past 2 GiB (Dew row 16009). Delete when
+        # upstream PJRT reads an executable's thunks apart from its code and constants.
+        "//third_party:xla/executable_metadata_carried_thunks.patch",
     ],
 )
 
