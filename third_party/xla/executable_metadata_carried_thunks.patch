@@ -229,8 +229,8 @@ index 6c57b361..1d2f196a 100644
 +  const auto* executable = dynamic_cast<const xla::StreamExecutorExecutable*>(
 +      args->executable->executable);
 +  if (executable == nullptr) {
-+    return new PJRT_Error{absl::UnimplementedError(
-+        "Only a stream executor executable carries readable thunks.")};
++    return ::pjrt::StatusToPjRtError(absl::UnimplementedError(
++        "Only a stream executor executable carries readable thunks."));
 +  }
 +  xla::CarriedThunksProto carried;
 +  PJRT_RETURN_IF_ERROR(executable->VisitExecutable(
@@ -262,9 +262,9 @@ index 6c57b361..1d2f196a 100644
 +      }));
 +  std::string serialized;
 +  if (!carried.SerializeToString(&serialized)) {
-+    return new PJRT_Error{absl::ResourceExhaustedError(
++    return ::pjrt::StatusToPjRtError(absl::ResourceExhaustedError(
 +        "An executable's thunks, apart from its code and constants, are past "
-+        "2 GiB.")};
++        "2 GiB."));
 +  }
 +  char* bytes = new char[serialized.size()];
 +  std::memcpy(bytes, serialized.data(), serialized.size());
