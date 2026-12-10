@@ -306,6 +306,29 @@ cc_library(
 )
 
 cc_library(
+    name = "kernel_cache",
+    hdrs = ["kernel_cache.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "kernel_cache_test",
+    srcs = ["kernel_cache_test.cc"],
+    deps = [
+        ":kernel_cache",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "custom_call",
     srcs = ["custom_call.cc"],
     linkopts = if_oss(
@@ -320,6 +343,7 @@ cc_library(
     ],
     deps = [
         ":dump",
+        ":kernel_cache",
         ":launch_config",
         ":mosaic_gpu_cc_proto",
         ":nvshmem",
@@ -394,6 +418,7 @@ cc_library(
         "@llvm-project//mlir:VectorDialect",
         "@llvm-project//mlir:VectorToLLVM",
         "@local_config_cuda//cuda:cuda_headers",
+        "@tsl//tsl/platform:fingerprint",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla:executable_run_options",
