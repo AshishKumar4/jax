@@ -593,6 +593,39 @@ class PredicateReductionLoweringTest(jtu.JaxTestCase):
       ).lower(lowering_platforms=("cuda",))
 
 
+class WgmmaLoweringTest(jtu.JaxTestCase):
+
+  def test_an_n_contiguous_rhs_takes_any_k_its_instructions_step(self):
+    # An attention tile of 80 keys (FlashAttention-3's 128 x 80 forward at head
+    # dimension 256): O += P @ V at K = 80 from P in registers and values
+    # N-contiguous lowers for an H100.
+    swizzled = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))
+
+    @_kernel(
+        out_type=jax.ShapeDtypeStruct((64, 128), jnp.float32),
+        scratch_types=[
+            plgpu.SMEM((80, 128), jnp.bfloat16, transforms=swizzled),
+            plgpu.SMEM((64, 80), jnp.bfloat16),
+        ],
+    )
+    def kernel(o_ref, v_smem, p_smem):
+      def values(acc_ref):
+        plgpu.wgmma(acc_ref, plgpu.load(p_smem, layout=plgpu.Layout.WGMMA),
+                    v_smem)
+        return acc_ref[...]
+
+      acc = pl.run_scoped(values, plgpu.ACC((64, 128), jnp.float32))
+      plgpu.store(o_ref, acc, optimized=False)
+
+    device = jax.sharding.AbstractDevice(
+        device_kind="NVIDIA H100 80GB HBM3", platform="gpu", num_cores=132,
+        compute_capability="9.0",
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+      jax.jit(kernel).trace().lower(lowering_platforms=("cuda",))
+
+
 class _HiMultiAndConst(hijax.HiPrim):
   """HiPrim with splat shaped constant, multiple outputs, and a literal scalar output."""
 
@@ -8055,6 +8088,39 @@ class PallasCallSm90ATest(PallasSm90ATest):
     )(a, b)
     np.testing.assert_allclose(
         res, jnp.matmul(a, b, precision="high"), rtol=1e-3
+    )
+
+  def test_wgmma_registers_n_contiguous_rhs_at_80_keys(self):
+    # An attention tile of 80 keys (FlashAttention-3's 128 x 80 forward at head
+    # dimension 256): P @ V at K = 80 from P in registers and V N-contiguous.
+    def kernel(p_ref, v_ref, o_ref):
+      def scope(acc_ref):
+        p = plgpu.load(p_ref, layout=plgpu.Layout.WGMMA)
+        plgpu.wgmma(acc_ref, p, v_ref)
+        return acc_ref[...]
+      plgpu.store(
+          o_ref,
+          pl.run_scoped(scope, plgpu.ACC((64, 128), jnp.float32)),
+          optimized=False,
+      )
+
+    key1, key2 = jax.random.split(jax.random.key(42), 2)
+    p = jax.random.uniform(key1, shape=(64, 80), dtype=jnp.bfloat16)
+    v = jax.random.uniform(key2, shape=(80, 128), dtype=jnp.bfloat16)
+    res = self.pallas_call(
+        kernel,
+        in_specs=[
+            plgpu.BlockSpec(memory_space=plgpu.SMEM),
+            plgpu.BlockSpec(
+                transforms=self.default_transforms(dtype=jnp.bfloat16)
+            ),
+        ],
+        out_shape=jax.ShapeDtypeStruct((64, 128), jnp.float32),
+    )(p, v)
+    np.testing.assert_allclose(
+        res,
+        jnp.matmul(p.astype(jnp.float32), v.astype(jnp.float32)),
+        rtol=1e-3,
     )
 
   def test_wgmma_accumulator_negated_and_signed(self):

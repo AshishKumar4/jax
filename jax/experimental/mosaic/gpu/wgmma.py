@@ -407,8 +407,6 @@ def wgmma(
   n_group_elems = n  # We assume only one N group below.
   if m % m_group_elems:
     raise ValueError(f"M must be a multiple of {m_group_elems}, got: {m}")
-  if k % k_group_elems:
-    raise ValueError(f"K must be a multiple of {k_group_elems}, got: {k}")
   m_groups = m // m_group_elems
   # TODO(apaszke): Require users to bitcast input refs to tf32 before WGMMA.
   b_wgmma_element_type = (
@@ -439,6 +437,20 @@ def wgmma(
       logical_k_major=True,
       large_tile=(k_group_elems,) * 2,  # It's not a typo that we use k for n.
   )
+  # A shared operand whose K is its fastest dimension holds K in swizzle-wide
+  # rows, which its instructions read whole. One whose M or N is fastest (B with
+  # N contiguous, as an attention's values are) holds K in 8-row swizzle atoms,
+  # so its instructions step K by their own extent; with A in registers, so may
+  # the whole product (a 128 x 80 attention tile's P @ V reads K = 80).
+  k_fastest = [
+      operand for operand in (a_operand, b_desc)
+      if isinstance(operand, mma_utils.SmemDescriptor)
+      and operand.fastest_dim == mma_utils.Dim.K
+  ]
+  k_instr_elems = 32 // utils.bytewidth(b_wgmma_element_type)
+  k_step = k_group_elems if k_fastest else k_instr_elems
+  if k % k_step:
+    raise ValueError(f"K must be a multiple of {k_step}, got: {k}")
 
   # Step 4. Issue the instructions.
   # Each shared operand's descriptors are formed from its base at the
