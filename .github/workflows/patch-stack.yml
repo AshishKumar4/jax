@@ -41,7 +41,7 @@ on:
         description: "a token the run's name carries, by which a dispatcher (dew/release.sh) finds its own run"
         required: false
       base:
-        description: "with `publish`, the upstream jax-ml/jax commit (40 hex) the release is built on where upstream has released no version of it, e.g. afba2e5757... for 0.12.2: tagged in the run's clone alone, never pushed, and stated in the release's notes and index page"
+        description: "with `publish` or `rehearse`, the upstream jax-ml/jax commit (40 hex) the release is built on (a rehearse carries onto it) where upstream has released no version of it, e.g. afba2e5757... for 0.12.2: tagged in the run's clone alone, never pushed, and stated in the release's notes and index page"
         required: false
       from:
         description: "with `publish`, the branch the stack's wheel is built from, e.g. release/0.12.0.1.post105 (default: its stack branch); dew/release.sh names the release it composed, so the stack branch moves only once the stage has passed"
@@ -158,9 +158,12 @@ jobs:
         env:
           PAIR: ${{ steps.next.outputs.pair }}
           MODE: ${{ inputs.rehearse && 'rehearse' || 'carry' }}
+          BASE: ${{ inputs.base }}
         run: |
           read -r old new <<< "$PAIR"
-          jq -n --arg old "$old" --arg new "$new" --arg admin "$GITHUB_SHA" --arg mode "$MODE" '{old:$old,new:$new,admin:$admin,mode:$mode}' > compose-request.json
+          [[ -z "$BASE" || "$BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::base: an upstream commit (40 hex)"; exit 1; }
+          jq -n --arg old "$old" --arg new "$new" --arg admin "$GITHUB_SHA" --arg mode "$MODE" --arg base "$BASE" \
+            '{old:$old,new:$new,admin:$admin,mode:$mode} + (if $base == "" then {} else {base_commit:$base} end)' > compose-request.json
       - uses: actions/upload-artifact@v4
         if: steps.next.outputs.pair != ''
         with:
