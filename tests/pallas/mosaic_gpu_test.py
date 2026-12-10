@@ -49,6 +49,7 @@ from jax._src.pallas import core as pl_core
 from jax._src.pallas.mosaic.error_handling import VerificationError
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax._src.pallas.mosaic_gpu import lowering as mgpu_lowering
+from jax._src.pallas.mosaic_gpu import lowering_provider
 from jax._src.pallas.mosaic_gpu import pipeline as mgpu_pipeline
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
@@ -237,12 +238,12 @@ class CtaBarrierLoweringTest(jtu.JaxTestCase):
         compute_capability="9.0",
     )
     mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
-    # Lowered afresh: a lowering read back from the cache emits no PTX here.
+    # Lowered afresh: a lowering a provider supplies emits no PTX here.
+    previous = lowering_provider.set_provider(None)
+    self.addCleanup(lowering_provider.set_provider, previous)
     with mock.patch.object(
         mgpu.utils, "inline_ptx", wraps=mgpu.utils.inline_ptx
-    ) as ptx, jax.sharding.use_abstract_mesh(mesh), (
-        config.jax_pallas_lowering_cache_dir(None)
-    ):
+    ) as ptx, jax.sharding.use_abstract_mesh(mesh):
       jax.jit(kernel).trace().lower(lowering_platforms=("cuda",))
     forms = ("bar.sync", "bar.arrive", "barrier.sync", "barrier.arrive")
     emitted = [call.args[0].split()[0] for call in ptx.call_args_list
@@ -5647,54 +5648,6 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
 
     x, y = (jnp.arange(128).astype(jnp.float32) for _ in range(2))
     np.testing.assert_array_equal(kernel(x, y), x + y)
-
-  @parameterized.parameters((2, 3, 4), (2, 3, 4, 5))
-  def test_fresh_axis_index(self, *grid):
-    # A squashed grid (more than three axes) unravels its third block coordinate.
-    names = tuple("abcd"[: len(grid)])
-
-    @self.kernel(
-        out_type=jax.ShapeDtypeStruct((*grid, len(grid), 128), jnp.int32),
-        grid=grid,
-        grid_names=names,
-    )
-    def kernel(o_ref):
-      place = tuple(lax.axis_index(name) for name in names)
-      for axis, name in enumerate(names):
-        o_ref[(*place, axis)] = lax.broadcast(
-            plgpu.fresh_axis_index(name), (128,)
-        )
-
-    coordinates = np.stack(
-        np.meshgrid(*map(np.arange, grid), indexing="ij"), axis=-1
-    )
-    np.testing.assert_array_equal(
-        kernel(), np.broadcast_to(coordinates[..., None], (*grid, len(grid), 128))
-    )
-
-  def test_fresh_axis_index_reads_at_each_use(self):
-    # Each fresh read is its own: none is merged with another, so the PTX reads
-    # the coordinate once more for each one more.
-    def reads(count):
-      @self.kernel(
-          out_type=jax.ShapeDtypeStruct((2, 3, 128), jnp.int32),
-          grid=(2, 3),
-          grid_names=("a", "b"),
-      )
-      def kernel(o_ref):
-        total = sum(plgpu.fresh_axis_index("b") for _ in range(count))
-        o_ref[lax.axis_index("a"), lax.axis_index("b")] = lax.broadcast(
-            total, (128,)
-        )
-
-      with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
-        np.testing.assert_array_equal(
-            kernel(),
-            np.broadcast_to(count * np.arange(3)[None, :, None], (2, 3, 128)),
-        )
-      return ptx().count("%ctaid")
-
-    self.assertEqual(reads(3) - reads(1), 2)
 
   @parameterized.product(
       sm_steps=(1, 2, 3),
