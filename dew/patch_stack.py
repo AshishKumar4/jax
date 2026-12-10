@@ -141,17 +141,18 @@ def fixes(manifest: dict, topic: str | None = None, status: str | None = None) -
 
 
 
-def versioned(old: str, new: str, commit: str, post: int) -> str:
-    """jax-vNEW's version.py with `commit`'s own lines in place of its `_release_version` line: the lines
-    the commit's branch adds to jax-vOLD's (a comment and the version), OLD in them NEW, the version
-    NEW.post`post`."""
+def versioned(old: str, new: str, commit: str, post: int, upstream: str = "") -> str:
+    """`upstream`'s version.py (jax-vNEW where none is named) with `commit`'s own lines in place of its
+    `_release_version` line: the lines the commit's branch adds to jax-vOLD's (a comment and the version), OLD
+    in them NEW, the version NEW.post`post`."""
     added = [line[1:] for line in git("diff", "-U0", old, commit, "--", str(VERSION)).splitlines()
              if line.startswith("+") and not line.startswith("+++")]
     lines = "\n".join(added)
     lines = RELEASE.sub(f'_release_version: str | None = "{new}.post{post}"', lines)
-    pristine = git("show", f"jax-v{new}:{VERSION}")
+    upstream = upstream or f"jax-v{new}"
+    pristine = git("show", f"{upstream}:{VERSION}")
     if pristine.count("\n_release_version: str | None = None\n") != 1:
-        raise SystemExit(f"jax-v{new}'s version.py holds no unset _release_version line to set")
+        raise SystemExit(f"{upstream}'s version.py holds no unset _release_version line to set")
     return pristine.replace("\n_release_version: str | None = None\n", f"\n{lines}\n")
 
 
@@ -233,8 +234,14 @@ def composed(base: str, label: str, patches: list[str]) -> str | None:
             git('worktree','remove','--force',str(work))
 
 
-def rebase(old: str, new: str) -> int:
+def rebase(old: str, new: str, base_commit: str = "") -> int:
+    """The stack of `old`'s newest release carried onto jax-vNEW, or onto upstream commit `base_commit` where
+    upstream has tagged no release of it (`new` the version it carries, `old` itself for a rebase of the same
+    version): its families' fixes three-way, a commit a family, its release commit last, as
+    release/NEW.postN, N one past `old`'s newest where NEW is OLD, else 1."""
     released = branch(old)
+    upstream = base_commit or f"jax-v{new}"
+    post = int(released.rsplit(".post", 1)[1]) + 1 if new == old else 1
     prior = Path("jax/version.py")
     installed = git("show", released + ":" + str(prior))
     version = re.search(r'(?m)^_release_version: str \| None = "([^"\n]+)"', installed)
@@ -247,14 +254,14 @@ def rebase(old: str, new: str) -> int:
     commits = git("rev-list", "--reverse", starting + ".." + released).split()
     held = {
         line.split()[1]
-        for line in git("cherry", f"jax-v{new}", released, starting).splitlines()
+        for line in git("cherry", upstream, released, starting).splitlines()
         if line.startswith("- ")
     }
-    target = 'release/'+new+'.post1'
-    git("checkout", "-q", "--detach", f"jax-v{new}")
+    target = f"release/{new}.post{post}"
+    git("checkout", "-q", "--detach", upstream)
     # Each family's patch (`mailed`) the change its commits make, three-way, over the families before it: the index's
     # tree after it against the tree before (`write-tree`, no commit), all committed at the end through the runner.
-    base = git("rev-parse", f"jax-v{new}^{{commit}}").strip()
+    base = git("rev-parse", f"{upstream}^{{commit}}").strip()
     before, patches = git("write-tree").strip(), []
     # Each family's commits in the order they came, the families in the order each began; the newest release
     # commit, whose version.py lines the new release keeps.
@@ -274,7 +281,7 @@ def rebase(old: str, new: str) -> int:
         for commit in members:
             title = git("log", "-1", "--format=%s", commit).strip()
             if commit in held:
-                print(f"dropped {commit[:9]} (jax-v{new} holds the same patch): {title}")
+                print(f"dropped {commit[:9]} ({upstream} holds the same patch): {title}")
                 continue
             fix = [path for path in git("diff", "--name-only", f"{commit}^", commit).split() if path != str(VERSION)]
             # The fix applied as a three-way merge, onto the family's commits before it.
@@ -289,7 +296,7 @@ def rebase(old: str, new: str) -> int:
             taken.append(commit)
         after = git("write-tree").strip()
         if after == before:
-            print(f"dropped {family} (applies as nothing on jax-v{new})")
+            print(f"dropped {family} (applies as nothing on {upstream})")
             continue
         first = members[0]
         message = git("log", "-1", "--format=%B", first).replace(old, new)
@@ -301,15 +308,15 @@ def rebase(old: str, new: str) -> int:
         print(f"{family} composed")
         fixes += 1
     if fixes == 0 or release is None:
-        print(f"jax-v{new} holds every fix: nothing left to carry" if fixes == 0 else
+        print(f"{upstream} holds every fix: nothing left to carry" if fixes == 0 else
               f"{branch(old)} holds no release commit to version {new}'s stack by")
-        git("checkout", "-q", "--detach", f"jax-v{new}")
+        git("checkout", "-q", "--detach", upstream)
         return 3
-    VERSION.write_text(versioned(starting, new, release, 1))
+    VERSION.write_text(versioned(starting, new, release, post, upstream))
     git("add", str(VERSION))
     author = git("log", "-1", "--format=%an <%ae>", release).strip()
     date = git("log", "-1", "--format=%aD", release).strip()
-    message = f"Release {new}.post1: the stack carried from {old} onto jax-v{new}, a commit a family"
+    message = f"Release {new}.post{post}: the stack carried from {old} onto {upstream}, a commit a family"
     patches.append(mailed(f"{message}\n\n(cherry picked from commit {release})", author, date,
                           git("diff", "--binary", before, git("write-tree").strip())))
     tip = composed(base, f"rebase-{new}-{int(time.time())}", patches)
@@ -317,7 +324,7 @@ def rebase(old: str, new: str) -> int:
         git("reset", "-q", "--hard")
         return 4
     git("checkout", "-q", "-f", "-B", target, tip)
-    print(f"{target} at {tip}, version {new}.post1")
+    print(f"{target} at {tip}, version {new}.post{post}")
     return 0
 
 
@@ -617,6 +624,8 @@ def main() -> int:
     rebasing = commands.add_parser("rebase")
     rebasing.add_argument("old")
     rebasing.add_argument("new")
+    rebasing.add_argument("--base-commit", default="", help="the upstream jax-ml/jax commit (40 hex) to carry onto "
+                          "where upstream has tagged no release of NEW")
     commands.add_parser("tests").add_argument("release")
     commands.add_parser("plugins").add_argument("version")
     listing = commands.add_parser("fixes", help="the fixes the stack carries, by its manifest")
@@ -696,7 +705,9 @@ def main() -> int:
     if args.command == "released":
         print(released(args.release))
         return 0
-    return rebase(args.old, args.new)
+    if args.base_commit and not re.fullmatch(r"[0-9a-f]{40}", args.base_commit):
+        raise SystemExit(f"--base-commit {args.base_commit!r} is not a 40-hex commit")
+    return rebase(args.old, args.new, args.base_commit)
 
 
 if __name__ == "__main__":

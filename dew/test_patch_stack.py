@@ -370,7 +370,7 @@ def test_release_composes_locally_through_real_hooks_and_does_not_publish_on_con
 def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_path, monkeypatch):
     """`rebase` carries OLD's stack onto jax-vNEW as one commit a family, each family's repairs (`fixup!`) folded
     into it in order, a family jax-vNEW holds dropped, and one release commit versioned NEW.post1 last, however many
-    post releases OLD's stack grew through (row 3689)."""
+    post releases OLD's stack grew through; onto an untagged upstream commit, the same version's next post."""
     def run(*args: str) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
                               capture_output=True, text=True).stdout
@@ -402,7 +402,7 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     monkeypatch.setattr(
         patch_stack.release_identity,
         "load",
-        lambda v: {"jax_base": run("rev-parse", "jax-v0.12.0").strip()},
+        lambda v: {"jax_base": run("rev-parse", "jax-v" + v[:6]).strip()},
     )
     hook = tmp_path / ".git/hooks/pre-commit"
     hook.write_text("#!/bin/sh\nexit 0\n")
@@ -415,6 +415,12 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     assert run("show", "release/0.12.1.post1:jax/a.py") == "a fixed again\n"
     assert '_release_version: str | None = "0.12.1.post1"' in run(
         "show", "release/0.12.1.post1:jax/version.py")
+    run("checkout", "-q", "main")
+    commit({"jax/c.py": "c\n"}, "jax main: c")
+    assert patch_stack.rebase("0.12.1", "0.12.1", run("rev-parse", "main").strip()) == 0
+    assert run("show", "release/0.12.1.post2:jax/a.py") == "a fixed again\n"
+    assert run("show", "release/0.12.1.post2:jax/c.py") == "c\n" and '"0.12.1.post2"' in run(
+        "show", "release/0.12.1.post2:jax/version.py")
 
 
 def test_a_release_is_indexed_only_as_mains_locks_pin_it_byte_for_byte(tmp_path):
