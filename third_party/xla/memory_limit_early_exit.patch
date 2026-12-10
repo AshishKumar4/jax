@@ -45,7 +45,7 @@ index 67ba3293..b034421e 100644
      name = "gpu_compiler_legacy_hlo_runner_test",
      srcs = ["gpu_compiler_legacy_hlo_runner_test.cc"],
 diff --git a/xla/backends/gpu/gpu_compiler.cc b/xla/backends/gpu/gpu_compiler.cc
-index 7eb5e3de..2f9f1c41 100644
+index 7eb5e3de..ebdd0817 100644
 --- a/xla/backends/gpu/gpu_compiler.cc
 +++ b/xla/backends/gpu/gpu_compiler.cc
 @@ -42,6 +42,7 @@ limitations under the License.
@@ -75,7 +75,7 @@ index 7eb5e3de..2f9f1c41 100644
    ABSL_RETURN_IF_ERROR(LoadAutotuneResultsFromFile(debug_opts));
  
    std::unique_ptr<CompilationStats> compilation_stats;
-@@ -2834,6 +2847,65 @@ GpuCompiler::CompileToBackendResult(
+@@ -2834,6 +2847,68 @@ GpuCompiler::CompileToBackendResult(
                                     std::move(compile_module_results)};
  }
  
@@ -135,13 +135,16 @@ index 7eb5e3de..2f9f1c41 100644
 +      absl::StrCat("its entry arguments alone, ", bytes,
 +                   " bytes, over its compile's memory limit: not optimized"),
 +      /*gpu_topology=*/gpu_topology,
++      /*expose_buffer_assignment_proto=*/
++      debug_opts.xla_gpu_executable_embed_debug_info() &&
++          options.embed_hlo_module,
 +      /*stopped_over_memory_limit=*/bytes});
 +}
 +
  absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
      const CompileOptions& options) {
-@@ -2862,6 +2934,13 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+@@ -2862,6 +2937,13 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
                          InferGpuTopology(module->config(), stream_exec, options,
                                           debug_opts, platform_id_));
  
@@ -155,7 +158,7 @@ index 7eb5e3de..2f9f1c41 100644
    BinaryMap dnn_compiled_graphs;
    ABSL_RETURN_IF_ERROR(RunCudnnCompilerPasses(module.get(), stream_exec,
                                                gpu_topology.gpu_target_config(),
-@@ -2981,7 +3060,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+@@ -2981,7 +3063,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
            std::move(buffer_allocations_debug_summary),
            /*gpu_topology=*/gpu_topology,
            /*expose_buffer_assignment_proto=*/embed_debug_info &&

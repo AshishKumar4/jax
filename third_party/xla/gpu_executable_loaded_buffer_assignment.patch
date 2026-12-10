@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
-index 568a74cf..18d43fcd 100644
+index 568a74cf..7475272c 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable.cc
-@@ -2142,7 +2142,20 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+@@ -2142,7 +2142,17 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
        params.executable_abi_version,
        se::ExecutableAbiVersion::FromProto(proto.executable_abi_version()));
  
@@ -10,15 +10,12 @@ index 568a74cf..18d43fcd 100644
 +  ABSL_ASSIGN_OR_RETURN(
 +      std::unique_ptr<GpuExecutable> executable,
 +      CreateImpl(std::move(params), std::move(module_config_metadata)));
-+  // An executable compiled with its debug info states its buffer assignment
-+  // through Executable's (`GpuCompiler::RunBackend`), which a client's
-+  // CompiledMemoryStats read; one loaded from its proto states the assignment
-+  // it was serialized with alike, its module beside it.
++  // An executable compiled with its debug info exposes its buffer assignment
++  // (`GpuCompiler::RunBackend`), which a client's CompiledMemoryStats read;
++  // one loaded from its proto exposes the assignment it was serialized with
++  // alike, its module beside it.
 +  if (executable->has_module()) {
-+    auto hlo_proto = std::make_unique<HloProto>();
-+    *hlo_proto->mutable_buffer_assignment() =
-+        executable->buffer_assignment_proto();
-+    executable->set_hlo_proto(std::move(hlo_proto));
++    executable->expose_buffer_assignment_proto_ = true;
 +  }
 +  return executable;
  }
