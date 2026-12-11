@@ -65,7 +65,6 @@ data must be immutable, because it will be stored in function memoization tables
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import contextlib
 from functools import partial
 import re
 import threading
@@ -91,24 +90,6 @@ class StoreException(Exception): pass
 class EmptyStoreValue: pass
 _EMPTY_STORE_VALUE = EmptyStoreValue()
 
-# The stores this thread reads and writes apart from their shared values
-# (`stores_apart`): one dict a block, innermost last, each store's value
-# there a pair: what the block wrote to it, and what a block nested in it
-# published, which the block reads where it wrote none. A thread's own, as
-# its tracing is: no other thread's, whatever context it was started in.
-class _Apart(threading.local):
-  frames: tuple[dict, ...] = ()
-
-_apart = _Apart()
-_publishing = threading.Lock()
-
-def _apart_frame(store) -> dict | None:
-  """The innermost block of this thread holding `store` apart, if any."""
-  for frame in reversed(_apart.frames):
-    if store in frame:
-      return frame
-  return None
-
 class Store:
   """Storage for a value, with checks for overwriting or reading empty store."""
   __slots__ = ("_val",)
@@ -116,43 +97,23 @@ class Store:
   def __init__(self):
     self._val = _EMPTY_STORE_VALUE
 
-  def _current(self):
-    frame = _apart_frame(self)
-    if frame is None:
-      return self._val
-    written, published = frame[self]
-    return published if written is _EMPTY_STORE_VALUE else written
-
   def store(self, val):
-    frame = _apart_frame(self)
-    if frame is None:
-      if self._val is not _EMPTY_STORE_VALUE:
-        raise StoreException("Store occupied")
-      self._val = val
-      return
-    # A block's own writes alone occupy it: what a nested block published
-    # there is read, not written again.
-    if frame[self][0] is not _EMPTY_STORE_VALUE:
+    if self._val is not _EMPTY_STORE_VALUE:
       raise StoreException("Store occupied")
-    frame[self][0] = val
+    self._val = val
 
   def reset(self):
     # This should only be called in exceptional circumstances (e.g. debugging).
-    frame = _apart_frame(self)
-    if frame is None:
-      self._val = _EMPTY_STORE_VALUE
-    else:
-      frame[self] = [_EMPTY_STORE_VALUE, _EMPTY_STORE_VALUE]
+    self._val = _EMPTY_STORE_VALUE
 
   @property
   def val(self):
-    val = self._current()
-    if val is _EMPTY_STORE_VALUE:
+    if not self:
       raise StoreException("Store empty")
-    return val
+    return self._val
 
   def __nonzero__(self):
-    return self._current() is not _EMPTY_STORE_VALUE
+    return self._val is not _EMPTY_STORE_VALUE
 
   __bool__ = __nonzero__
 
@@ -171,7 +132,7 @@ class EqualStore:
       self._store.store(val)
     except StoreException as e:
       try:
-        okay = bool(self._store._current() == val)
+        okay = bool(self._store._val == val)
       except:
         raise e from None
       else:
@@ -182,46 +143,38 @@ class EqualStore:
     self._store.reset()
 
 
-@contextlib.contextmanager
-def stores_apart(stores):
-  """Within the block, on this thread alone, `stores` read and written apart
-  from their shared values, each empty as the block begins. Where the block
-  ends without raising, what it wrote to each becomes its value (empty where
-  it wrote none), all of `stores` at once to any other block publishing;
-  where it raises, their shared values stay as they are. Every other thread
-  reads the shared values throughout. A block nested in one holding the same
-  stores apart publishes to the shared values too, which keep it whether the
-  blocks around it end or raise, and to each of those blocks, which reads it
-  where it wrote none itself and may still write its own.
+def with_fresh_stores(fun: WrappedFun) -> WrappedFun:
+  """`fun` with each of its transformations applied afresh, a transformation
+  with auxiliary output holding a new store of its kind: a call of it fills
+  its own stores, never `fun`'s, which another call may be filling or reading."""
+  fresh = WrappedFun(fun.f, partial(fun.f, **dict(fun.params)), (), (),
+                     fun.params, None, fun.debug_info)
+  for (gen, gen_static_args), store in reversed(
+      list(zip(fun.transforms, fun.stores))):
+    new_store = (None if store is None
+                 else EqualStore() if isinstance(store, EqualStore)
+                 else Store())
+    fresh = fresh.wrap(gen, gen_static_args, new_store)
+  return annotate(fresh.replace_debug_info(fun.debug_info), fun.in_type)
 
-  A staged custom rule retraced at another pattern of zeros fills the stores
-  every pattern shares: apart, a retrace that raises leaves them as they were,
-  two on two threads neither erase nor collide with each other's, and one
-  memoized within another's that raises keeps what it stored."""
-  held = [getattr(store, "_store", store) for store in stores
-          if store is not None]
-  frames = _apart.frames
-  frame = {store: [_EMPTY_STORE_VALUE, _EMPTY_STORE_VALUE] for store in held}
-  _apart.frames = (*frames, frame)
-  try:
-    yield
-  finally:
-    _apart.frames = frames
-  # The values a publish displaces, let go only past the lock: a value's last
-  # reference may run any Python as it goes (a pytree's aux data finalized),
-  # a staged rule's retrace and its own publish among it.
-  displaced = []
+
+_publishing = threading.Lock()
+
+
+def publish_stores(stores, values) -> None:
+  """`stores` filled from `values` (stores `with_fresh_stores` made, a call
+  of it filled), whole: where another call published first, its values stand
+  (a transformation's auxiliary output is a function of what it traced), so
+  a reader never takes one call's value and another's."""
+  def held(store) -> bool:
+    return bool(store._store if isinstance(store, EqualStore) else store)
+
   with _publishing:
-    for store in held:
-      written, published = frame[store]
-      val = published if written is _EMPTY_STORE_VALUE else written
-      displaced.append(store._val)
-      store._val = val
-      for outer in frames:
-        if store in outer:
-          displaced.append(outer[store][1])
-          outer[store][1] = val
-  del displaced
+    for store, value in zip(stores, values):
+      if store is None or not held(value):
+        continue
+      if not held(store) or isinstance(store, EqualStore):
+        store.store(value.val)  # An EqualStore checks a second value alike.
 
 
 class WrappedFun:

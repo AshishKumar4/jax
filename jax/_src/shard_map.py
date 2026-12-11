@@ -1700,8 +1700,10 @@ def _shard_map_batch(
     # TODO(yashkatariya): Remove add_explicit_mesh_axis_names when vmap
     # mesh ctx is correctly set.
     with core.add_explicit_mesh_axis_names(explicit_mesh_axis):
+      # Its synthetic operands marked inside, as a body's tracers carry them.
       ans_aux, out_dims = batching.batch_subtrace_2(
-          fun, trace.tag, new_axis_data, tuple(in_dims), args)
+          fun, trace.tag, new_axis_data, trace._marked(in_tracers, in_dims),
+          args)
     ans, out_specs = ans_aux.unpack_aux()
     new_out_specs = _batch_out_specs(spmd_axis_name, explicit_mesh_axis,
                                      out_dims, out_specs)
@@ -1716,11 +1718,11 @@ def _shard_map_batch(
     out_vals = prim.bind(*in_vals, subfuns=(fun_batched,), **new_params)
   src = source_info_util.current()
   out_vals, out_dims = out_vals.unpack_aux()
-  # Each output's staged custom_jvp, as the body's subtrace gave it
+  # Each output's synthetic fact, as the body's subtrace gave it
   # (`batch_subtrace_2`), so vmap refuses an out_axes=None output of one.
   return out_vals.map3(
-      out_dims, batching._staged_custom_jvps(out_dims),
-      lambda v, d, origin: batching.BatchTracer(trace, v, d, src, origin))
+      out_dims, batching.synthetic_marks(out_dims),
+      lambda v, d, mark: batching.BatchTracer(trace, v, d, src, mark))
 batching.BatchTrace.process_shard_map = _shard_map_batch
 
 def _batch_out_specs(spmd_name, explicit_mesh_axis, dims, out_specs):

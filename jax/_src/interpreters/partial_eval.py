@@ -1954,13 +1954,17 @@ class DynamicJaxprTrace(core.Trace):
     @partial(lu.wrap_init, debug_info=fwd.debug_info)
     @_memoize
     def fwd_jaxpr_from_zeros(*zeros):
-      with lu.stores_apart(fwd.stores):
-        fwd_ = _interleave_fun(fwd.with_unknown_names(), zeros)
-        jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
-        for c in consts:
-          if isinstance(c, DynamicJaxprTracer) and c._trace is self:
-            raise _custom_vjp_closure_error(fun.debug_info.func_name, c)
-        return jaxpr, consts
+      # Traced with stores of its own, published to `fwd`'s whole once it is
+      # traced: another thread differentiating this staged call fills its own,
+      # so no reader of `out_trees` takes one trace's write and another's.
+      traced = lu.with_fresh_stores(fwd)
+      fwd_ = _interleave_fun(traced.with_unknown_names(), zeros)
+      jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
+      for c in consts:
+        if isinstance(c, DynamicJaxprTracer) and c._trace is self:
+          raise _custom_vjp_closure_error(fun.debug_info.func_name, c)
+      lu.publish_stores(fwd.stores, traced.stores)
+      return jaxpr, consts
 
     def out_trees_():
       out_tree, res_tree, input_fwds = out_trees()

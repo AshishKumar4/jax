@@ -15,7 +15,6 @@
 import collections
 from collections.abc import Callable
 import concurrent.futures
-import contextvars
 import copy
 import dataclasses
 import functools
@@ -44,7 +43,6 @@ from jax._src import config
 from jax._src import core
 from jax._src import hijax
 from jax._src import jaxpr_util
-from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import custom_derivatives
 from jax._src.lax import eval_jaxpr
@@ -97,7 +95,7 @@ class CustomJVPStagedBatchingTest(jtu.JaxTestCase):
     cs = jnp.array([2., 6.])
     shared = jax.vmap(jax.jit(f), in_axes=(None, 0), out_axes=None)
     with self.assertRaisesRegex(
-        ValueError, "custom_jvp 'f'.*staged application.*out_axes=0.*unjitted"):
+        ValueError, "staged custom_jvp call as shared.*out_axes=0.*unjitted"):
       shared(jnp.float32(1), cs)
     mapped = lambda x, c: jax.vmap(
         jax.jit(f), in_axes=(None, 0))(x, c).mean()
@@ -287,16 +285,16 @@ class CustomJVPStagedBatchingTest(jtu.JaxTestCase):
     x, ignored = jnp.float32(1), jnp.array([2., 6.])
     self.assertAllClose(jax.vmap(staged, in_axes=(None, 0))(x, ignored),
                         jnp.array([3., 3.]))
-    for _ in range(2):  # The explanation also survives cached jit batching.
+    for _ in range(2):  # The refusal also survives cached jit batching.
       with self.assertRaisesRegex(
-          ValueError, "custom_jvp 'f'.*staged application.*batched over a mapped "
-          "input.*out_axes=0.*unjitted under vmap"):
+          ValueError, "staged custom_jvp call as shared.*batched over a mapped input.*"
+          "out_axes=0.*unjitted under vmap"):
         jax.vmap(staged, in_axes=(None, 0), out_axes=None)(x, ignored)
     # sum_match would sum the conservative broadcast into a wrong result, primal and gradient alike: refused too.
     for read in (lambda x: jax.vmap(staged, in_axes=(None, 0), out_axes=None, sum_match=True)(x, ignored),
                  api.grad(lambda x: jax.vmap(staged, in_axes=(None, 0), out_axes=None,
                                              sum_match=True)(x, ignored))):
-      with self.assertRaisesRegex(ValueError, "custom_jvp 'f'.*staged application"):
+      with self.assertRaisesRegex(ValueError, "staged custom_jvp call as shared"):
         read(x)
     self.assertAllClose(
         jax.vmap(f, in_axes=(None, 0), out_axes=None, sum_match=True)(x, ignored), 3.)
@@ -306,6 +304,88 @@ class CustomJVPStagedBatchingTest(jtu.JaxTestCase):
     self.assertAllClose(shared(ignored), 3.)
     self.assertAllClose(api.grad(lambda x: jax.vmap(
         lambda _: staged(x, jnp.float32(2)), out_axes=None)(ignored))(x), 3.)
+
+  def test_a_staged_output_its_primal_maps_is_summed_and_one_it_reaches_refused(
+      self):
+    # An output the primal maps is a true mapped value: sum_match sums it,
+    # through a jit as directly. A synthetic one reaching another call is
+    # ambiguous there, refused as shared.
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      return 3 * primals[0], 3 * tangents[0]
+
+    xs, ignored = jnp.array([1., 2.]), jnp.array([2., 6.])
+    summed = jax.vmap(jax.jit(f), in_axes=(0, 0), out_axes=None,
+                      sum_match=True)
+    self.assertAllClose(summed(xs, ignored), 9.)
+    chained = jax.vmap(lambda x, i: jax.jit(lambda y: y + 1)(jax.jit(f)(x, i)),
+                       in_axes=(None, 0), out_axes=None, sum_match=True)
+    with self.assertRaisesRegex(ValueError, "staged custom_jvp call as shared"):
+      chained(jnp.float32(1), ignored)
+
+  def test_a_synthetic_value_through_an_outer_custom_rule_is_refused(self):
+    # The staged call's synthetic output reaching an outer custom_jvp or
+    # custom_vjp primal, or an identity shard_map, keeps its mark: the vmap
+    # refuses it as shared, summed or not.
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      return 3 * primals[0], 3 * tangents[0]
+
+    staged = jax.jit(f)
+
+    @jax.custom_jvp
+    def outer_jvp(x, i):
+      return staged(x, i)
+    outer_jvp.defjvp(f_jvp)
+
+    @jax.custom_vjp
+    def outer_vjp(x, i):
+      return staged(x, i)
+    outer_vjp.defvjp(lambda x, i: (staged(x, i), None),
+                     lambda _, g: (3 * g, None))
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("device",))
+    spec = jax.sharding.PartitionSpec()
+    identity = jax.shard_map(lambda y: y, mesh=mesh, in_specs=spec,
+                             out_specs=spec, check_vma=False)
+    x, ignored = jnp.float32(1), jnp.array([2., 6.])
+    for outer in (outer_jvp, outer_vjp,
+                  lambda x, i: identity(staged(x, i))):
+      for sum_match in (False, True):
+        with self.assertRaisesRegex(ValueError,
+                                    "staged custom_jvp call as shared"):
+          jax.vmap(outer, in_axes=(None, 0), out_axes=None,
+                   sum_match=sum_match)(x, ignored)
+
+  def test_a_staged_output_returned_shared_by_its_vmap_is_refused(self):
+    # Under a jit, vmap stages the custom_jvp call: an output its primal
+    # leaves unmapped is batched for its JVP alone, so this vmap refuses to
+    # return it as one value, summed or not; out_axes=0 returns it.
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      return 3 * primals[0], 3 * tangents[0]
+
+    x, ignored = jnp.float32(1), jnp.array([2., 6.])
+    for sum_match in (False, True):
+      shared = jax.jit(jax.vmap(f, in_axes=(None, 0), out_axes=None,
+                                sum_match=sum_match))
+      with self.assertRaisesRegex(ValueError, "staged custom_jvp call as shared"):
+        shared(x, ignored)
+    self.assertAllClose(
+        jax.jit(jax.vmap(f, in_axes=(None, 0)))(x, ignored),
+        jnp.array([3., 3.]))
 
   @parameterized.named_parameters(
       ("shared_control", False, False), ("sum_control", True, False),
@@ -331,7 +411,7 @@ class CustomJVPStagedBatchingTest(jtu.JaxTestCase):
     self.assertAllClose(
         jax.vmap(f, in_axes=(None, 0), out_axes=None,
                  sum_match=sum_match)(x, ignored), 3.)
-    with self.assertRaisesRegex(ValueError, "custom_jvp 'f'.*staged application"):
+    with self.assertRaisesRegex(ValueError, "staged custom_jvp call as shared"):
       result = jax.vmap(staged, in_axes=(None, 0), out_axes=None,
                         sum_match=sum_match)(x, ignored)
       self.assertAllClose(result, 3.)
@@ -372,7 +452,7 @@ class CustomJVPStagedBatchingTest(jtu.JaxTestCase):
     # summing the conservative broadcast (6. here) as though each value were
     # mapped.
     for sum_match in (False, True):
-      with self.assertRaisesRegex(ValueError, "custom_jvp 'f'.*staged application"):
+      with self.assertRaisesRegex(ValueError, "staged custom_jvp call as shared"):
         jax.vmap(called, in_axes=(None, 0), out_axes=None,
                  sum_match=sum_match)(x, ignored)
 
@@ -2118,9 +2198,8 @@ class CustomVJPTest(jtu.JaxTestCase):
     # A staged custom_vjp_call differentiated at one pattern of nonzero
     # tangents, its pullback kept, then at another pattern whose fwd rule's
     # retrace raises: the kept pullback still transposes (its bwd's out_trees
-    # what they were, not emptied by the failed retrace). A retrace that
-    # raises after writing a store is
-    # test_stores_apart_publish_only_a_block_that_ends.
+    # what they were: a retrace fills stores of its own, published only once
+    # it ends).
     raising = [False]
 
     @jax.custom_vjp
@@ -2143,70 +2222,6 @@ class CustomVJPTest(jtu.JaxTestCase):
       api.vjp(lambda x: staged(x, 4.), 3.)
     raising[0] = False
     self.assertAllClose(f_vjp(1.), (4., 3.))
-
-  def test_stores_apart_publish_only_a_block_that_ends(self):
-    # Within the block a store is read and written apart from its shared
-    # value, which every other thread still reads, one started in the block's
-    # own context too; a block that raises leaves it, one that ends replaces
-    # it with what it wrote (empty where it wrote none).
-    occupied, empty = lu.Store(), lu.Store()
-    occupied.store("before")
-    seen = []
-    with self.assertRaisesRegex(RuntimeError, "retrace refused"):
-      with lu.stores_apart([occupied, None, empty]):
-        self.assertFalse(occupied)
-        occupied.store("retraced")
-        empty.store("retraced")
-        read = lambda: seen.append(occupied.val)
-        inherited = contextvars.copy_context()
-        for target in (read, lambda: inherited.run(read)):
-          reader = threading.Thread(target=target)
-          reader.start()
-          reader.join()
-        raise RuntimeError("retrace refused")
-    self.assertEqual((occupied.val, seen), ("before", ["before", "before"]))
-    self.assertFalse(empty)
-    with lu.stores_apart([occupied, empty]):
-      empty.store("retraced")
-    self.assertFalse(occupied)
-    self.assertEqual(empty.val, "retraced")
-
-  def test_stores_apart_nested_publish_to_the_block_around_them(self):
-    # A block nested in one holding the same store apart (a retrace of an
-    # equation within its own fwd rule's) publishes to it, and to the shared
-    # value: the outer block reads it where it wrote none, then writes its
-    # own, other metadata, which no nested publish occupies. An outer block
-    # that raises leaves the nested one's publish, one that ends its own.
-    store = lu.EqualStore()
-    with self.assertRaisesRegex(RuntimeError, "outer refused"):
-      with lu.stores_apart([store]):
-        with lu.stores_apart([store]):
-          store.store(("nested",))
-        self.assertEqual(store.val, ("nested",))
-        raise RuntimeError("outer refused")
-    self.assertEqual(store.val, ("nested",))
-    with lu.stores_apart([store]):
-      with lu.stores_apart([store]):
-        store.store(("nested again",))
-      store.store(("own",))
-      self.assertEqual(store.val, ("own",))
-    self.assertEqual(store.val, ("own",))
-
-  def test_stores_apart_release_displaced_values_past_their_lock(self):
-    # A value a publish displaces goes only once the publish has released its
-    # lock: its last reference's finalizer may run anything, a staged rule's
-    # retrace and its own publish among it.
-    store = lu.Store()
-    locked = []
-
-    class Finalized:
-      def __del__(self):
-        locked.append(lu._publishing.locked())
-
-    store.store(Finalized())
-    with lu.stores_apart([store]):
-      store.store("replaced")
-    self.assertEqual((store.val, locked), ("replaced", [False]))
 
   def test_staged_pullback_of_a_pattern_retraced_within_a_raising_one(self):
     # A staged custom_vjp_call's fwd rule, retraced at one pattern of zeros,

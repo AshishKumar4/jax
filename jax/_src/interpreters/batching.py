@@ -81,16 +81,16 @@ def from_elt(trace: BatchTrace, axis_size: AxisSize, mesh_axis: MeshAxis,
     return handler(_cont, axis_size, x, spec), spec
   val, bdim = trace.to_batch_info(x)
   bdim_inferred = bdim if spec is infer else spec
-  # A staged custom_jvp's conservative batching is not a true mapped value:
-  # returning it shared, or summing it with sum_match, would read a synthetic
-  # broadcast as the result.
+  # A synthetic value (a staged custom_jvp output batched for its JVP alone,
+  # `BatchTracer.synthetic`) is no true mapped value: returning it shared, or
+  # summing it with sum_match, would read a broadcast as the result.
   if (spec is None and bdim is not None
-      and isinstance(x, BatchTracer) and x.staged_custom_jvp is not None):
+      and isinstance(x, BatchTracer) and x.synthetic):
     raise ValueError(
-        f"vmap out_axes=None cannot return custom_jvp {x.staged_custom_jvp!r} "
-        "as shared: its staged application is treated as batched over a "
-        "mapped input. Use out_axes=0 or call the custom_jvp function "
-        "unjitted under vmap.")
+        "vmap out_axes=None cannot return an output of a staged custom_jvp "
+        "call as shared: it is batched over a mapped input for its JVP alone, "
+        "so it is no one value. Use out_axes=0, or call the custom_jvp "
+        "function unjitted under vmap.")
   try:
     return matchaxis(trace.axis_data, bdim, spec, val,
                      sum_match=sum_match), bdim_inferred
@@ -139,13 +139,13 @@ def flatten_fun_for_vmap(f: Callable,
 ### Tracer
 
 class BatchTracer(Tracer['BatchTrace']):
-  __slots__ = ['val', 'batch_dim', 'source_info', 'staged_custom_jvp']
+  __slots__ = ['val', 'batch_dim', 'source_info', 'synthetic']
 
   _trace: BatchTrace
 
   def __init__(self, trace: BatchTrace, val, batch_dim: NotMapped | int,
                source_info: source_info_util.SourceInfo | None = None,
-               staged_custom_jvp: str | None = None):
+               synthetic: bool = False):
     from jax._src import hijax  # pyrefly: ignore[missing-module-attribute]
 
     aval = core.typeof(val)
@@ -173,7 +173,8 @@ class BatchTracer(Tracer['BatchTrace']):
     self.val = val
     self.batch_dim = batch_dim
     self.source_info = source_info
-    self.staged_custom_jvp = staged_custom_jvp
+    # Batched for a staged custom_jvp's JVP alone: equal along its axis.
+    self.synthetic = synthetic
 
   def _short_repr(self):
     return f"VmapTracer(aval={self.aval}, batched={core.typeof(self.val)})"
@@ -278,16 +279,23 @@ class BatchTrace(Trace):
         val_out, dim_out = fancy_primitive_batchers[p](
             self.axis_data, vals_in, dims_in, **params)
         src = source_info_util.current()
-        origin = next((t.staged_custom_jvp for t in tracers
-                       if isinstance(t, BatchTracer) and t._trace.tag is self.tag
-                       and t.staged_custom_jvp is not None), None)
+        # An output is synthetic where every mapped operand is (equal along
+        # the axis, so is the output). A call's or control flow's states
+        # its body's fact, and is taken as synthetic where a synthetic operand
+        # reaches its body, which batches it as a true mapped value: an
+        # ambiguous output no shared read takes as one value.
+        marked = [self._synthetic(t) for t, d in zip(tracers, dims_in)
+                  if d is not None]
+        derived = bool(marked) and all(marked)
         if p.multiple_results:
-          origins = getattr(dim_out, 'staged_custom_jvps', [None] * len(val_out))
-          return [BatchTracer(self, x, d, src, name or origin)
+          body = getattr(dim_out, 'synthetic', None)
+          marks = ([derived] * len(val_out) if body is None
+                   else [mark or any(marked) for mark in body])
+          return [BatchTracer(self, x, d, src, mark)
                   if d is not None else x
-                  for x, d, name in zip(val_out, dim_out, origins)]
+                  for x, d, mark in zip(val_out, dim_out, marks)]
         else:
-          return (BatchTracer(self, val_out, dim_out, src, origin)
+          return (BatchTracer(self, val_out, dim_out, src, derived)
                   if dim_out is not None else val_out)
     elif unmapped_args:  # Not all primitives have batching rules defined
       avals = tuple(core.typeof(x) for x in vals_in)
@@ -296,12 +304,24 @@ class BatchTrace(Trace):
     else:
       raise NotImplementedError(f"Batching rule for '{p}' not implemented")
 
+  def _synthetic(self, x) -> bool:
+    """Whether `x` is a synthetic value of this trace (`BatchTracer.synthetic`)."""
+    return isinstance(x, BatchTracer) and x._trace.tag is self.tag and x.synthetic
+
+  def _marked(self, tracers, dims):
+    """`dims`, `tracers`' axes, with their synthetic facts where any holds one
+    (`_MarkedDims`), so a subtrace's tracers carry them."""
+    marks = tuple(map(self._synthetic, tracers))
+    return _MarkedDims(dims, marks) if any(marks) else tuple(dims)
+
   def process_custom_jvp_call(self, prim, fun, jvp, tracers, /, *, symbolic_zeros):
     in_vals, in_dims = unzip2(map(self.to_batch_info, tracers))
-    fun, out_dims1 = batch_subtrace(fun, self.tag, self.axis_data, in_dims)
+    fun, out_dims1 = batch_subtrace(fun, self.tag, self.axis_data,
+                                    self._marked(tracers, in_dims))
     jvp, out_dims2 = batch_custom_jvp_subtrace(jvp, self.tag, self.axis_data, in_dims)
     staged = (isinstance(self.parent_trace, pe.DynamicJaxprTrace)
               and any(d is not None for d in in_dims))
+    primal_dims = out_dims1
     if staged:
       # The deferred JVP may use mapped inputs ignored by the primal. Fix
       # both staged representations now, without evaluating the JVP rule.
@@ -314,17 +334,28 @@ class BatchTrace(Trace):
                                     dict(subfuns=(fun, jvp), symbolic_zeros=symbolic_zeros))
     fst, out_dims = lu.merge_linear_aux(out_dims1, out_dims2)
     src = source_info_util.current()
-    name = fun.debug_info.func_name if staged else None
-    return [BatchTracer(self, v, d, src, name)
-            for v, d in zip(out_vals, out_dims)]
+    # Each output synthetic as its primal made it (its synthetic operands
+    # marked inside); staged, also one its primal leaves unmapped, batched for
+    # its JVP alone: no shared output reads it as one value.
+    inner = synthetic_marks(primal_dims() if staged else out_dims)
+    if not staged:
+      return [BatchTracer(self, v, d, src, mark)
+              for v, d, mark in zip(out_vals, out_dims, inner)]
+    return [BatchTracer(self, v, d, src, p is None or mark)
+            for v, d, p, mark in zip(out_vals, out_dims, primal_dims(), inner)]
 
   def process_custom_vjp_call(self, prim, fun, fwd, bwd, tracers, /, *, out_trees,
                               symbolic_zeros):
     in_vals, in_dims = unzip2(map(self.to_batch_info, tracers))
     fwd_in_dims = [d for in_dim in in_dims for d in [in_dim, None]]
 
-    fun, out_dims1 = batch_subtrace(fun, self.tag, self.axis_data, in_dims)
-    fwd, out_dims2 = batch_subtrace(fwd, self.tag, self.axis_data, fwd_in_dims)
+    marks = tuple(map(self._synthetic, tracers))
+    fun, out_dims1 = batch_subtrace(fun, self.tag, self.axis_data,
+                                    self._marked(tracers, in_dims))
+    fwd, out_dims2 = batch_subtrace(
+        fwd, self.tag, self.axis_data,
+        _MarkedDims(fwd_in_dims, [m for mark in marks for m in (mark, False)])
+        if any(marks) else tuple(fwd_in_dims))
 
     def bwd_in_dims():
       _, _, input_fwds = out_trees()
@@ -339,12 +370,17 @@ class BatchTrace(Trace):
                                     tuple(in_vals), avals,
                                     dict(subfuns=(fun, fwd, bwd), out_trees=out_trees, symbolic_zeros=symbolic_zeros))
     fst, out_dims = lu.merge_linear_aux(out_dims1, out_dims2)
+    # Each output synthetic as its primal or forward made it, its synthetic
+    # operands marked inside; a forward's residuals' marks dropped with them.
+    out_marks = synthetic_marks(out_dims)
     if not fst:
       _, res_tree, input_fwds = out_trees()
       num_res = res_tree.num_leaves - sum(f is not None for f in input_fwds)
       _, out_dims = split_list(out_dims, [num_res])
+      _, out_marks = split_list(out_marks, [num_res])
     src = source_info_util.current()
-    return [BatchTracer(self, v, d, src) for v, d in zip(out_vals, out_dims)]
+    return [BatchTracer(self, v, d, src, mark)
+            for v, d, mark in zip(out_vals, out_dims, out_marks)]
 
 ### API for batching callables with vmappable inputs and outputs
 
@@ -396,16 +432,14 @@ def batch_subtrace_2(f, tag, axis_data, in_dims, in_vals):
     trace = BatchTrace(parent_trace, tag, axis_data)
     with core.set_current_trace(trace):
       in_dims = in_dims() if callable(in_dims) else in_dims
-      in_tracers = [BatchTracer(trace, x, dim, source_info_util.current())
-                    if dim is not None else x for x, dim in zip(in_vals, in_dims)]  # pyrefly#2385
+      in_tracers = _input_tracers(trace, in_vals, in_dims)
       outs = f(*in_tracers)
     out_vals, out_dims = outs.map(trace.to_batch_info).unzip2()
-    # Each output's staged custom_jvp, kept past the subtrace (shard_map's
+    # Each output's synthetic fact, kept past the subtrace (shard_map's
     # batching rebuilds its outputs' tracers from these dims).
-    origins = [x.staged_custom_jvp
-               if isinstance(x, BatchTracer) and x._trace.tag is tag else None
-               for x in outs.vals]
-  return out_vals, _BatchDims(list(out_dims), origins)
+    marks = [isinstance(x, BatchTracer) and x._trace.tag is tag and x.synthetic
+             for x in outs.vals]
+  return out_vals, _BatchDims(list(out_dims), marks)
 
 @lu.transformation_with_aux2
 def batch_subtrace(f, store, tag, axis_data, in_dims, *in_vals):
@@ -413,12 +447,21 @@ def batch_subtrace(f, store, tag, axis_data, in_dims, *in_vals):
     trace = BatchTrace(parent_trace, tag, axis_data)
     with core.set_current_trace(trace):
       in_dims = in_dims() if callable(in_dims) else in_dims
-      in_tracers = [BatchTracer(trace, x, dim, source_info_util.current())
-                    if dim is not None else x for x, dim in zip(in_vals, in_dims)]  # pyrefly#2385
+      in_tracers = _input_tracers(trace, in_vals, in_dims)
       outs = f(*in_tracers)
     out_vals, out_dims = unzip2(map(trace.to_batch_info, outs))
-  store.store(out_dims)
+    marks = [isinstance(x, BatchTracer) and x._trace.tag is tag and x.synthetic
+             for x in outs]
+  store.store(_MarkedDims(out_dims, marks))
   return out_vals
+
+def _input_tracers(trace, in_vals, in_dims):
+  """A subtrace's input tracers, each synthetic where `in_dims` (a
+  `_MarkedDims`) marks it."""
+  marks = getattr(in_dims, "synthetic", None) or [False] * len(in_dims)
+  src = source_info_util.current()
+  return [BatchTracer(trace, x, dim, src, mark) if dim is not None else x
+          for x, dim, mark in zip(in_vals, in_dims, marks)]
 
 ### API for batching jaxprs
 
@@ -503,8 +546,8 @@ def _batch_jaxpr_inner(f, store, axis_data, tag, in_axes, *in_vals):
       outs = f(*in_tracers)
     out_vals, out_axes = unzip2(map(trace.to_batch_info, outs))
   store.store(_BatchDims(out_axes, [
-      x.staged_custom_jvp if isinstance(x, BatchTracer) and x._trace.tag is tag
-      else None for x in outs]))
+      isinstance(x, BatchTracer) and x._trace.tag is tag and x.synthetic
+      for x in outs]))
   return out_vals
 
 @lu.transformation_with_aux2
@@ -520,7 +563,7 @@ def _match_axes_jaxpr(f, store, axis_data, out_axes_dest, out_axes, trace, in_ax
     out_axes_dest = [out_axis_dest] * len(out_axes)
   out_vals = map(partial(matchaxis, axis_data), out_axes, out_axes_dest, out_vals)
   out_batched = [dst is not None for dst in out_axes_dest]
-  store.store(_BatchDims(out_batched, _staged_custom_jvps(out_axes)))
+  store.store(_BatchDims(out_batched, synthetic_marks(out_axes)))
   return out_vals
 
 @lu.transformation2
@@ -546,26 +589,44 @@ zero_if_mapped = ZeroIfMapped()
 
 ### functions for handling custom_vjp
 
-class _BatchDims(list):
-  """Output axes with diagnostic provenance, retained by cached jit batching."""
-  def __init__(self, dims, staged_custom_jvps):
-    super().__init__(dims)
-    self.staged_custom_jvps = staged_custom_jvps
+class _MarkedDims(tuple):
+  """Axes with each value's synthetic fact (`BatchTracer.synthetic`): a
+  subtrace's inputs', so its tracers inside carry it, or outputs'; equal and
+  hashed with its marks."""
+  synthetic: tuple[bool, ...]
 
-def _staged_custom_jvps(dims) -> list:
-  """Each output's staged custom_jvp, where its batched body gave one."""
-  return list(getattr(dims, 'staged_custom_jvps', [None] * len(dims)))
+  def __new__(cls, dims, synthetic):
+    marked = super().__new__(cls, dims)
+    marked.synthetic = tuple(synthetic)
+    return marked
+
+  def __eq__(self, other):
+    return (tuple(self) == tuple(other)
+            and self.synthetic == getattr(other, "synthetic", ()))
+
+  def __hash__(self):
+    return hash((tuple(self), self.synthetic))
+
+class _BatchDims(list):
+  """A batched body's output axes (or flags), each output's synthetic fact
+  beside them (`BatchTracer.synthetic`), as batch_jaxpr's cached results keep
+  them."""
+  def __init__(self, dims, synthetic):
+    super().__init__(dims)
+    self.synthetic = list(synthetic)
+
+def synthetic_marks(dims) -> list[bool]:
+  """Each output's synthetic fact, where its batched body states one."""
+  return list(getattr(dims, 'synthetic', [False] * len(dims)))
 
 def staged_dims(dims, *bodies) -> _BatchDims:
-  """`dims`, a primitive's output axes, with each mapped output's staged
-  custom_jvp from the first of its batched `bodies` (`batch_jaxpr`'s flags or
-  axes) that gives one: a staged custom_jvp output batched through a call or a
-  control flow primitive is refused as shared as it is through a direct jit."""
-  marks = [_staged_custom_jvps(body) for body in bodies]
+  """`dims`, a call's or control flow primitive's output axes, each mapped
+  output synthetic where any of its batched `bodies` (`batch_jaxpr`'s flags or
+  axes) makes it so: one a branch or an iteration may give as a synthetic
+  value is refused as shared, as it is through a direct jit."""
+  marks = [synthetic_marks(body) for body in bodies]
   return _BatchDims(dims, [
-      None if d is None else next(
-          (mark[i] for mark in marks if i < len(mark) and mark[i] is not None),
-          None)
+      d is not None and any(i < len(mark) and mark[i] for mark in marks)
       for i, d in enumerate(dims)])
 
 @lu.transformation_with_aux2
