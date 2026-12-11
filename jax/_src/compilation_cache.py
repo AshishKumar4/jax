@@ -64,13 +64,20 @@ _UNSUPPORTED_RUNTIMES: set[str] = set()
 _TIME_BYTES = 4
 
 def is_cache_used(backend: xla_client.Client) -> bool:
-  """Check if cache is used for `backend` and report adoption metrics once."""
+  """Check if cache is used for `backend` and report adoption metrics once.
+
+  The metric is recorded after the mutex is released, so a synchronous listener
+  that calls reset_cache() cannot deadlock on it.
+  """
   global _cache_checked
+  event: str | None = None
   if not _is_cache_enabled():
     with _cache_initialized_mutex:
       if not _cache_checked:
         _cache_checked = True
-        monitoring.record_event("/jax/compilation_cache/task_disabled_cache")
+        event = "/jax/compilation_cache/task_disabled_cache"
+    if event is not None:
+      monitoring.record_event(event)
     return False
   cache_used = (
       backend.platform in _SUPPORTED_PLATFORMS
@@ -81,7 +88,9 @@ def is_cache_used(backend: xla_client.Client) -> bool:
     with _cache_initialized_mutex:
       if not _cache_checked:
         _cache_checked = True
-        monitoring.record_event("/jax/compilation_cache/tasks_using_cache")
+        event = "/jax/compilation_cache/tasks_using_cache"
+  if event is not None:
+    monitoring.record_event(event)
   return cache_used
 
 
@@ -224,7 +233,9 @@ def _is_cache_enabled() -> bool:
 
 def _initialize_cache() -> None:
   # Attempt to initialize the cache at most once.
-  global _cache_initialized
+  global _cache, _cache_initialized
+  log_message: str | None = None
+  log_path: str | None = None
   with _cache_initialized_mutex:
     if _cache_initialized:
       return
@@ -236,26 +247,31 @@ def _initialize_cache() -> None:
 
     # Nothing to do if the cache is disabled.
     if not _is_cache_enabled():
-      logger.debug("_initialize_cache: cache is disabled!")
-      return
-
-    _cache_initialized = True
-
-    # Set the minimum cache size entry only if the flag
-    # --jax_persistent_cache_min_entry_size_bytes has not been set.
-    if config.persistent_cache_min_entry_size_bytes.value == 0:
-      config.config.update("jax_persistent_cache_min_entry_size_bytes",
-                           default_min_cache_entry_size())
-
-    global _cache
-    assert _cache is None, "The cache has already been initialized!"
-
-    cache_and_path = get_file_cache(path)
-    if cache_and_path is None:
-      logger.debug("_initialize_cache: cache initialization failed!")
+      log_message = "_initialize_cache: cache is disabled!"
     else:
-      _cache, path = cache_and_path
-      logger.debug("Initialized persistent compilation cache at %s", path)
+      _cache_initialized = True
+
+      # Set the minimum cache size entry only if the flag
+      # --jax_persistent_cache_min_entry_size_bytes has not been set.
+      if config.persistent_cache_min_entry_size_bytes.value == 0:
+        config.config.update("jax_persistent_cache_min_entry_size_bytes",
+                             default_min_cache_entry_size())
+
+      assert _cache is None, "The cache has already been initialized!"
+
+      cache_and_path = get_file_cache(path)
+      if cache_and_path is None:
+        log_message = "_initialize_cache: cache initialization failed!"
+      else:
+        _cache, log_path = cache_and_path
+        log_message = "Initialized persistent compilation cache at %s"
+
+  if log_message is not None:
+    if log_path is not None:
+      logger.debug(log_message, log_path)
+    else:
+      logger.debug(log_message)
+
 
 def is_persistent_cache_enabled() -> bool:
   return (config.compilation_cache_dir.value is not None
@@ -431,12 +447,14 @@ def reset_cache() -> None:
   global _cache
   global _cache_initialized
   global _cache_checked
-  logger.info("Resetting cache at %s.",
-               _cache._path if _cache is not None else "<empty>")
-  _cache = None
+  # The cache is cleared under the mutex `_initialize_cache` holds while it builds one, so a reset
+  # during an initialization already under way does not leave the cache that initialization assigns.
   with _cache_initialized_mutex:
+    previous_path = _cache._path if _cache is not None else "<empty>"
+    _cache = None
     _cache_initialized = False
     _cache_checked = False
+  logger.info("Resetting cache at %s.", previous_path)
 
 
 def combine_executable_and_time(
