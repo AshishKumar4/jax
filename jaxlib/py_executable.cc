@@ -63,6 +63,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_layout.h"
+#include "xla/pjrt/proto/executable_metadata.pb.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/device.h"
@@ -117,6 +118,37 @@ uint64_t GetBaseLaunchId(std::optional<std::string> fingerprint,
 namespace nb = nanobind;
 
 namespace jax {
+
+namespace {
+
+// Each thunk `executable` runs, serialized apart with the kernel it launches,
+// as (kernel name, serialized thunk proto) pairs (the PJRT plugin's carried
+// thunks): its kernels read without `serialize`, which protobuf cannot hold
+// past 2 GiB.
+nb::list CarriedThunks(xla::PjRtExecutable* executable) {
+  const auto* c_api_executable =
+      dynamic_cast<const xla::PjRtCApiExecutable*>(executable);
+  if (c_api_executable == nullptr) {
+    throw nb::value_error(
+        "Only an executable a PJRT C API plugin compiled carries readable "
+        "thunks.");
+  }
+  std::string serialized =
+      xla::ValueOrThrow(c_api_executable->GetSerializedCarriedThunks());
+  xla::CarriedThunksProto carried;
+  if (!carried.ParseFromString(serialized)) {
+    throw nb::value_error("Could not parse an executable's carried thunks.");
+  }
+  nb::list thunks;
+  for (const xla::CarriedThunkProto& entry : carried.thunks()) {
+    thunks.append(nb::make_tuple(
+        nb::str(entry.kernel_name().data(), entry.kernel_name().size()),
+        nb::bytes(entry.thunk().data(), entry.thunk().size())));
+  }
+  return thunks;
+}
+
+}  // namespace
 
 // PyToken
 
@@ -354,6 +386,15 @@ void PyExecutable::Register(nb::module_& m) {
            [](const PyExecutable& exec) -> nb::bytes {
              std::string serialized = xla::ValueOrThrow(exec.Serialize());
              return nb::bytes(serialized.data(), serialized.size());
+           })
+      .def("carried_thunks",
+           [](const PyExecutable& exec) -> nb::list {
+             auto* pjrt_executable =
+                 xla::ifrt::dyn_cast_or_null<ifrt::PjRtCompatibleExecutable>(
+                     exec.ifrt_executable());
+             return CarriedThunks(pjrt_executable == nullptr
+                                      ? nullptr
+                                      : pjrt_executable->pjrt_executable());
            })
       .def("cost_analysis", [](const PyExecutable& exec) {
         auto attrs = xla::ValueOrThrow(exec.GetCostAnalysis());
@@ -627,6 +668,17 @@ void PyLoadedExecutable::Register(nb::module_& m) {
              std::string serialized =
                  xla::ValueOrThrow(exec.ifrt_loaded_executable()->Serialize());
              return nb::bytes(serialized.data(), serialized.size());
+           })
+      .def("carried_thunks",
+           [](const PyLoadedExecutable& exec) -> nb::list {
+             auto* pjrt_loaded = xla::ifrt::dyn_cast_or_null<
+                 ifrt::PjRtCompatibleLoadedExecutable>(
+                 exec.ifrt_loaded_executable());
+             xla::PjRtLoadedExecutable* loaded =
+                 pjrt_loaded == nullptr ? nullptr
+                                        : pjrt_loaded->pjrt_loaded_executable();
+             return CarriedThunks(loaded == nullptr ? nullptr
+                                                    : loaded->GetExecutable());
            })
       .def(
           "get_executable_version",

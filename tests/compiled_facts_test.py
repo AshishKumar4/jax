@@ -50,6 +50,20 @@ class CompiledFactsTest(jtu.JaxTestCase):
     self.assertIsInstance(assignment, bytes)
     self.assertNotEmpty(assignment)
 
+  @jtu.run_on_devices("cuda")
+  def test_a_gpu_executables_thunks_are_read_one_at_a_time(self):
+    # Each thunk it runs, serialized apart with the kernel it launches, none a
+    # sequence of thunks: the executable's kernels read without its serialized
+    # form, which protobuf cannot hold past 2 GiB.
+    compiled = jax.jit(lambda x: jnp.sin(x) * 2).lower(jnp.ones(1024)).compile()
+    thunks = compiled.runtime_executable().carried_thunks()
+    self.assertNotEmpty(thunks)
+    for kernel, thunk in thunks:
+      self.assertIsInstance(kernel, str)
+      self.assertIsInstance(thunk, bytes)
+      self.assertNotEmpty(thunk)
+    self.assertTrue(any(kernel != "thunk" for kernel, _ in thunks))
+
 
 class CheckpointNameTest(jtu.JaxTestCase):
   """A checkpoint name is its value's defining op's frontend attribute, which
