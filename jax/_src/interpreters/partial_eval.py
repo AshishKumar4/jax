@@ -1061,6 +1061,17 @@ def call_partial_eval_custom_rule(
     jaxpr_known, jaxpr_staged, unks_out, inst_out, num_res = \
         partial_eval_jaxpr_custom(jaxpr, unks_in, inst_in, False, False, saveable)
   ins_known, _ = partition_list(unks_in, eqn.invars)
+  # A residual that is one of the call's own known operands is that operand,
+  # forwarded to the staged call rather than returned by the known one again
+  # (as closed_call_partial_eval_custom_rule's in_fwd): returned, it is a new
+  # value, and an enclosing remat saves it unnamed where the operand was named.
+  num_out = len(jaxpr_known.outvars) - num_res
+  operands: dict[int, Var] = {id(v): x for v, x in zip(jaxpr_known.invars, ins_known)
+                              if isinstance(x, Var)}
+  in_fwd = [operands.get(id(v)) for v in jaxpr_known.outvars[num_out:]]
+  if any(f is not None for f in in_fwd):
+    jaxpr_known = prune_jaxpr_outputs(
+        jaxpr_known, [True] * num_out + [f is None for f in in_fwd])
   out_binders_known, _ = partition_list(unks_out, eqn.outvars)
   _, ins_staged = partition_list(inst_in, eqn.invars)
   _, out_binders_staged = partition_list(inst_out, eqn.outvars)
@@ -1069,10 +1080,12 @@ def call_partial_eval_custom_rule(
   params_known, params_staged = params_updater(
       unks_in, inst_in, map(op.not_, unks_out), inst_out, num_res, params_known,
       params_staged)
-  residuals = [Var(res_aval(params_known, var.aval))
-               for var in jaxpr_staged.invars[:num_res]]
+  returned = [Var(res_aval(params_known, var.aval))
+              for var, f in zip(jaxpr_staged.invars[:num_res], in_fwd) if f is None]
+  returned_ = iter(returned)
+  residuals = [f if f is not None else next(returned_) for f in in_fwd]
   eqn_known = new_jaxpr_eqn(
-      ins_known, [*out_binders_known, *residuals], eqn.primitive, params_known,
+      ins_known, [*out_binders_known, *returned], eqn.primitive, params_known,
       core.eqn_effects(jaxpr_known, ins_known), eqn.source_info, eqn.ctx)
   eqn_staged = new_jaxpr_eqn(
       [*residuals, *ins_staged], out_binders_staged, eqn.primitive,
