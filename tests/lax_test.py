@@ -1730,17 +1730,19 @@ class LaxTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(TypeError, "complex preferred_element_type"):
       lax.dot(lhs, rhs, precision="F32_F32_F32",
               preferred_element_type=np.float32)
-    # Traced under x64 and lowered outside it, a complex128 dot's real
-    # products keep the recorded float64: lowered at float32 they would not
-    # match the complex128 result its jaxpr states.
+    # Traced under x64 and run outside it, a complex128 dot computes in
+    # complex128, both parts: each operand's real and imaginary parts differ
+    # from 1 by 2**-40, which a float32 product rounds away.
+    eps = 2.0 ** -40
+    wide = (np.full((3, 4), 1 + eps + (1 - eps) * 1j, np.complex128),
+            np.full((4, 3), 1 - eps + (1 + eps) * 1j, np.complex128))
     with jax.enable_x64(True):
-      wide = (rng((3, 4), np.complex128), rng((4, 3), np.complex128))
       traced = jax.jit(lambda a, b: lax.dot(
           a, b, precision="F64_F64_F64",
           preferred_element_type=np.complex128)).trace(*wide)
-    text = traced.lower().as_text()
-    self.assertIn("complex<f64>", text)
-    self.assertNotIn("complex<f32>", text)
+    found = np.asarray(traced.lower().compile()(*wide))
+    self.assertEqual(found.dtype, np.complex128)
+    np.testing.assert_allclose(found, np.matmul(*wide), rtol=1e-15, atol=0)
 
   def testDotAlgorithmAllowedOutputStorage(self):
     # see https://github.com/jax-ml/jax/issues/24794
@@ -6149,29 +6151,27 @@ class RaggedTest(jtu.JaxTestCase):
           a, b, sizes, dims, precision=precision, out_sharding=jax.P()))(x, y)
       self.assertArraysEqual(actual, jnp.full((1, 1, 1, 1), residual, dtype))
 
-  def test_ragged_dot_fences_its_moved_layouts_on_the_gpu_alone(self):
+  def test_ragged_dot_with_moved_layouts_computes_alike_in_either_mode(self):
     # A prefix-dependent ragged contraction moves and flattens its operands'
-    # prefixes on the GPU: those operands are fenced from the input fusion
-    # there, and on no other platform; differentiation adds no barrier.
+    # prefixes (on the GPU, fenced from the input fusion): computed through
+    # the ragged-dot instruction it states what the decomposition does, its
+    # gradients too.
     dims = lax.RaggedDotDimensionNumbers(
         (((2, 3), (3, 1)), ((0,), (0,))), (3,), ())
 
     def f(a, b, sizes):
       return lax.ragged_dot_general(a, b, sizes, dims)
 
-    avals = (core.ShapedArray((1, 2, 2, 4), jnp.float32),
-             core.ShapedArray((1, 4, 3, 2), jnp.float32),
-             core.ShapedArray((1, 2, 2), jnp.int32))
-    traced = jax.jit(f).trace(*avals)
-    with config.jax_ragged_dot_use_ragged_dot_instruction(True):
-      cuda = traced.lower(lowering_platforms=("cuda",)).as_text()
-      tpu = traced.lower(lowering_platforms=("tpu",)).as_text()
-    self.assertIn("optimization_barrier", cuda)
-    self.assertNotIn("optimization_barrier", tpu)
-    grad = jax.make_jaxpr(jax.grad(lambda a, b, s: f(a, b, s).sum()))(
-        jnp.ones((1, 2, 2, 4)), jnp.ones((1, 4, 3, 2)),
-        jnp.full((1, 2, 2), 2, jnp.int32))
-    self.assertNotIn("optimization_barrier", str(grad))
+    rng = jtu.rand_default(self.rng())
+    a, b = rng((1, 2, 2, 4), np.float32), rng((1, 4, 3, 2), np.float32)
+    sizes = jnp.array([[1, 3], [4, 0]], jnp.int32)[None]
+    loss = lambda a, b: f(a, b, sizes).sum()
+    found = {}
+    for instruction in (True, False):
+      with config.jax_ragged_dot_use_ragged_dot_instruction(instruction):
+        found[instruction] = (jax.jit(f)(a, b, sizes),
+                              jax.jit(jax.grad(loss, argnums=(0, 1)))(a, b))
+    self.assertAllClose(found[True], found[False], rtol=1e-5)
 
   def check_wsc_in_lowered(self, text):
     self.assertIn('sdy.sharding_constraint', text)
@@ -6300,25 +6300,23 @@ class RaggedTest(jtu.JaxTestCase):
         )
 
   @parameterized.parameters(
-      (lax.DotAlgorithmPreset.TF32_TF32_F32_X3, jnp.float32),
-      (lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.bfloat16),
+      (lax.DotAlgorithmPreset.TF32_TF32_F32_X3, jnp.float32, 1e-5),
+      (lax.DotAlgorithmPreset.BF16_BF16_F32, jnp.bfloat16, 1e-2),
   )
-  def test_ragged_dot_keeps_a_named_algorithm_on_the_native_platforms(
-      self, preset, dtype):
-    # CHLO's ragged_dot carries no dot algorithm: a named one lowers through
-    # the decomposition's dot_general, which carries it, on every platform.
-    lowered = jax.jit(
-        lambda x, y, s: lax.ragged_dot(x, y, s, precision=preset)
-    ).trace(
-        core.ShapedArray((16, 4), dtype=dtype),
-        core.ShapedArray((2, 4, 3), dtype=dtype),
-        core.ShapedArray((2,), dtype=jnp.int32),
-    )
-    for platform in ("cuda", "tpu"):
-      text = lowered.lower(lowering_platforms=(platform,)).as_text(
-          dialect="stablehlo")
-      self.assertNotIn("chlo.ragged_dot", text)
-      self.assertIn("algorithm", text)
+  def test_ragged_dot_computes_at_its_named_algorithm(self, preset, dtype,
+                                                      rtol):
+    # CHLO's ragged_dot carries no dot algorithm: a named one reaches the
+    # decomposition's dot_general, which computes at it on every platform (a
+    # TF32 pass alone, dropping its x3, would miss float32 by 1e-3).
+    rng = jtu.rand_default(self.rng())
+    x, y = rng((16, 4), dtype), rng((2, 4, 3), dtype)
+    sizes = jnp.array([7, 9], jnp.int32)
+    found = jax.jit(
+        lambda x, y, s: lax.ragged_dot(x, y, s, precision=preset))(x, y, sizes)
+    xs, ys = np.asarray(x, np.float64), np.asarray(y, np.float64)
+    expected = np.concatenate([xs[:7] @ ys[0], xs[7:] @ ys[1]])
+    self.assertAllClose(np.asarray(found, np.float64), expected, rtol=rtol,
+                        atol=rtol)
 
   def test_ragged_dot_general_preserves_named_scope(self):
     if not jtu.test_device_matches(["tpu"]):

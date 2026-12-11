@@ -39,6 +39,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "nanobind/nanobind.h"
@@ -63,7 +64,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_layout.h"
-#include "xla/pjrt/proto/executable_metadata.pb.h"
 #include "xla/pjrt/status_casters.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/device.h"
@@ -133,18 +133,13 @@ nb::list CarriedThunks(xla::PjRtExecutable* executable) {
         "Only an executable a PJRT C API plugin compiled carries readable "
         "thunks.");
   }
-  std::string serialized =
-      xla::ValueOrThrow(c_api_executable->GetSerializedCarriedThunks());
-  xla::CarriedThunksProto carried;
-  if (!carried.ParseFromString(serialized)) {
-    throw nb::value_error("Could not parse an executable's carried thunks.");
-  }
   nb::list thunks;
-  for (const xla::CarriedThunkProto& entry : carried.thunks()) {
-    thunks.append(nb::make_tuple(
-        nb::str(entry.kernel_name().data(), entry.kernel_name().size()),
-        nb::bytes(entry.thunk().data(), entry.thunk().size())));
-  }
+  xla::ThrowIfError(c_api_executable->ForEachCarriedThunk(
+      [&](absl::string_view kernel_name, absl::string_view thunk) {
+        thunks.append(
+            nb::make_tuple(nb::str(kernel_name.data(), kernel_name.size()),
+                           nb::bytes(thunk.data(), thunk.size())));
+      }));
   return thunks;
 }
 

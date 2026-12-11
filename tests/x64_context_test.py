@@ -513,23 +513,27 @@ class X64ContextTests(jtu.JaxTestCase):
     self.assertEqual((gx.dtype, gy.dtype), (np.float64, np.float64))
     np.testing.assert_allclose([gx, gy], [12.0, 8.0 * np.log(2.0)], rtol=1e-12)
 
-  def test_a_wide_complex_convolution_lowers_outside_its_scope(self):
-    # A complex128 convolution staged inside an x64 scope and lowered outside
-    # it through the real-convolution decomposition keeps its real float64
-    # parts as recorded.
+  def test_a_wide_complex_convolution_computes_wide_outside_its_scope(self):
+    # A complex128 convolution staged inside an x64 scope and run outside it
+    # (on a GPU, through the real-convolution decomposition) computes in
+    # complex128: its parts differ from 1 by 2**-40, which float32 rounds away.
     def wide(x, w):
       return lax.conv_general_dilated(
           x, w, (1,), 'VALID', preferred_element_type=jnp.complex128)
 
+    eps = 2.0 ** -40
+    xs = np.array([[[1 + eps + 1j, 1 - 1j, 2 + eps * 1j, 1j]]], np.complex128)
+    ws = np.array([[[1 + 1j, 1 - eps]]], np.complex128)
     with jax.enable_x64(True):
-      x = jnp.ones((1, 1, 4), jnp.complex128)
-      w = jnp.ones((1, 1, 2), jnp.complex128)
+      x, w = jnp.asarray(xs), jnp.asarray(ws)
       jaxpr = jax.make_jaxpr(wide)(x, w)
     with jax.enable_x64(False), warnings.catch_warnings():
       warnings.simplefilter('error', UserWarning)
-      text = jax.jit(core.jaxpr_as_fun(jaxpr)).trace(x, w).lower(
-          lowering_platforms=('cuda',)).as_text()
-    self.assertNotIn('f32', text)
+      out = jax.jit(core.jaxpr_as_fun(jaxpr))(x, w)[0]
+    expected = np.array([[[xs[0, 0, i] * ws[0, 0, 0] + xs[0, 0, i + 1] * ws[0, 0, 1]
+                           for i in range(3)]]])
+    self.assertEqual(out.dtype, np.complex128)
+    np.testing.assert_allclose(np.asarray(out), expected, rtol=1e-15, atol=0)
 
   def test_a_wide_convolution_s_vjp_keeps_its_dtypes_outside_its_scope(self):
     # A float64 convolution of float32 operands traced in an x64 scope, its
