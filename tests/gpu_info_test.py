@@ -22,9 +22,11 @@ from jax._src import gpu_info
 from jax._src import test_util as jtu
 
 
-def _abstract_mesh(device_kind, platform="gpu"):
+def _abstract_mesh(device_kind, platform="gpu", compute_capability=None,
+                   num_cores=None):
   abstract_device = jax.sharding.AbstractDevice(
-      device_kind=device_kind, num_cores=None, platform=platform
+      device_kind=device_kind, num_cores=num_cores, platform=platform,
+      compute_capability=compute_capability,
   )
   return jax.sharding.AbstractMesh(
       (1,),
@@ -97,6 +99,28 @@ class GpuInfoStaticTest(jtu.JaxTestCase):
       else:
         with self.assertRaises(ValueError):
           gpu_info.get_gpu_info()
+
+  @parameterized.parameters(
+      ("NVIDIA A10", "8.6", 86),
+      ("NVIDIA L4", "8.9", 89),
+      ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "12.0", 120),
+  )
+  def test_get_gpu_info_untabled_abstract_device(
+      self, device_kind, compute_capability, expected
+  ):
+    # A compile-only GPU no spec names lowers for the capability it states,
+    # with no GPU attached.
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        jax.sharding.use_abstract_mesh(_abstract_mesh(
+            device_kind, compute_capability=compute_capability,
+            num_cores=80)),
+    ):
+      info = gpu_info.get_gpu_info()
+    self.assertEqual(
+        (info.platform_name, info.arch_name, info.compute_capability,
+         info.core_count),
+        ("CUDA", compute_capability, expected, 80))
 
   @parameterized.parameters(
       ("GPU 8.9", "8.9", "CUDA", 89),

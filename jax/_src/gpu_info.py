@@ -61,8 +61,10 @@ def _specs_by_device_kind() -> dict[str, GpuInfo]:
   return aliases | canonical
 
 
-def _local_gpu_info(device: xc.Device) -> GpuInfo:
-  arch_name = device.compute_capability
+def _gpu_info(
+    arch_name: str, device_kind: str, core_count: int, smem_capacity_bytes: int
+) -> GpuInfo:
+  """The info of a GPU of compute capability `arch_name` ("9.0", "gfx942")."""
   if arch_name.startswith("gfx"):
     platform_name, cc = "ROCM", 0
   elif "." in arch_name:
@@ -72,12 +74,17 @@ def _local_gpu_info(device: xc.Device) -> GpuInfo:
     raise ValueError(f"Unsupported GPU compute capability: {arch_name!r}")
   return GpuInfo(
       platform_name=platform_name,
-      device_description_str=device.device_kind,
+      device_description_str=device_kind,
       arch_name=arch_name,
       compute_capability=cc,
-      core_count=device.core_count,
-      smem_capacity_bytes=device.shared_memory_per_block_optin,
+      core_count=core_count,
+      smem_capacity_bytes=smem_capacity_bytes,
   )
+
+
+def _local_gpu_info(device: xc.Device) -> GpuInfo:
+  return _gpu_info(device.compute_capability, device.device_kind,
+                   device.core_count, device.shared_memory_per_block_optin)
 
 
 _GPU_PLATFORMS = ("gpu", "rocm", "cuda")
@@ -95,15 +102,23 @@ def get_gpu_info() -> GpuInfo:
   if platform not in _GPU_PLATFORMS:
     raise ValueError(f"Unsupported GPU device kind: {device.device_kind}")
   if (gpu_info := _specs_by_device_kind().get(device.device_kind)) is None:
-    if isinstance(device, mesh_lib.AbstractDevice):
-      default_device = pxla.get_default_device()
-      if (
-          default_device.platform not in _GPU_PLATFORMS
-          or default_device.device_kind != device.device_kind
-      ):
-        raise ValueError(f"Unsupported GPU device kind: {device.device_kind}")
-      device = default_device
-    gpu_info = _local_gpu_info(device)
+    if (isinstance(device, mesh_lib.AbstractDevice)
+        and device.compute_capability is not None):
+      # A compile-only GPU no spec names, read from what it states: its compute
+      # capability and cores (its shared memory unstated).
+      gpu_info = _gpu_info(device.compute_capability, device.device_kind,
+                           device.num_cores or 0, smem_capacity_bytes=0)
+    else:
+      if isinstance(device, mesh_lib.AbstractDevice):
+        default_device = pxla.get_default_device()
+        if (
+            default_device.platform not in _GPU_PLATFORMS
+            or default_device.device_kind != device.device_kind
+        ):
+          raise ValueError(
+              f"Unsupported GPU device kind: {device.device_kind}")
+        device = default_device
+      gpu_info = _local_gpu_info(device)
   if platform not in ("gpu", gpu_info.platform_name.lower()):
     raise ValueError(
         f"Unsupported GPU device kind {device.device_kind!r} for platform"

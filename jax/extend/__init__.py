@@ -51,3 +51,4 @@ from jax.extend import (
     source_info_util as source_info_util,
     xla as xla,
 )
+from jax._src.pjit import jit_options as jit_options

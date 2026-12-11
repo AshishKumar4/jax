@@ -43,10 +43,13 @@ from jax._src.lib import (
 del _util
 
 
-def no_contract_attribute() -> str | None:
+def no_contract_attribute(platform: str) -> str | None:
   """The frontend attribute (`jax.experimental.xla_metadata.set_xla_metadata`'s
   name) under which a float add, subtract or multiply rounds on its own, never
-  contracted into a fused multiply-add, where the running jaxlib's compilers
-  honour it; None where they do not, every operation contractible."""
+  contracted into a fused multiply-add, where the compiler of `platform` ("cpu",
+  "cuda", "rocm", "tpu") honours it: XLA:CPU fences a marked operation, and
+  XLA:GPU on CUDA contracts no float operation its emitters write (NVPTX fuses
+  only an operation flagged to contract) while Mosaic GPU reads the mark. None
+  for any other platform, whose compiler may contract a marked operation."""
   from jax._src import lib
-  return lib.no_contract_attribute
+  return lib.no_contract_attribute if platform in ("cpu", "cuda") else None

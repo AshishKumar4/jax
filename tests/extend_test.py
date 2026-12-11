@@ -150,5 +150,24 @@ class ShardingTest(jtu.JaxTestCase):
     self.assertEqual(hlo_sharding, deserialized_hlo_sharding)
 
 
+class JitOptionsTest(jtu.JaxTestCase):
+
+  def test_a_jitted_functions_options_are_what_it_was_given(self):
+    f = jax.jit(lambda x, n: x * n, static_argnums=1, donate_argnums=0,
+                keep_unused=True, compiler_options={"xla_cpu_enable_fast_math": False})
+    options = jex.jit_options(f)
+    self.assertEqual(options["static_argnums"], (1,))
+    self.assertEqual(options["donate_argnums"], (0,))
+    self.assertTrue(options["keep_unused"])
+    self.assertEqual(options["compiler_options"],
+                     {"xla_cpu_enable_fast_math": False})
+    self.assertFalse(options["use_resource_env"])
+    self.assertNotEqual(options, jex.jit_options(jax.jit(lambda x, n: x * n)))
+
+  def test_a_function_jit_did_not_wrap_is_refused(self):
+    with self.assertRaises(TypeError):
+      jex.jit_options(lambda x: x)
+
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

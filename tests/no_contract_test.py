@@ -58,7 +58,7 @@ class NoContractTest(jtu.JaxTestCase):
     super().setUp()
     if not jtu.test_device_matches(["cpu"]):
       self.skipTest("the CPU's contraction")
-    if jax.extend.backend.no_contract_attribute() is None:
+    if jax.extend.backend.no_contract_attribute("cpu") is None:
       self.skipTest("this jaxlib's compilers do not honour the label")
     x, y, z = _operands()
     rounded = np.asarray(x) * np.asarray(y) + np.asarray(z)

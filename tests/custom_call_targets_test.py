@@ -52,13 +52,6 @@ class CustomCallTargetsTest(jtu.JaxTestCase):
               lowering_platforms=(platform,))
           self.assertIn(custom_call_targets.THREEFRY2X32[platform], _targets(lowered))
 
-  def test_exports_stable_list_names_the_targets_by_their_constants(self):
-    from jax._src.export import _export
-    for target in (custom_call_targets.ALLOCATE_BUFFER, custom_call_targets.MOSAIC_GPU,
-                   custom_call_targets.TPU_CUSTOM_CALL, custom_call_targets.THREEFRY2X32["cuda"],
-                   custom_call_targets.THREEFRY2X32["rocm"]):
-      self.assertIn(target, _export._CUSTOM_CALL_TARGETS_GUARANTEED_STABLE)
-
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

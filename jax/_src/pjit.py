@@ -371,6 +371,37 @@ def _canonicalize_inline(inline: bool | api.Inline) -> api.Inline:
   raise ValueError(f"Invalid inline option: {inline!r}")
 
 
+def jit_options(fun: Callable) -> dict[str, Any]:
+  """The options of `fun`, a function `jax.jit` wrapped, that decide the
+  program it compiles: its static and donated arguments, its input and output
+  shardings and layouts, its device or backend, whether it keeps unused
+  arguments or is inlined, whether it reads the resource environment, and its
+  compiler options. Its caches, source and signature are none of them."""
+  info = getattr(fun, "_jit_info", None)
+  if not isinstance(info, PjitInfo):
+    raise TypeError(f"{fun!r} is not a function jax.jit wrapped")
+  return {
+      "static_argnums": info.static_argnums,
+      "static_argnames": info.static_argnames,
+      "donate_argnums": info.donate_argnums,
+      "donate_argnames": info.donate_argnames,
+      "in_shardings": tree_unflatten(info.in_shardings_treedef,
+                                     info.in_shardings_leaves),
+      "out_shardings": tree_unflatten(info.out_shardings_treedef,
+                                      info.out_shardings_leaves),
+      "in_layouts": tree_unflatten(info.in_layouts_treedef,
+                                   info.in_layouts_leaves),
+      "out_layouts": tree_unflatten(info.out_layouts_treedef,
+                                    info.out_layouts_leaves),
+      "device": info.device,
+      "backend": info.backend,
+      "keep_unused": info.keep_unused,
+      "inline": info.inline,
+      "use_resource_env": info.use_resource_env,
+      "compiler_options": dict(info.compiler_options_kvs),
+  }
+
+
 def _parse_jit_arguments(fun: Callable, *, in_shardings: Any,
                          out_shardings: Any,
                          static_argnums: int | Sequence[int] | None,
