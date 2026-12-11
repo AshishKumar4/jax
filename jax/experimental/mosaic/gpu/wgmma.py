@@ -460,12 +460,14 @@ def wgmma(
   # the loop and hold them all, two registers each, across it: 64 registers for
   # two operands of 16 groups. An opaque copy of the base at the product keeps
   # the slice descriptors at their instructions, one base an operand live
-  # instead.
-  if not isinstance(a_operand, fa.FragmentedArray):
-    a_operand = dataclasses.replace(
-        a_operand, addr_base=_at_use(a_operand.addr_base)
-    )
-  b_desc = dataclasses.replace(b_desc, addr_base=_at_use(b_desc.addr_base))
+  # instead. A product of one instruction's depth reads its base alone, which
+  # nothing hoists past what the copy would keep.
+  if k > k_instr_elems:
+    if not isinstance(a_operand, fa.FragmentedArray):
+      a_operand = dataclasses.replace(
+          a_operand, addr_base=_at_use(a_operand.addr_base)
+      )
+    b_desc = dataclasses.replace(b_desc, addr_base=_at_use(b_desc.addr_base))
   new_acc_regs = acc._value.registers.copy()
   for mi in range(m_groups):
     new_acc_regs[mi : mi + 1] = _wgmma_m64(

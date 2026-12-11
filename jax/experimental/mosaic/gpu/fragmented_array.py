@@ -1296,6 +1296,29 @@ def reshape_unit_axis_layout(layout, source_shape, target_shape):
   ).canonicalize()
 
 
+# The PTX ISA version of the first `ptxas` that keeps a WGMMA whose accumulator a
+# sign-bit `xor` reads (LLVM's expansion of `fneg` and `copysign` over a vector
+# of registers): ptxas 12.9 folds the `xor` through the accumulator's value
+# before the MMA, drops the MMA and stores -0.0. None while no `ptxas` is known
+# to keep it.
+SIGN_XOR_WGMMA_FIXED_ISA: int | None = None
+
+
+def _signs_as_float_instructions() -> bool:
+  """Whether negation and copysign emit PTX's float instructions (`neg.f32`,
+  `copysign.f32`, as `abs` does) in place of LLVM's sign-bit `xor`: on a GPU
+  whose products are WGMMAs (Hopper's) whose `ptxas` predates
+  `SIGN_XOR_WGMMA_FIXED_ISA`, or none is known to be fixed."""
+  if utils.get_arch().major != 9:
+    return False
+  if SIGN_XOR_WGMMA_FIXED_ISA is None or mgpu_lib is None:
+    return True
+  return (
+      mgpu_lib._mosaic_gpu_ext._get_ptxas_isa_version()  # type: ignore
+      < SIGN_XOR_WGMMA_FIXED_ISA
+  )
+
+
 @jax.tree_util.register_pytree_node_class
 @dataclasses.dataclass(init=False, frozen=True, slots=True)
 class FragmentedArray:
@@ -1964,17 +1987,16 @@ class FragmentedArray:
 
   def __neg__(self):
     if isinstance(self.mlir_dtype, ir.FloatType):
-      # A float instruction, as `abs` emits one: LLVM expands `fneg` of a vector
-      # of registers into a sign-bit `xor`, an integer op that ptxas (12.9)
-      # folds through a WGMMA accumulator's value before the MMA, dropping the
-      # MMA and storing -0.0.
+      # A float instruction where the ordinary lowering's sign-bit `xor` is
+      # miscompiled (`_signs_as_float_instructions`).
       negf = arith.negf
-      if isinstance(self.mlir_dtype, ir.F32Type):
-        negf = self._lift_fast_instr("neg.f32")
-      elif isinstance(self.mlir_dtype, ir.F16Type):
-        negf = self._lift_fast_packed_instr("neg.f16x2", "neg.f16")
-      elif isinstance(self.mlir_dtype, ir.BF16Type):
-        negf = self._lift_fast_packed_instr("neg.bf16x2", "neg.bf16")
+      if _signs_as_float_instructions():
+        if isinstance(self.mlir_dtype, ir.F32Type):
+          negf = self._lift_fast_instr("neg.f32")
+        elif isinstance(self.mlir_dtype, ir.F16Type):
+          negf = self._lift_fast_packed_instr("neg.f16x2", "neg.f16")
+        elif isinstance(self.mlir_dtype, ir.BF16Type):
+          negf = self._lift_fast_packed_instr("neg.bf16x2", "neg.bf16")
       # -(a + b) = (-a) + (-b)
       return self._pointwise(negf, distributes_over=("add",))
     elif isinstance(self.mlir_dtype, ir.IntegerType):
@@ -2401,7 +2423,7 @@ class FragmentedArray:
   def copysign(self, other: FragmentedArray) -> FragmentedArray:
     if not isinstance(self.mlir_dtype, ir.FloatType):
       raise NotImplementedError
-    if isinstance(self.mlir_dtype, ir.F32Type):
+    if isinstance(self.mlir_dtype, ir.F32Type) and _signs_as_float_instructions():
       # PTX's float instruction (`__neg__`'s reason): `copysign.f32 d, a, b`
       # takes a's sign and b's magnitude.
       signed = self._lift_fast_instr("copysign.f32")

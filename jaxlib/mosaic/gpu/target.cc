@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "jaxlib/mosaic/gpu/target.h"
 
+#include <exception>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -121,7 +122,8 @@ absl::StatusOr<se::cuda::CompilationProvider*>
 GetAssemblyToBinaryCompilationProvider() {
   static absl::NoDestructor<
       absl::StatusOr<std::unique_ptr<se::cuda::CompilationProvider>>>
-      compilation_provider([]() {
+      compilation_provider([]() -> absl::StatusOr<
+                                    std::unique_ptr<se::cuda::CompilationProvider>> {
         constexpr bool enable_driver_compilation = false;
         // Defaults mirror those used in `xla/debug_options_flags.cc`, except
         // that nvJitLink is disabled because Mosaic GPU compiles a single
@@ -131,7 +133,17 @@ GetAssemblyToBinaryCompilationProvider() {
             se::cuda::CompilationProviderOptions::NvJitLinkMode::kDisabled,
             /*enable_libnvptxcompiler=*/se::IsLibNvPtxCompilerSupported(),
             enable_driver_compilation, CudaDataDir());
-        return se::cuda::AssembleCompilationProvider(opts);
+        // The provider's construction reports its failure as a status here,
+        // where it is made, so every caller (the custom call's compile, the
+        // Python module's queries) receives the same status: an exception it
+        // raises would otherwise cross into a module that cannot name its type.
+        try {
+          return se::cuda::AssembleCompilationProvider(opts);
+        } catch (const std::exception& e) {
+          return absl::InternalError(absl::StrCat(
+              "Constructing Mosaic GPU's PTX compilation provider failed: ",
+              e.what()));
+        }
       }());
 
   if (!compilation_provider->ok()) {

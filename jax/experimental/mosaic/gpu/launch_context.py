@@ -38,6 +38,12 @@ import numpy as np
 from . import fragmented_array as fa
 from . import profiler
 from . import utils
+
+try:
+  from jax._src.lib import mosaic_gpu as mgpu_lib
+except ImportError:
+  mgpu_lib = None
+
 TMA_DESCRIPTOR_BYTES = 128
 TMA_DESCRIPTOR_ALIGNMENT = 64
 # Matches `mosaic::gpu::kExpectedHbmAlignment`.
@@ -796,6 +802,24 @@ class OOBFillMode(enum.IntEnum):
   UNDEFINED = 0
   PROMISE_IN_BOUNDS = 1
   ZEROS = 2
+
+
+# The PTX ISA version of the first `ptxas` that assembles a TMA load whose
+# coordinate is a literal correctly (`_opaque_zero`'s miscompile); None while
+# every `ptxas` known to Mosaic GPU's provider has been seen to miscompile it.
+TMA_LITERAL_COORDINATES_FIXED_ISA: int | None = None
+
+
+def _coordinates_opaque() -> bool:
+  """Whether a TMA load's coordinates must reach `ptxas` as values it cannot
+  fold (`_opaque_zero`): where the provider's `ptxas` predates
+  `TMA_LITERAL_COORDINATES_FIXED_ISA`, or none is known to be fixed."""
+  if TMA_LITERAL_COORDINATES_FIXED_ISA is None or mgpu_lib is None:
+    return True
+  return (
+      mgpu_lib._mosaic_gpu_ext._get_ptxas_isa_version()  # type: ignore
+      < TMA_LITERAL_COORDINATES_FIXED_ISA
+  )
 
 
 def _opaque_zero(predicate: ir.Value) -> ir.Value:
@@ -2556,10 +2580,11 @@ class LaunchContext:
       assert barrier is not None
       barrier_ptr = barrier.get_ptr()
       assert reduction_op is None
-      zero = _opaque_zero(predicate)
-      rev_dyn_base_indices = [
-          arith.addi(idx, zero) for idx in rev_dyn_base_indices
-      ]
+      if _coordinates_opaque():
+        zero = _opaque_zero(predicate)
+        rev_dyn_base_indices = [
+            arith.addi(idx, zero) for idx in rev_dyn_base_indices
+        ]
       rank = len(slice_shape)
       idx_operands = ",".join(f"${i}" for i in range(4, 4 + rank))
       if collective_size > 1 and leader_tracked is not None:
