@@ -144,7 +144,7 @@ index 9d30514e..c3c7e0ef 100644
  }  // namespace
  }  // namespace pjrt
 diff --git a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
-index a8702cd7..9559aa92 100644
+index a8702cd7..5d2f81e0 100644
 --- a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
 +++ b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
 @@ -32,6 +32,9 @@ limitations under the License.
@@ -165,7 +165,7 @@ index a8702cd7..9559aa92 100644
  #include "xla/pjrt/proto/executable_metadata.pb.h"
  #include "xla/python/custom_call_batch_partitioner.h"
  #include "xla/python/custom_partition_callback.h"
-@@ -555,6 +559,110 @@ PJRT_Error* PJRT_Executable_GetExecutableMetadata(
+@@ -555,6 +559,113 @@ PJRT_Error* PJRT_Executable_GetExecutableMetadata(
    return nullptr;
  }
  
@@ -210,7 +210,10 @@ index a8702cd7..9559aa92 100644
 +  if (thunk.has_kernel_thunk()) {
 +    entry->set_kernel_name(thunk.kernel_thunk().kernel_name());
 +  } else if (thunk.has_custom_kernel_thunk()) {
-+    entry->set_kernel_name(thunk.custom_kernel_thunk().custom_kernel().name());
++    // A custom kernel's name is its loader spec's (CustomKernelProto.name is
++    // deprecated and no longer written).
++    entry->set_kernel_name(
++        thunk.custom_kernel_thunk().custom_kernel().kernel_spec().kernel_name());
 +  } else {
 +    entry->set_kernel_name("thunk");
 +  }
@@ -276,7 +279,7 @@ index a8702cd7..9559aa92 100644
  PJRT_Profiler_Extension profiler_extension{
      PJRT_Extension_Base{
          /*struct_size=*/PJRT_Profiler_Extension_STRUCT_SIZE,
-@@ -722,7 +830,8 @@ const PJRT_Api* GetGpuPjrtApi() {
+@@ -722,7 +833,8 @@ const PJRT_Api* GetGpuPjrtApi() {
    static PJRT_ExecutableMetadata_Extension executable_metadata_extension =
        pjrt::CreateExecutableMetadataExtension(
            &raw_buffer_extension.base,
