@@ -15,6 +15,7 @@
 import collections
 from collections.abc import Callable
 import concurrent.futures
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -23,6 +24,7 @@ import itertools as it
 import re
 import unittest
 import textwrap
+import threading
 
 from absl.testing import absltest, parameterized
 import numpy as np
@@ -42,8 +44,10 @@ from jax._src import config
 from jax._src import core
 from jax._src import hijax
 from jax._src import jaxpr_util
+from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import custom_derivatives
+from jax._src.lax import eval_jaxpr
 from jax._src import test_util as jtu
 from jax._src.interpreters import ad
 from jax._src.interpreters import partial_eval as pe
@@ -67,6 +71,344 @@ class CheckingNode:
   @classmethod
   def tree_unflatten(cls, _, children):
     return cls(*children)
+
+
+@jtu.with_config(jax_custom_jvp3=False)
+class CustomJVPStagedBatchingTest(jtu.JaxTestCase):
+
+  def test_tangent_becomes_mapped_only_at_higher_order(self):
+    @jax.custom_jvp
+    def coefficient(c):
+      return jnp.float32(1)
+
+    @coefficient.defjvp
+    def coefficient_jvp(primals, tangents):
+      return jnp.float32(1), tangents[0]
+
+    @jax.custom_jvp
+    def f(x, c):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      x, c = primals
+      return 3 * x, coefficient(c) * tangents[0]
+
+    cs = jnp.array([2., 6.])
+    shared = jax.vmap(jax.jit(f), in_axes=(None, 0), out_axes=None)
+    with self.assertRaisesRegex(
+        ValueError, "custom_jvp 'f'.*staged application.*out_axes=0.*unjitted"):
+      shared(jnp.float32(1), cs)
+    mapped = lambda x, c: jax.vmap(
+        jax.jit(f), in_axes=(None, 0))(x, c).mean()
+    second = api.grad(lambda c: api.grad(mapped)(jnp.float32(1), c))
+    self.assertAllClose(second(cs), jnp.full_like(cs, .5))
+
+  def test_recursive_primal_used_in_tangent_higher_order(self):
+    @jax.custom_jvp
+    def f(x, coefficient):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      x, coefficient = primals
+      dx, _ = tangents
+      y = f(x, coefficient)
+      return y, coefficient * y * dx
+
+    coefficients = jnp.array([2., 6.])
+    eager = lambda x: jax.vmap(f, in_axes=(None, 0))(x, coefficients).mean()
+    staged = lambda x: jax.vmap(jax.jit(f), in_axes=(None, 0))(
+        x, coefficients).mean()
+    for order in range(1, 4):
+      eager, staged = api.grad(eager), api.grad(staged)
+      self.assertAllClose(staged(jnp.float32(1)), eager(jnp.float32(1)))
+
+  @parameterized.parameters(False, True)
+  def test_shared_mixed_and_symbolic_zero_outputs(self, symbolic_zeros):
+    Zero = jax.custom_derivatives.SymbolicZero
+
+    @jax.custom_jvp
+    def f(x, coefficient):
+      return 3 * x, 5 * x, jnp.int32(7), 7 * x
+
+    def f_jvp(primals, tangents):
+      x, coefficient = primals
+      dx, _ = tangents
+      out = f(x, coefficient)
+      zeros = ((Zero.from_primal_value(out[2]), Zero.from_primal_value(out[3]))
+               if symbolic_zeros else
+               (np.zeros((), jax.dtypes.float0), jnp.zeros_like(out[3])))
+      return out, (coefficient * dx, 5 * dx,
+                   *zeros)
+
+    f.defjvp(f_jvp, symbolic_zeros=symbolic_zeros)
+    coefficients = jnp.array([2., 6.])
+    mapped = jax.vmap(jax.jit(f), in_axes=(None, 0),
+                      out_axes=(0, 0, 0, 0))
+    for g in (mapped, jax.jit(mapped)):
+      out, tangent = api.jvp(
+          lambda x: g(x, coefficients), (jnp.float32(1),),
+          (jnp.float32(1),))
+      self.assertAllClose(out, (jnp.array([3., 3.]), jnp.array([5., 5.]),
+                               jnp.array([7, 7], dtype=jnp.int32),
+                               jnp.array([7., 7.])))
+      self.assertAllClose(tangent[0], coefficients)
+      self.assertAllClose(tangent[1], jnp.array([5., 5.]))
+      self.assertEqual(tangent[2].shape, (2,))
+      self.assertEqual(tangent[2].dtype, jax.dtypes.float0)
+      self.assertAllClose(tangent[3], jnp.array([0., 0.]))
+      self.assertAllClose(api.grad(
+          lambda x: g(x, coefficients)[0].mean() + g(x, coefficients)[1].mean())(
+              jnp.float32(1)), 9.)
+
+  @parameterized.parameters(False, True)
+  def test_forward_only_jvp_laziness(self, symbolic_zeros):
+    calls = []
+    Zero = jax.custom_derivatives.SymbolicZero
+
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    def f_jvp(primals, tangents):
+      x, _ = primals
+      dx, di = tangents
+      calls.append((isinstance(dx, Zero), isinstance(di, Zero)))
+      return 3 * x, 3 * dx
+
+    f.defjvp(f_jvp, symbolic_zeros=symbolic_zeros)
+    x, ignored = jnp.float32(1), jnp.float32(2)
+    coefficients = jnp.array([2., 6.])
+    staged = jax.jit(f)
+    self.assertAllClose(f(x, ignored), 3.)
+    self.assertAllClose(staged(x, ignored), 3.)
+    self.assertAllClose(jax.vmap(f, in_axes=(None, 0))(x, coefficients),
+                        jnp.array([3., 3.]))
+    self.assertAllClose(jax.vmap(
+        lambda _: staged(x, ignored), out_axes=None)(coefficients), 3.)
+    self.assertEmpty(calls)  # No staged mapped argument: JVP remains lazy.
+
+    mapped = jax.vmap(staged, in_axes=(None, 0))
+    self.assertAllClose(mapped(x, coefficients), jnp.array([3., 3.]))
+    self.assertEmpty(calls)  # Even the staged mapped call leaves the JVP lazy.
+    primal, tangent = api.jvp(
+        mapped, (x, coefficients), (jnp.ones_like(x), jnp.ones_like(coefficients)))
+    self.assertAllClose((primal, tangent),
+                        (jnp.array([3., 3.]), jnp.array([3., 3.])))
+    self.assertEqual(calls, [(False, False)])
+    for _ in range(2):
+      self.assertAllClose(api.grad(lambda x: mapped(x, coefficients).mean())(x), 3.)
+    self.assertEqual(calls, [(False, False), (False, True)]
+                     if symbolic_zeros else [(False, False)])
+
+  def test_nonleading_batch_axis(self):
+    @jax.custom_jvp
+    def f(x, coefficient):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      x, coefficient = primals
+      dx, _ = tangents
+      return 3 * x, coefficient * dx
+
+    x = jnp.arange(4., dtype=jnp.float32)
+    coefficients = jnp.arange(12., dtype=x.dtype).reshape(4, 3)
+    mapped = lambda x: jax.vmap(jax.jit(f), in_axes=(None, 1), out_axes=1)(
+        x, coefficients)
+    primal, tangent = api.jvp(mapped, (x,), (jnp.ones_like(x),))
+    self.assertAllClose(primal, jnp.broadcast_to((3 * x)[:, None], (4, 3)))
+    self.assertAllClose(tangent, coefficients)
+    self.assertAllClose(api.grad(lambda x: mapped(x).sum() / 3)(x),
+                        coefficients.mean(1))
+
+  @parameterized.parameters('jit', 'nested_jit', 'remat', 'scan')
+  def test_staging_compositions(self, composition):
+    @jax.custom_jvp
+    def f(x, coefficient):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      x, coefficient = primals
+      dx, _ = tangents
+      return 3 * x, coefficient * dx
+
+    staged = jax.jit(f)
+    if composition == 'nested_jit':
+      staged = jax.jit(lambda x, c: jax.jit(f)(x, c))
+    elif composition == 'remat':
+      staged = jax.remat(staged)
+    elif composition == 'scan':
+      def staged(x, c):
+        return lax.scan(
+            lambda carry, _: (carry, jax.jit(f)(x, c)),
+            None, None, length=2)[1].mean(0)
+    coefficients = jnp.array([2., 6.])
+    mapped = jax.jit(lambda x: jax.vmap(staged, in_axes=(None, 0))(
+        x, coefficients))
+    x = jnp.arange(4., dtype=jnp.float32)
+    primal, tangent = api.jvp(mapped, (x,), (jnp.ones_like(x),))
+    self.assertEqual(primal.shape, (2, 4))
+    self.assertAllClose(tangent, jnp.broadcast_to(coefficients[:, None], (2, 4)))
+    self.assertAllClose(api.grad(lambda x: mapped(x).sum() / 2)(x),
+                        jnp.full_like(x, 4.))
+
+  def test_forward_only_does_not_require_abstractly_traceable_jvp(self):
+    @jax.custom_jvp
+    def f(x, coefficient):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      x, coefficient = primals
+      dx, _ = tangents
+      return 3 * x, float(coefficient) * dx
+
+    self.assertAllClose(jax.jit(f)(1., 2.), 3.)  # Still lazy without vmap.
+    self.assertAllClose(
+        jax.vmap(jax.jit(f), in_axes=(None, 0))(1., jnp.array([2., 6.])),
+        jnp.array([3., 3.]))
+    with self.assertRaises(jax.errors.ConcretizationTypeError):
+      api.grad(lambda x: jax.vmap(jax.jit(f), in_axes=(None, 0))(
+          x, jnp.array([2., 6.])).sum())(1.)
+
+  def test_staged_shared_output_error_and_fully_shared_call(self):
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      return 3 * primals[0], 3 * tangents[0]
+
+    staged = jax.jit(f)
+    x, ignored = jnp.float32(1), jnp.array([2., 6.])
+    self.assertAllClose(jax.vmap(staged, in_axes=(None, 0))(x, ignored),
+                        jnp.array([3., 3.]))
+    for _ in range(2):  # The explanation also survives cached jit batching.
+      with self.assertRaisesRegex(
+          ValueError, "custom_jvp 'f'.*staged application.*batched over a mapped "
+          "input.*out_axes=0.*unjitted under vmap"):
+        jax.vmap(staged, in_axes=(None, 0), out_axes=None)(x, ignored)
+    # sum_match would sum the conservative broadcast into a wrong result, primal and gradient alike: refused too.
+    for read in (lambda x: jax.vmap(staged, in_axes=(None, 0), out_axes=None, sum_match=True)(x, ignored),
+                 api.grad(lambda x: jax.vmap(staged, in_axes=(None, 0), out_axes=None,
+                                             sum_match=True)(x, ignored))):
+      with self.assertRaisesRegex(ValueError, "custom_jvp 'f'.*staged application"):
+        read(x)
+    self.assertAllClose(
+        jax.vmap(f, in_axes=(None, 0), out_axes=None, sum_match=True)(x, ignored), 3.)
+    self.assertAllClose(
+        jax.vmap(f, in_axes=(None, 0), out_axes=None)(x, ignored), 3.)
+    shared = jax.vmap(lambda _: staged(x, jnp.float32(2)), out_axes=None)
+    self.assertAllClose(shared(ignored), 3.)
+    self.assertAllClose(api.grad(lambda x: jax.vmap(
+        lambda _: staged(x, jnp.float32(2)), out_axes=None)(ignored))(x), 3.)
+
+  @parameterized.named_parameters(
+      ("shared_control", False, False), ("sum_control", True, False),
+      ("shared_shard_map", False, True), ("sum_shard_map", True, True))
+  def test_staged_shared_output_refused_through_shard_map(
+      self, sum_match, through_shard_map):
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      return 3 * primals[0], 3 * tangents[0]
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("device",))
+    spec = jax.sharding.PartitionSpec()
+    staged = jax.jit(f)
+    if through_shard_map:
+      staged = jax.shard_map(
+          staged, mesh=mesh, in_specs=(spec, spec), out_specs=spec,
+          check_vma=False)
+    x, ignored = jnp.float32(1), jnp.array([2., 6.])
+    self.assertAllClose(
+        jax.vmap(f, in_axes=(None, 0), out_axes=None,
+                 sum_match=sum_match)(x, ignored), 3.)
+    with self.assertRaisesRegex(ValueError, "custom_jvp 'f'.*staged application"):
+      result = jax.vmap(staged, in_axes=(None, 0), out_axes=None,
+                        sum_match=sum_match)(x, ignored)
+      self.assertAllClose(result, 3.)
+
+  @parameterized.parameters("eval_jaxpr", "registered_call", "cond", "scan",
+                            "while_loop")
+  def test_staged_shared_output_refused_through_a_call_primitive(self, through):
+    @jax.custom_jvp
+    def f(x, ignored):
+      return 3 * x
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+      return 3 * primals[0], 3 * tangents[0]
+
+    body = jax.make_jaxpr(f)(jnp.float32(1), jnp.float32(2))
+    registered = eval_jaxpr.create_call_primitive("staged_shared_call")
+
+    def called(x, ignored):
+      if through in ("eval_jaxpr", "registered_call"):
+        primitive = core.eval_jaxpr_p if through == "eval_jaxpr" else registered
+        out, = primitive.bind(x, ignored, call_jaxpr=body)
+        return out
+      if through == "cond":
+        return lax.cond(x > 0, f, lambda x, _: 3 * x, x, ignored)
+      if through == "scan":
+        _, ys = lax.scan(lambda carry, _: (carry, f(x, ignored)), x, length=1)
+        return ys[0]
+      return lax.while_loop(lambda state: state[0] < 1,
+                            lambda state: (state[0] + 1, f(x, ignored)),
+                            (0, x))[1]
+
+    x, ignored = jnp.float32(1), jnp.array([2., 6.])
+    self.assertAllClose(jax.vmap(called, in_axes=(None, 0))(x, ignored),
+                        jnp.array([3., 3.]))
+    # The primitive's batching keeps its body's staged custom_jvp outputs
+    # marked, so a shared read refuses them as a direct jit's does, never
+    # summing the conservative broadcast (6. here) as though each value were
+    # mapped.
+    for sum_match in (False, True):
+      with self.assertRaisesRegex(ValueError, "custom_jvp 'f'.*staged application"):
+        jax.vmap(called, in_axes=(None, 0), out_axes=None,
+                 sum_match=sum_match)(x, ignored)
+
+  @parameterized.product(batch_size=[2, 3], symbolic_zeros=[False, True])
+  def test_tangent_only_batched_output(self, batch_size, symbolic_zeros):
+    @jax.custom_jvp
+    def f(x, coefficient):
+      return 3 * x
+
+    def f_jvp(primals, tangents):
+      x, coefficient = primals
+      dx, _ = tangents
+      return 3 * x, coefficient * dx
+
+    f.defjvp(f_jvp, symbolic_zeros=symbolic_zeros)
+    x = jnp.arange(4., dtype=jnp.float32)
+    coefficients = jnp.arange(batch_size, dtype=x.dtype) * 4 + 2
+    expected_primal = jnp.broadcast_to(3 * x, (batch_size, *x.shape))
+    expected_tangent = coefficients[:, None] * jnp.ones_like(x)[None, :]
+
+    for staged in (f, jax.jit(f)):
+      def mapped(x):
+        return jax.vmap(staged, in_axes=(None, 0))(x, coefficients)
+
+      primal, tangent = api.jvp(mapped, (x,), (jnp.ones_like(x),))
+      self.assertEqual(primal.shape, expected_primal.shape)
+      self.assertEqual(tangent.shape, expected_tangent.shape)
+      self.assertAllClose(primal, expected_primal)
+      self.assertAllClose(tangent, expected_tangent)
+      for transformed in (mapped, jax.jit(mapped)):
+        gradient = api.grad(lambda x: transformed(x).sum() / batch_size)(x)
+        self.assertAllClose(gradient, jnp.full_like(x, coefficients.mean()))
+      primal, linear = api.linearize(mapped, x)
+      self.assertAllClose(linear(jnp.ones_like(x)), expected_tangent)
+      transposed, = api.linear_transpose(linear, x)(jnp.ones_like(primal))
+      self.assertAllClose(transposed, jnp.full_like(x, coefficients.sum()))
 
 
 @jtu.with_config(jax_custom_jvp3=False)
@@ -1771,6 +2113,205 @@ class CustomVJPTest(jtu.JaxTestCase):
     g = jax.custom_vjp(f)
     self.assertIsInstance(g, jax.custom_vjp)
     self.assertIs(g.fun, f)
+
+  def test_staged_pullback_survives_a_raising_retrace(self):
+    # A staged custom_vjp_call differentiated at one pattern of nonzero
+    # tangents, its pullback kept, then at another pattern whose fwd rule's
+    # retrace raises: the kept pullback still transposes (its bwd's out_trees
+    # what they were, not emptied by the failed retrace). A retrace that
+    # raises after writing a store is
+    # test_stores_apart_publish_only_a_block_that_ends.
+    raising = [False]
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      if raising[0]:
+        raise RuntimeError("fwd refused")
+      return x * y, (x, y)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged = lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0]
+    _, f_vjp = api.vjp(staged, 3., 4.)
+    raising[0] = True
+    with self.assertRaisesRegex(RuntimeError, "fwd refused"):
+      api.vjp(lambda x: staged(x, 4.), 3.)
+    raising[0] = False
+    self.assertAllClose(f_vjp(1.), (4., 3.))
+
+  def test_stores_apart_publish_only_a_block_that_ends(self):
+    # Within the block a store is read and written apart from its shared
+    # value, which every other thread still reads, one started in the block's
+    # own context too; a block that raises leaves it, one that ends replaces
+    # it with what it wrote (empty where it wrote none).
+    occupied, empty = lu.Store(), lu.Store()
+    occupied.store("before")
+    seen = []
+    with self.assertRaisesRegex(RuntimeError, "retrace refused"):
+      with lu.stores_apart([occupied, None, empty]):
+        self.assertFalse(occupied)
+        occupied.store("retraced")
+        empty.store("retraced")
+        read = lambda: seen.append(occupied.val)
+        inherited = contextvars.copy_context()
+        for target in (read, lambda: inherited.run(read)):
+          reader = threading.Thread(target=target)
+          reader.start()
+          reader.join()
+        raise RuntimeError("retrace refused")
+    self.assertEqual((occupied.val, seen), ("before", ["before", "before"]))
+    self.assertFalse(empty)
+    with lu.stores_apart([occupied, empty]):
+      empty.store("retraced")
+    self.assertFalse(occupied)
+    self.assertEqual(empty.val, "retraced")
+
+  def test_stores_apart_nested_publish_to_the_block_around_them(self):
+    # A block nested in one holding the same store apart (a retrace of an
+    # equation within its own fwd rule's) publishes to it, and to the shared
+    # value: the outer block reads it where it wrote none, then writes its
+    # own, other metadata, which no nested publish occupies. An outer block
+    # that raises leaves the nested one's publish, one that ends its own.
+    store = lu.EqualStore()
+    with self.assertRaisesRegex(RuntimeError, "outer refused"):
+      with lu.stores_apart([store]):
+        with lu.stores_apart([store]):
+          store.store(("nested",))
+        self.assertEqual(store.val, ("nested",))
+        raise RuntimeError("outer refused")
+    self.assertEqual(store.val, ("nested",))
+    with lu.stores_apart([store]):
+      with lu.stores_apart([store]):
+        store.store(("nested again",))
+      store.store(("own",))
+      self.assertEqual(store.val, ("own",))
+    self.assertEqual(store.val, ("own",))
+
+  def test_stores_apart_release_displaced_values_past_their_lock(self):
+    # A value a publish displaces goes only once the publish has released its
+    # lock: its last reference's finalizer may run anything, a staged rule's
+    # retrace and its own publish among it.
+    store = lu.Store()
+    locked = []
+
+    class Finalized:
+      def __del__(self):
+        locked.append(lu._publishing.locked())
+
+    store.store(Finalized())
+    with lu.stores_apart([store]):
+      store.store("replaced")
+    self.assertEqual((store.val, locked), ("replaced", [False]))
+
+  def test_staged_pullback_of_a_pattern_retraced_within_a_raising_one(self):
+    # A staged custom_vjp_call's fwd rule, retraced at one pattern of zeros,
+    # differentiates the same equation at another within its trace, then
+    # raises: the other pattern's retrace, memoized, keeps what it stored, so
+    # a later differentiation there transposes.
+    staged = []
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      if not y.perturbed:
+        with jax.ensure_compile_time_eval():
+          api.vjp(staged[0], 3., 4.)
+        raise RuntimeError("fwd refused")
+      return x.value * y.value, (x.value, y.value)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd, symbolic_zeros=True)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged.append(
+        lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0])
+    with self.assertRaisesRegex(RuntimeError, "fwd refused"):
+      api.vjp(lambda x: staged[0](x, 4.), 3.)
+    _, f_vjp = api.vjp(staged[0], 3., 4.)
+    self.assertAllClose(f_vjp(1.), (4., 3.))
+
+  def _overlapping_retraces(self, first_raises):
+    # One staged custom_vjp_call retraced at two patterns of zeros on two
+    # threads, the second begun while the first's fwd rule waits to be
+    # released. Where the first raises, the second runs to its end before the
+    # first is released; else the second waits in its own fwd rule, which
+    # raises, until the first has kept its pullback. Each thread's pullback,
+    # or the error its retrace raised, by name.
+    started = {"first": threading.Event(), "second": threading.Event()}
+    released = {"first": threading.Event(), "second": threading.Event()}
+    if first_raises:
+      released["second"].set()
+
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+    def f_fwd(x, y):
+      name = threading.current_thread().name
+      started[name].set()
+      released[name].wait()
+      if (name == "first") == first_raises:
+        raise RuntimeError("fwd refused")
+      return x * y, (x, y)
+    def f_bwd(res, g):
+      x, y = res
+      return g * y, g * x
+    f.defvjp(f_fwd, f_bwd)
+
+    closed = api.make_jaxpr(f)(1., 2.)
+    staged = lambda x, y: core.eval_jaxpr(closed.jaxpr, closed.consts, x, y)[0]
+    calls = {"first": lambda: api.vjp(lambda x: staged(x, 4.), 3.)[1],
+             "second": lambda: api.vjp(staged, 3., 4.)[1]}
+    outcomes = {}
+
+    def run(name):
+      try:
+        outcomes[name] = calls[name]()
+      except RuntimeError as error:
+        outcomes[name] = error
+
+    threads = {name: threading.Thread(target=run, args=(name,), name=name,
+                                      daemon=True) for name in calls}
+    try:
+      threads["first"].start()
+      self.assertTrue(started["first"].wait(60))
+      threads["second"].start()
+      if first_raises:
+        threads["second"].join(60)
+        self.assertIn("second", outcomes)
+      else:
+        self.assertTrue(started["second"].wait(60))
+      released["first"].set()
+      threads["first"].join(60)
+    finally:
+      # No thread left waiting at its release, whatever failed above.
+      for event in released.values():
+        event.set()
+      for thread in threads.values():
+        if thread.is_alive():
+          thread.join(60)
+    self.assertEqual(set(outcomes), {"first", "second"})
+    return outcomes
+
+  def test_staged_pullback_survives_an_earlier_retrace_raising_after_it(self):
+    # The first retrace raises once the second has kept its pullback, which
+    # still transposes.
+    outcomes = self._overlapping_retraces(first_raises=True)
+    self.assertIsInstance(outcomes["first"], RuntimeError)
+    self.assertAllClose(outcomes["second"](1.), (4., 3.))
+
+  def test_staged_pullback_survives_a_later_retrace_raising_after_it(self):
+    # The second retrace, begun while the first is under way, raises once the
+    # first has kept its pullback, which still transposes.
+    outcomes = self._overlapping_retraces(first_raises=False)
+    self.assertIsInstance(outcomes["second"], RuntimeError)
+    self.assertAllClose(outcomes["first"](1.), (4.,))
 
   def test_invariance(self):
     @jax.custom_vjp
