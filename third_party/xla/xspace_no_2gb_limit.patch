@@ -1,26 +1,23 @@
 diff --git a/third_party/tsl/tsl/profiler/lib/profiler_session.cc b/third_party/tsl/tsl/profiler/lib/profiler_session.cc
-index 6700670f..eeade07a 100644
+index 6700670f..818ba312 100644
 --- a/third_party/tsl/tsl/profiler/lib/profiler_session.cc
 +++ b/third_party/tsl/tsl/profiler/lib/profiler_session.cc
-@@ -132,15 +132,16 @@ absl::Status ProfilerSession::CollectDataInternal(XSpace* space) {
-   absl::MutexLock l(mutex_);
-   TF_RETURN_IF_ERROR(status_);
-   LOG(INFO) << "Profiler session collecting data.";
-+  absl::Status collect_status;
+@@ -135,7 +135,14 @@ absl::Status ProfilerSession::CollectDataInternal(XSpace* space) {
    if (profilers_ != nullptr) {
      profilers_->Stop().IgnoreError();
      stop_time_ns_ = profiler::GetCurrentTimeNanos();
 -    profilers_->CollectData(space).IgnoreError();
-+    collect_status = profilers_->CollectData(space);
++    // One profiler's failure (a GPU tracer whose CUPTI subscription was
++    // refused at start, a plugin's stream that did not assemble) leaves the
++    // others' data in `space`: it is logged, and the session's trace kept.
++    absl::Status collected = profilers_->CollectData(space);
++    if (!collected.ok()) {
++      LOG(WARNING) << "Profiler session collected incomplete data: "
++                   << collected;
++    }
      profilers_.reset();  // data has been collected.
    }
    // Allow another session to start.
-   profiler_lock_.ReleaseIfActive();
--  return absl::OkStatus();
-+  return collect_status;
- }
- #endif
- 
 diff --git a/xla/backends/profiler/plugin/BUILD b/xla/backends/profiler/plugin/BUILD
 index 8bdb0cfd..fab5c621 100644
 --- a/xla/backends/profiler/plugin/BUILD
