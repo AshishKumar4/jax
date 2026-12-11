@@ -258,6 +258,13 @@ void BuildXlaCompilerSubmodule(nb::module_& m) {
                    [](const CompileOptions& options) {
                      return xla::IsEarlyExitCompilation(options);
                    })
+      // The device memory budget the compile takes
+      // (xla_gpu_memory_limit_early_exit_bytes), as XLA applies its options
+      // and their overrides; 0 where none is given.
+      .def_prop_ro("memory_limit_early_exit_bytes",
+                   [](const CompileOptions& options) {
+                     return xla::MemoryLimitEarlyExitBytes(options);
+                   })
       .def_prop_rw(
           "num_replicas",
           [](const CompileOptions& options) {

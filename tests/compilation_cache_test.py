@@ -25,7 +25,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import types
 import threading
 import unittest
 from unittest import mock
@@ -613,7 +612,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
   def test_a_compile_stopped_at_its_memory_limit_is_not_written(self):
     # Its key leaves the limit out, so a stopped executable, which refuses to
     # run, must not be read by a run under a larger limit: XLA's memory stats
-    # say whether it stopped; on a GPU, stats that cannot say read as stopped.
+    # say whether it stopped.
     def executable(stopped, raises=False):
       class Stats:
         pass
@@ -628,21 +627,13 @@ class CompilationCacheTest(CompilationCacheTestCase):
           return stats
       return Executable()
 
-    def backend(platform):
-      class Backend:
-        pass
-      found = Backend()
-      found.platform = platform
-      return found
-
+    # Stats that state no outcome, or raise, are unknown: such a compile is
+    # not written either, nor is one stopped; one finished is.
     self.assertEqual(
-        [compiler._stopped_by_memory_limit(executable(stopped, raises),
-                                           backend(platform))
-         for stopped, raises, platform in (
-             (True, False, "cuda"), (False, False, "cuda"),
-             (None, False, "cuda"), (None, True, "rocm"),
-             (True, False, "cpu"), (None, True, "tpu"))],
-        [True, False, True, True, False, False])
+        [compiler._finished(executable(stopped, raises))
+         for stopped, raises in (
+             (True, False), (False, False), (None, False), (None, True))],
+        [False, True, False, False])
 
   def test_hosts_share_a_compile_by_its_key_and_the_limit_it_takes(self):
     # The disk cache keys a compile without its limit; what hosts share, and a
@@ -662,8 +653,6 @@ class CompilationCacheTest(CompilationCacheTestCase):
         ["key-limit1", f"key-limit{4 << 30}", f"key-limit{4 << 30}"])
     debug = compiler.get_compile_options(num_replicas=1, num_partitions=1)
     debug_options = debug.executable_build_options.debug_options
-    if not hasattr(debug_options, "xla_gpu_memory_limit_early_exit_bytes"):
-      self.skipTest("this jaxlib has no GPU memory limit option")
     debug_options.xla_gpu_memory_limit_early_exit_bytes = 7
     self.assertEqual(compiler._shared_key("key", debug), "key-limit7")
     unlimited = compiler.get_compile_options(num_replicas=1, num_partitions=1)
@@ -674,17 +663,6 @@ class CompilationCacheTest(CompilationCacheTestCase):
                   " --xla_gpu_memory_limit_early_exit_bytes=1"):
       with mock.patch.dict(os.environ, {"XLA_FLAGS": flags}):
         self.assertEqual(compiler._shared_key("key", unlimited), "key-limit0")
-
-  def test_a_jaxlib_without_the_memory_limit_option_keys_by_overrides(self):
-    # A stock jaxlib's DebugOptions (macOS, Windows) has no such option: a
-    # compile there keys by its overrides alone, and raises nothing.
-    stock = types.SimpleNamespace(
-        env_option_overrides=[],
-        executable_build_options=types.SimpleNamespace(
-            debug_options=types.SimpleNamespace()))
-    self.assertEqual(compiler._shared_key("key", stock), "key-limit0")
-    stock.env_option_overrides = [("xla_gpu_memory_limit_early_exit_bytes", 5)]
-    self.assertEqual(compiler._shared_key("key", stock), "key-limit5")
 
   @jtu.run_on_devices("gpu")
   def test_a_finished_compile_is_read_under_any_limit(self):
@@ -968,64 +946,6 @@ class CompilationCacheTest(CompilationCacheTestCase):
         self.assertEqual(files_in_directory, 1)
       elif process_id == 1:
         self.assertEqual(files_in_directory, 0)
-
-  def test_processes_requesting_programs_in_opposite_orders_agree_each(self):
-    # Two programs of one module name, one held in one process's cache alone
-    # and the other in both, which the two processes of a multi-process program
-    # request at once in opposite orders (each on threads, as a step's programs
-    # are compiled): each process states its vote on a program before it reads
-    # its peer's, in the program's own round, so both read the one both hold
-    # and both compile the other.
-    def step(x):
-      return x + 1
-    first = jit(step).lower(1.).compiler_ir()
-    def step(x):  # noqa: F811
-      return x * 2
-    second = jit(step).lower(1.).compiler_ir()
-    devices = xc.DeviceList(tuple(jax.local_devices()))
-    programs = {"first": compiler._program(first, devices),
-                "second": compiler._program(second, devices)}
-    self.assertNotEqual(programs["first"], programs["second"])
-
-    stated, changed = {}, threading.Condition()
-
-    class Client:  # one process's distributed client, over the one store
-
-      def key_value_set(self, key, value):
-        with changed:
-          stated[key] = value
-          changed.notify_all()
-
-      def blocking_key_value_get(self, key, timeout_ms):
-        with changed:
-          changed.wait_for(lambda: key in stated, timeout_ms / 1000)
-          return stated[key]
-
-      def key_value_delete(self, key):
-        with changed:
-          stated.pop(key, None)
-
-    holds = {0: {"first", "second"}, 1: {"second"}}
-    orders = {0: ("first", "second"), 1: ("second", "first")}
-    read = {}
-
-    def request(process_id, client, occurrences, name):
-      agreement = compiler._Agreement(
-          client, process_id, (0, 1), programs[name], occurrences)
-      read[process_id, name] = agreement.holding(
-          "jit_step", "read", f"jit_step-{name}", name in holds[process_id])
-
-    threads = []
-    for process_id in (0, 1):
-      client, occurrences = Client(), compiler._Occurrences()
-      for name in orders[process_id]:
-        threads.append(threading.Thread(
-            target=request, args=(process_id, client, occurrences, name)))
-        threads[-1].start()
-    for thread in threads:
-      thread.join()
-    self.assertEqual(read, {(0, "first"): False, (1, "first"): False,
-                            (0, "second"): True, (1, "second"): True})
 
   def test_backend_serialization_deserialization(self):
     backend = xla_bridge.get_backend()

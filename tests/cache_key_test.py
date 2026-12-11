@@ -84,7 +84,7 @@ class CacheKeyTest(jtu.JaxTestCase):
 
   def test_a_compile_keys_alike_whatever_its_memory_limit(self):
     # The limit stops a compile past it and changes none that finishes; a
-    # stopped one is never cached (compiler._stopped_by_memory_limit).
+    # stopped one is never cached (compiler._finished).
     keyed = []
     for limit in (None, 6 << 30, 12 << 30):
       options = compiler.get_compile_options(num_replicas=1, num_partitions=1)
@@ -479,7 +479,7 @@ class CacheKeyTest(jtu.JaxTestCase):
         if digest is not None:
           config[digest] = ir.StringAttr.get(hashlib.sha256(body).digest())
         call.attributes["mhlo.backend_config"] = ir.DictAttr.get(config)
-        return cache_key._canonicalize_ir(module, False)
+        return cache_key.ComputationDigests(module, False).keyed
 
     self.assertEqual(program("/home/ubuntu/s/trees/caea5dc4fa46-1"),
                      program("/home/ubuntu/s/trees/b7bd6a6dbee7-1"))
@@ -517,8 +517,8 @@ class CacheKeyTest(jtu.JaxTestCase):
                 lowering_platforms=("cuda",)).compiler_ir("stablehlo")
 
     first, second = lowered(0), lowered(7)
-    self.assertEqual(cache_key._canonicalize_ir(first, False),
-                     cache_key._canonicalize_ir(second, False))
+    self.assertEqual(cache_key.ComputationDigests(first, False).keyed,
+                     cache_key.ComputationDigests(second, False).keyed)
 
   def test_kernels_key_alike_from_threads_sharing_one_context(self):
     # Programs lowered back to back on a thread share one MLIR context
@@ -555,12 +555,12 @@ class CacheKeyTest(jtu.JaxTestCase):
              "kernel_hash": ir.StringAttr.get(hashlib.sha256(body).digest())})
         return module
 
-      alone = cache_key._canonicalize_ir(program(), False)
+      alone = cache_key.ComputationDigests(program(), False).keyed
       self.assertFalse(ctx.allow_unregistered_dialects)
       programs = [program() for _ in range(1024)]
 
     def keyed(module):
-      return cache_key._canonicalize_ir(module, False)
+      return cache_key.ComputationDigests(module, False).keyed
 
     # Threads switch as often as the interpreter lets them, so one's keying
     # runs between another's steps.
@@ -610,7 +610,7 @@ class CacheKeyTest(jtu.JaxTestCase):
         call = module.body.operations[0].regions[0].blocks[0].operations[0]
         call.attributes["mhlo.backend_config"] = ir.DictAttr.get(
             {"ir": ir.StringAttr.get(body)})
-        return cache_key._canonicalize_ir(module, False)
+        return cache_key.ComputationDigests(module, False).keyed
 
     self.assertEqual(program("1, 0, 2", "/home/ubuntu/s/trees/caea5dc4fa46-1"),
                      program("1, 0, 2", "/home/ubuntu/s/trees/b7bd6a6dbee7-1"))

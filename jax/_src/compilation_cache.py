@@ -417,6 +417,7 @@ def get_cache_key(
     compile_options,
     backend,
     ignore_custom_partitioning: bool = False,
+    digests: cache_key.ComputationDigests | None = None,
 ) -> str:
   return cache_key.get(
       module,
@@ -425,6 +426,7 @@ def get_cache_key(
       backend,
       "zstandard" if zstandard is not None else "zlib",
       ignore_custom_partitioning,
+      digests,
   )
 
 

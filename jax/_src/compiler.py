@@ -27,7 +27,7 @@ import hashlib
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import warnings
 
 from jax._src import cache_key as cache_key_lib
@@ -484,12 +484,11 @@ def compile_or_get_cached(
   is_multi_process = len(executable_devices.process_indices) > 1
 
   # An early-exit compile (XLA stops after a pass, as a peak-memory probe asks)
-  # serializes its options alone, which deserialize as no executable: where the
-  # persistent cache is used, it reads nothing of it (a PGLE profile's entry
-  # included) and writes nothing to it. A stock jaxlib states no early exit,
-  # and makes none.
-  if (compilation_cache.is_cache_used(backend)
-      and getattr(compile_options, "is_early_exit", False)):
+  # serializes its options alone, which deserialize as no executable: it reads
+  # nothing of the persistent cache (a PGLE profile's entry included), writes
+  # nothing to it and votes on nothing with its peers, every process alike
+  # whether or not its cache is used.
+  if compile_options.is_early_exit:
     return backend_compile_and_load(
         backend, computation, executable_devices, compile_options,
         host_callbacks)
@@ -497,7 +496,11 @@ def compile_or_get_cached(
   # Every process of a multi-process program reads it from its cache, or every
   # one compiles it: one reading it while its peers compile would leave them
   # waiting inside a compile it never enters.
-  agreeing = _agreeing(is_multi_process, computation, executable_devices)
+  # The module canonicalized at most once a request, for its cache keys and,
+  # where its processes agree their reads, its identity among them.
+  digests = cache_key_lib.ComputationDigests(
+      computation, config.remove_custom_partitioning_ptr_from_cache_key.value)
+  agreeing = _agreeing(is_multi_process, digests, executable_devices)
 
   # cache_key: may be None if compilation caching is disabled
   cache_key, compile_options = _resolve_compilation_strategy(
@@ -509,6 +512,7 @@ def compile_or_get_cached(
     is_multi_process,
     module_name,
     agreeing,
+    digests,
   )
 
   if cache_key is None and agreeing is None:
@@ -528,9 +532,19 @@ def compile_or_get_cached(
     cache_retrieval_time = time.monotonic() - cache_retrieval_start
 
   # A process with no key (its cache off, or its key's computation failed)
-  # states a miss: every process votes on every program it requests.
-  if agreeing is not None and not agreeing.holding(
-      module_name, "read", cache_key, retrieved_executable is not None):
+  # states a miss: every process votes on every program it requests, and
+  # every one takes the path the vote decides, a read, a shared compile or a
+  # compile of its own.
+  # The key it would share a compiled binary under: none where it shares no
+  # binary (sharing off, or no key), so a peer sharing one compiles apart.
+  client = (distributed.global_state.client
+            if config.share_binary_between_hosts.value else None)
+  shared_key = (None if client is None or cache_key is None
+                else _shared_key(cache_key, compile_options))
+  vote = None if agreeing is None else agreeing.holding(
+      module_name, "read", cache_key, shared_key,
+      retrieved_executable is not None)
+  if vote is not None and not vote.read:
     retrieved_executable = None
 
   if cache_key is None:
@@ -552,11 +566,12 @@ def compile_or_get_cached(
 
     return retrieved_executable
   util.test_event("compile_after_persistent_compilation_miss")
-  if (
-      config.share_binary_between_hosts.value
-      and is_multi_process
-      and distributed.global_state.client is not None
-  ):
+  # A binary is shared where every process holds the one key it is shared
+  # under: a keyless process (or a peer's other key) shares none, so where
+  # the vote saw one, every process compiles its own rather than one waiting
+  # for a binary its leader never publishes.
+  if (client is not None and cache_key is not None and is_multi_process
+      and (vote is None or vote.shared)):
     log_persistent_cache_miss(module_name, cache_key)
     return _compile_and_share_module(
         backend,
@@ -564,7 +579,7 @@ def compile_or_get_cached(
         executable_devices,
         compile_options,
         host_callbacks,
-        distributed.global_state.client,
+        client,
         module_name,
         cache_key,
         min(executable_devices, key=lambda device: device.id).process_index,
@@ -613,13 +628,15 @@ def _resolve_compilation_strategy(
     is_multi_process: bool,
     module_name: str,
     agreeing: _Agreement | None = None,
+    digests: cache_key_lib.ComputationDigests | None = None,
 ) -> tuple[str | None, xc.CompileOptions]:
   is_auto_pgle_used = (
       config.enable_pgle.value and config.pgle_profiling_runs.value > 0
   )
 
   get_cache_key = partial(_get_cache_key, backend=backend,
-                          computation=computation, devices=devices)
+                          computation=computation, devices=devices,
+                          digests=digests)
 
   if is_auto_pgle_used or config.compilation_cache_expect_pgle.value:
     # This can be None if cache key generation fails.
@@ -651,8 +668,10 @@ def _resolve_compilation_strategy(
     optimized = (cache_key is not None and pgle_optimized_cache_key is not None
                  and _is_executable_in_cache(backend, pgle_optimized_cache_key))
     if agreeing is not None:
+      # Only its read is voted on: no binary is shared under this round.
       optimized = agreeing.holding(module_name, "pgle",
-                                   pgle_optimized_cache_key, optimized)
+                                   pgle_optimized_cache_key, None,
+                                   optimized).read
     if optimized:
       if config.compilation_cache_expect_pgle.value:
         logger.info(f"PGLE-optimized {module_name} loaded from compilation cache")
@@ -695,7 +714,8 @@ def _get_cache_key(
     backend: xc.Client,
     computation: ir.Module,
     devices: xc.DeviceList,
-    override_fdo_profile: bytes | None = None) -> str | None:
+    override_fdo_profile: bytes | None = None,
+    digests: cache_key_lib.ComputationDigests | None = None) -> str | None:
   if not compilation_cache.is_cache_used(backend):
     return None
   if override_fdo_profile is not None:
@@ -708,6 +728,7 @@ def _get_cache_key(
         options,
         backend,
         config.remove_custom_partitioning_ptr_from_cache_key.value,
+        digests,
     )
   except _jax.JaxRuntimeError as ex:
     logger.error("compile_or_get_cached: unable to generate cache key, "
@@ -843,16 +864,10 @@ def _shared_key(cache_key: str, compile_options: xc.CompileOptions) -> str:
 
 
 def _memory_limit(compile_options: xc.CompileOptions) -> int:
-  """The xla_gpu_memory_limit_early_exit_bytes a compile takes, as XLA reads it:
-  its last override, else its debug option, which XLA_FLAGS set as the options
-  were made and an explicit 0 (no limit) replaces; 0 on a jaxlib without it."""
-  overridden = [
-      value for name, value in compile_options.env_option_overrides
-      if name.lstrip("-") == "xla_gpu_memory_limit_early_exit_bytes"]
-  if overridden:
-    return int(overridden[-1])
-  debug_options = compile_options.executable_build_options.debug_options
-  return int(getattr(debug_options, "xla_gpu_memory_limit_early_exit_bytes", 0))
+  """The xla_gpu_memory_limit_early_exit_bytes a compile takes, as XLA applies
+  its options and their overrides (`CompileOptions.memory_limit_early_exit_bytes`);
+  0 where none is given."""
+  return compile_options.memory_limit_early_exit_bytes
 
 
 _compile_and_share_module.modules_cache = {}  # pyrefly: ignore[missing-attribute]
@@ -872,33 +887,27 @@ def _compile_and_write_cache(
       backend, computation, executable_devices, compile_options, host_callbacks
   )
   compile_time = time.monotonic() - start_time
-  if _stopped_by_memory_limit(executable, backend):
+  if _memory_limit(compile_options) and not _finished(executable):
     logger.log(
         logging.WARNING if config.explain_cache_misses.value else logging.DEBUG,
-        "Not writing persistent cache entry for '%s': its compile stopped at "
-        "its memory limit", module_name)
+        "Not writing persistent cache entry for '%s': its compile, under a "
+        "memory limit, stopped at it or cannot say it did not", module_name)
   else:
     _cache_write(cache_key, compile_time, module_name, backend, executable)
   return executable
 
 
-def _stopped_by_memory_limit(executable: Any, backend: xc.Client) -> bool:
-  """Whether `executable`'s compile stopped at its GPU memory limit
-  (xla_gpu_memory_limit_early_exit_bytes), as XLA states it in its memory stats
-  (`stopped_at_memory_limit`, however the limit was given: an option, an
-  override, XLA_FLAGS). Its cache key leaves the limit out, so such an
-  executable, which refuses to run, is never written: a run under a larger
-  limit would read it. On a GPU, stats that cannot say (they raise, or state no
-  verdict) read as stopped: written never, rather than wrongly. No other
-  backend takes the limit."""
-  if backend.platform not in ("cuda", "rocm", "gpu"):
-    return False
+def _finished(executable: Any) -> bool:
+  """Whether `executable`'s compile, under a memory limit, finished, as its
+  memory stats state it (`stopped_at_memory_limit`: False). A compile stopped
+  at its limit, and one whose stats cannot say (a plugin stating no such
+  field), are not: the cache key leaves the limit out, so a run under a
+  larger limit would read such an entry. Only a finished one is written."""
   try:
     stats = executable.get_compiled_memory_stats()
   except (xc.XlaRuntimeError, NotImplementedError):
-    return True
-  stopped = getattr(stats, "stopped_at_memory_limit", None)
-  return True if stopped is None else bool(stopped)
+    return False
+  return getattr(stats, "stopped_at_memory_limit", None) is False
 
 
 def _should_raise_persistent_cache_error(ex: Exception) -> bool:
@@ -910,29 +919,38 @@ def _should_raise_persistent_cache_error(ex: Exception) -> bool:
 
 
 def _agreeing(
-    is_multi_process: bool, computation: ir.Module, devices: xc.DeviceList,
+    is_multi_process: bool, digests: cache_key_lib.ComputationDigests,
+    devices: xc.DeviceList,
 ) -> _Agreement | None:
-  """How the processes of the multi-process program `computation` on `devices`
-  agree its persistent-cache reads (`jax_agree_cache_reads_between_hosts`), None
-  where they agree none."""
+  """How the processes of a multi-process program on `devices`, its IR's
+  `digests`, agree its persistent-cache reads
+  (`jax_agree_cache_reads_between_hosts`), None where they agree none."""
   if (config.agree_cache_reads_between_hosts.value and is_multi_process
       and distributed.global_state.client is not None):
     return _Agreement(
         distributed.global_state.client, distributed.global_state.process_id,
-        tuple(sorted(devices.process_indices)), _program(computation, devices),
-        _occurrences)
+        tuple(sorted(devices.process_indices)),
+        _program(digests.shared, devices), _occurrences)
   return None
 
 
-def _program(computation: ir.Module, devices: xc.DeviceList) -> str:
-  """A multi-process program's identity, alike on every one of its processes:
-  its IR as its cache key hashes it (no debug info, no custom-partitioning
-  callback pointers) and its devices' ids, so two programs of one module name
-  are two."""
-  digest = hashlib.sha256(cache_key_lib._canonicalize_ir(
-      computation, ignore_custom_partitioning=True))
-  digest.update(",".join(str(device.id) for device in devices).encode())
-  return digest.hexdigest()
+def program_identity(computation: ir.Module, devices: xc.DeviceList) -> str:
+  """The identity under which the processes of the multi-process program
+  `computation` on `devices` agree its persistent-cache reads (`_program`):
+  alike on every process, so a caller compiling several programs one at a
+  time can request them in one order on every process."""
+  return _program(
+      cache_key_lib.ComputationDigests(computation, True).shared, devices)
+
+
+def _program(digest: bytes, devices: xc.DeviceList) -> str:
+  """A multi-process program's identity, alike on every one of its processes,
+  a process whose cache is off among them: its IR's digest as every process
+  states it (`cache_key.ComputationDigests.shared`) and its devices' ids, so
+  two programs of one module name are two."""
+  identity = hashlib.sha256(digest)
+  identity.update(",".join(str(device.id) for device in devices).encode())
+  return identity.hexdigest()
 
 
 class _Occurrences:
@@ -970,21 +988,23 @@ class _Agreement:
   occurrences: _Occurrences
 
   def holding(self, module_name: str, kind: str, cache_key: str | None,
-              held: bool) -> bool:
-    """Whether every process holds the program in its persistent cache under
-    one key: each states over the client, in the round of the program's `kind`
-    (a program's read, or a PGLE-optimized entry's) numbered by its occurrence
-    in the session, its key (none where its cache is off or the key's
-    computation failed, a miss) and whether it holds it (`held`), before it
-    reads its peers' statements; every process reads it where every one holds
-    it and every one compiles it otherwise. Each process retires its own
-    statement of the program's previous round of the kind, which every peer
-    read before stating this one's; a program's last round stays stated for the
-    session."""
+              shared_key: str | None, held: bool) -> _Vote:
+    """What every process of the program does with its persistent cache: each
+    states over the client, in the round of the program's `kind` (a program's
+    read, or a PGLE-optimized entry's) numbered by its occurrence in the
+    session, its key (none where its cache is off or the key's computation
+    failed, a miss), the key it would share a compiled binary under
+    (`shared_key`, `_shared_key`: the key and its memory limit) and whether it
+    holds it (`held`), before it reads its peers' statements. Every process
+    reads it where every one holds it under one key, and shares a compiled
+    binary only where every one would share it under one key (`_Vote`). Each process counts itself done with the round once it has read
+    every statement, and the one that completes the count deletes the round:
+    no round goes while a peer, on any of its threads, has yet to read it."""
     rounds = f"jax_cache_votes/{kind}/{self.program}"
     number = self.occurrences.next(self.client, rounds)
     self.client.key_value_set(f"{rounds}/{number}/{self.process_id}",
-                              f"{cache_key or ''}|{int(held)}")
+                              f"{cache_key or ''}|{shared_key or ''}|"
+                              f"{int(held)}")
     timeout_ms = config.agree_cache_reads_between_hosts_timeout_ms.value
     deadline = time.monotonic() + timeout_ms / 1000
     stated, silent = {}, []
@@ -1000,22 +1020,34 @@ class _Agreement:
           f"processes {silent} did not state within {timeout_ms / 1000:.0f} s "
           f"whether their persistent compilation cache holds '{module_name}' "
           f"({kind} vote {number} on it in this session)")
-    if number > 1:
-      self.client.key_value_delete(
-          f"{rounds}/{number - 1}/{self.process_id}")
-    votes = [said.rpartition("|") for said in stated.values()]
+    if self.client.key_value_increment(
+        f"{rounds}/{number}/read", 1) == len(self.processes):
+      self.client.key_value_delete(f"{rounds}/{number}")
+    votes = [said.rsplit("|", 2) for said in stated.values()]
+    keys = {key for key, _, _ in votes}
+    shared_keys = {shared for _, shared, _ in votes}
+    keyed = len(keys) == 1 and "" not in keys
+    shared = len(shared_keys) == 1 and "" not in shared_keys
     holders = [process for process, (_, _, holds) in zip(stated, votes)
                if holds == "1"]
-    agreed = (len(holders) == len(self.processes)
-              and len({key for key, _, _ in votes}) == 1)
-    if held and not agreed:
+    read = keyed and len(holders) == len(self.processes)
+    if held and not read:
       monitoring.record_event('/jax/compilation_cache/cache_reads_declined')
     logger.log(
-        logging.WARNING if holders and not agreed else logging.DEBUG,
+        logging.WARNING if holders and not read else logging.DEBUG,
         "Persistent compilation cache for '%s' (%s, key %r): processes %s of "
         "%s hold it, so every process %s it", module_name, kind, cache_key,
-        holders, list(self.processes), "reads" if agreed else "compiles")
-    return agreed
+        holders, list(self.processes),
+        "reads" if read else "compiles" + ("" if shared else " apart"))
+    return _Vote(read, shared)
+
+
+class _Vote(NamedTuple):
+  """What a program's processes do with their persistent caches, as they voted
+  (`_Agreement.holding`): read it, every one, or compile it, sharing one
+  binary only where every one keyed it alike (`shared`)."""
+  read: bool
+  shared: bool
 
 
 def _is_executable_in_cache(backend, cache_key) -> bool:

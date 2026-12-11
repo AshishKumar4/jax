@@ -607,6 +607,23 @@ def module_to_bytecode(module: ir.Module) -> bytes:
   module.operation.write_bytecode(file=output)
   return output.getvalue()
 
+
+def location_free_bytecode(op: ir.Operation,
+                           version: int | None = None) -> bytes:
+  """`op`, a module, written as bytecode at `version` (the writer's default
+  where None) without its debug info, which is stripped from it in place: the
+  one writer of a kernel's non-debug emission (Pallas Triton's) and of a cache
+  key's form of a kernel a program embeds (`cache_key._stripped_kernel`), so
+  one kernel serializes alike across processes, call orders and checkouts."""
+  passmanager.PassManager.parse(
+      "builtin.module(strip-debuginfo)", context=op.context).run(op)
+  output = io.BytesIO()
+  if version is None:
+    op.write_bytecode(output)
+  else:
+    op.write_bytecode(output, desired_version=version)
+  return output.getvalue()
+
 # Translation rules
 
 # Create one global thread pool that can be shared between multiple ir.Contexts

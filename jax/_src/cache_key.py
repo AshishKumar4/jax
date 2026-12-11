@@ -29,6 +29,7 @@ from jax import version as jax_version_module
 from jax._src import config
 from jax._src import custom_call_targets
 from jax._src import xla_bridge
+from jax._src.interpreters import mlir
 from jax._src.lib import version_str as jaxlib_version_str
 from jax._src.lib import _jax
 from jax._src.lib import xla_client
@@ -77,6 +78,7 @@ def get(
     backend: xla_client.Client,
     compression_algorithm: str = "zstandard",
     ignore_custom_partitioning: bool = False,
+    digests: "ComputationDigests | None" = None,
 ) -> str:
   """Creates a hashed string to use as a key to the compilation cache.
 
@@ -92,6 +94,8 @@ def get(
       for the executable before persisting in the cache
     ignore_custom_partitioning: whether to remove custom_partitioning callback
       pointers from the computation.
+    digests: the module's digests (`ComputationDigests`), where its caller
+      holds them already.
 
   Typical return value example:
    'jit__psum-14ac577cdb2ef6d986078b4054cc9893a9a14a16dbb0d8f37b89167c1f1aacdf'
@@ -99,8 +103,9 @@ def get(
   entries = [
       (
           "computation",
-          lambda hash_obj: _hash_computation(
-              hash_obj, module, ignore_custom_partitioning
+          lambda hash_obj: hash_obj.update(
+              (digests or ComputationDigests(
+                  module, ignore_custom_partitioning)).keyed
           ),
       ),
       (
@@ -255,14 +260,7 @@ def _stripped_kernel(serialized: bytes,
       kernel = ir.Module.parse(serialized)
     except ir.MLIRError:
       return None
-    pm.PassManager.parse("builtin.module(strip-debuginfo)").run(
-        kernel.operation)
-    out = io.BytesIO()
-    if version is None:
-      kernel.operation.write_bytecode(out)
-    else:
-      kernel.operation.write_bytecode(out, desired_version=version)
-  return out.getvalue()
+    return mlir.location_free_bytecode(kernel.operation, version)
 
 
 def _strip_kernel_debug_info(m: ir.Module, target: str, field: str,
@@ -350,29 +348,52 @@ def _serialize_ir(m: ir.Module, ignore_custom_partitioning: bool) -> bytes:
   return output.getvalue()
 
 
-def _canonicalize_ir(
-    m_original: ir.Module, ignore_custom_partitioning: bool
-) -> bytes:
-  with m_original.context:
-    m = type_cast(ir.Module, m_original.operation.clone(ip=False))
-    passes = pm.PassManager.parse(
-        "builtin.module(strip-debuginfo)"
-    )
-    passes.run(m.operation)
-    _strip_mosaic_debug_info(m)
-    _strip_kernel_debug_info(m, custom_call_targets.TRITON, "ir",
-                             dialect=_triton_dialect)
-    _strip_kernel_debug_info(m, custom_call_targets.MOSAIC_GPU, "module", digest="kernel_hash",
-                             dialect=_mosaic_gpu_dialect)
-    return _serialize_ir(m, ignore_custom_partitioning)
+def _canonical(m_original: ir.Module) -> ir.Module:
+  """A copy of `m_original` without its debug info, its embedded kernels' too;
+  the caller holds its context."""
+  m = type_cast(ir.Module, m_original.operation.clone(ip=False))
+  pm.PassManager.parse("builtin.module(strip-debuginfo)").run(m.operation)
+  _strip_mosaic_debug_info(m)
+  _strip_kernel_debug_info(m, custom_call_targets.TRITON, "ir",
+                           dialect=_triton_dialect)
+  _strip_kernel_debug_info(m, custom_call_targets.MOSAIC_GPU, "module",
+                           digest="kernel_hash", dialect=_mosaic_gpu_dialect)
+  return m
 
 
-def _hash_computation(hash_obj, module, ignore_custom_partitioning: bool):
-  if config.compilation_cache_include_metadata_in_key.value:
-    canonical_ir = _serialize_ir(module, ignore_custom_partitioning)
-  else:
-    canonical_ir = _canonicalize_ir(module, ignore_custom_partitioning)
-  hash_obj.update(canonical_ir)
+class ComputationDigests:
+  """A compile request's digests of its `module`'s IR, each made at its first
+  read from at most one canonicalization of the module: `keyed`, as its cache
+  key hashes it (without debug info unless the key includes metadata, its
+  custom-partitioning callback pointers removed as `ignore_custom_partitioning`
+  says), and `shared`, as every process of a multi-process program states it
+  alike, without debug info or those pointers, which differ by process and
+  host."""
+
+  def __init__(self, module: ir.Module, ignore_custom_partitioning: bool):
+    self.module = module
+    self.ignore_custom_partitioning = ignore_custom_partitioning
+
+  @functools.cached_property
+  def _canonical(self) -> ir.Module:
+    with self.module.context:
+      return _canonical(self.module)
+
+  @functools.cached_property
+  def keyed(self) -> bytes:
+    with self.module.context:
+      if config.compilation_cache_include_metadata_in_key.value:
+        ir_bytes = _serialize_ir(self.module, self.ignore_custom_partitioning)
+      elif self.ignore_custom_partitioning:
+        return self.shared
+      else:
+        ir_bytes = _serialize_ir(self._canonical, False)
+    return hashlib.sha256(ir_bytes).digest()
+
+  @functools.cached_property
+  def shared(self) -> bytes:
+    with self.module.context:
+      return hashlib.sha256(_serialize_ir(self._canonical, True)).digest()
 
 
 def _hash_devices(hash_obj, devices: xla_client.DeviceList) -> None:
@@ -435,7 +456,7 @@ xla_flags_to_exclude_from_cache_key = [
     "--xla_tpu_compiler_variant",
     # A GPU compile's memory limit stops a compile whose executable would hold
     # more and changes no compile that finishes; a stopped one is never
-    # written to the cache (compiler.py's `_stopped_by_memory_limit`), so a
+    # written to the cache (compiler.py's `_finished`), so a
     # finished one serves every limit it fits.
     "--xla_gpu_memory_limit_early_exit_bytes",
 ]

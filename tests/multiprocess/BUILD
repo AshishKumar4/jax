@@ -79,6 +79,14 @@ jax_multiprocess_test(
 )
 
 jax_multiprocess_test(
+    name = "compilation_cache_test",
+    srcs = ["compilation_cache_test.py"],
+    enable_backends = ["cpu"],
+    main = "compilation_cache_test.py",
+    deps = ["//jax/_src:test_multiprocess"],
+)
+
+jax_multiprocess_test(
     name = "colocated_python_test",
     srcs = ["colocated_python_test.py"],
     disable_configs = [

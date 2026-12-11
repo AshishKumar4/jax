@@ -1,0 +1,141 @@
+# Copyright 2026 The JAX Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The processes of a multi-process program agree their persistent-cache reads."""
+
+import collections
+import concurrent.futures
+import os
+import shutil
+import tempfile
+
+import jax
+from jax._src import compilation_cache
+from jax._src import distributed
+from jax._src import monitoring
+from jax._src import test_multiprocess as jt_multiprocess
+import numpy as np
+
+
+def _step():
+  """A new function of one program each call: its lowerings are distinct
+  modules of one IR, so each reaches the compiler as a request of its own."""
+  def step(x):
+    return x - 1
+  return step
+
+
+class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
+
+  def setUp(self):
+    super().setUp()
+    self.events = collections.Counter()
+
+    def count(event, **_):
+      self.events[event] += 1
+
+    monitoring.register_event_listener(count)
+    self.addCleanup(monitoring.unregister_event_listener, count)
+    self.directory = self.enterContext(tempfile.TemporaryDirectory())
+    compilation_cache.reset_cache()
+    self.addCleanup(compilation_cache.reset_cache)
+    self.addCleanup(jax.clear_caches)
+    # Set for the process, as the threads compiling at once read them.
+    self.configure(
+        jax_compilation_cache_dir=self.directory,
+        jax_persistent_cache_min_compile_time_secs=0,
+        jax_persistent_cache_min_entry_size_bytes=0,
+        jax_agree_cache_reads_between_hosts=True,
+        jax_agree_cache_reads_between_hosts_timeout_ms=60_000)
+
+  def configure(self, **values):
+    """`values` set as the process's config until the test ends."""
+    for name, value in values.items():
+      self.addCleanup(jax.config.update, name, getattr(jax.config, name))
+      jax.config.update(name, value)
+
+  def compiled(self, programs):
+    """`programs`, functions of one vector sharded over every process's
+    devices, compiled at once, each on a thread of its own."""
+    mesh = jax.make_mesh((jax.device_count(),), ("x",))
+    vector = jax.ShapeDtypeStruct(
+        (4 * jax.device_count(),), np.float32,
+        sharding=jax.NamedSharding(mesh, jax.P("x")))
+    with concurrent.futures.ThreadPoolExecutor(len(programs)) as pool:
+      return list(pool.map(
+          lambda program: jax.jit(program).lower(vector).compile(), programs))
+
+  def unvoted(self):
+    """The votes of every process still in the coordination service's store,
+    once every process is done voting."""
+    client = distributed.global_state.client
+    client.wait_at_barrier(f"{self._testMethodName}_voted", 60_000)
+    return client.key_value_dir_get("jax_cache_votes/")
+
+  def test_programs_requested_in_opposite_orders_are_read_where_all_hold_them(self):
+    # Two programs of one module name, held in both processes' caches and in
+    # process 0's alone, which the processes request at once in opposite
+    # orders: both read the one both hold, both compile the other, and every
+    # round is deleted once both read it.
+    def step(x):
+      return x + 1
+    first = step
+
+    def step(x):  # noqa: F811
+      return x * 2
+    second = step
+
+    # Process 0 alone writes its cache: process 1 takes the first program's
+    # entries from process 0's directory, and holds the second's nowhere.
+    self.compiled([first])
+    client = distributed.global_state.client
+    if jax.process_index() == 0:
+      client.key_value_set(f"{self._testMethodName}_dir", self.directory)
+    client.wait_at_barrier(f"{self._testMethodName}_written", 60_000)
+    if jax.process_index() == 1:
+      written = client.blocking_key_value_get(
+          f"{self._testMethodName}_dir", 60_000)
+      for name in os.listdir(written):
+        if os.path.isfile(entry := os.path.join(written, name)):
+          shutil.copy(entry, self.directory)
+    self.compiled([second])
+    jax.clear_caches()
+    self.events.clear()
+
+    self.compiled([first, second] if jax.process_index() == 0
+                  else [second, first])
+    self.assertEqual(self.events["/jax/compilation_cache/cache_hits"], 1)
+    self.assertEqual(
+        self.events["/jax/compilation_cache/cache_reads_declined"],
+        1 if jax.process_index() == 0 else 0)
+    self.assertEqual(self.unvoted(), [])
+
+  def test_a_keyless_leader_and_sharing_peers_compile_apart(self):
+    # Process 0, which leads a shared compile, has its cache off and keys no
+    # program; process 1 keys it. Each requests one program twice at once:
+    # every process compiles each request itself, none waiting for a binary
+    # its leader never shares, and every round is deleted once both read it.
+    self.configure(
+        jax_share_binary_between_hosts=True,
+        jax_share_binary_between_hosts_timeout_ms=60_000,
+        jax_enable_compilation_cache=jax.process_index() != 0)
+
+    compiled = self.compiled([_step(), _step()])
+    self.assertLen(compiled, 2)
+    self.assertEqual(self.events["/jax/compilation_cache/cache_hits"], 0)
+    self.assertEqual(self.unvoted(), [])
+
+
+if __name__ == "__main__":
+  jt_multiprocess.main()
