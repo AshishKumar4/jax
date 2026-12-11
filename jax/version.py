@@ -29,7 +29,7 @@ _version = "0.12.2"
 # (AshishKumar4/jax), over upstream jax main of 2026-12-09; it installs beside
 # its own jaxlib (0.12.2.post3 on Linux x86_64 and aarch64) and satisfies
 # jax>=0.12.2.
-_release_version: str | None = "0.12.2.post16"
+_release_version: str | None = "0.12.2.post17"
 
 
 # The following line is overwritten by build scripts in distributions &
