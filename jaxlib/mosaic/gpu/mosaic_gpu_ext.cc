@@ -27,9 +27,11 @@ limitations under the License.
 #include "nanobind/nanobind.h"
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/tuple.h"  // IWYU pragma: keep
+#include "nanobind/stl/optional.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/absl_status_casters.h"
 #include "jaxlib/gpu/vendor.h"
+#include "jaxlib/mosaic/gpu/mosaic_gpu.pb.h"
 #include "jaxlib/mosaic/gpu/target.h"
 
 namespace jax::cuda {
@@ -390,6 +392,37 @@ void InitCuptiV1() {
 }
 
 NB_MODULE(_mosaic_gpu_ext, m) {
+  // A compiled kernel's record (`mosaic.gpu.MosaicGpuKernelProto`, as a
+  // serialized executable keeps it) read through the schema this extension is
+  // built with, as a dict of its neutral compiler facts; None where the bytes
+  // are no such record (they do not parse, hold a field the schema does not
+  // name, or name no kernel).
+  m.def("kernel_record",
+        [](nb::bytes serialized) -> std::optional<nb::dict> {
+          mosaic::gpu::MosaicGpuKernelProto record;
+          if (!record.ParseFromArray(serialized.c_str(), serialized.size()) ||
+              record.GetReflection()->GetUnknownFields(record).field_count() ||
+              record.gpu_binary().empty() || record.kernel_name().empty()) {
+            return std::nullopt;
+          }
+          nb::dict fields;
+          fields["kernel_name"] = record.kernel_name();
+          fields["gpu_binary"] =
+              nb::bytes(record.gpu_binary().data(), record.gpu_binary().size());
+          fields["smem_bytes"] = record.smem_bytes();
+          fields["cluster_size"] = record.cluster_size();
+          fields["spilled_bytes"] =
+              record.has_spilled_bytes()
+                  ? nb::object(nb::int_(record.spilled_bytes()))
+                  : nb::none();
+          nb::list notes;
+          for (const auto& note : record.assembler_notes()) {
+            notes.append(nb::make_tuple(note.code(), note.message()));
+          }
+          fields["assembler_notes"] = notes;
+          return fields;
+        },
+        nb::arg("serialized"));
   m.def("_sync_all_devices", []() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess) {

@@ -13,6 +13,8 @@
 # limitations under the License.
 """CPU-runnable: a Mosaic GPU lowering asked of a provider and handed to it."""
 
+import json
+
 from absl.testing import absltest
 import jax
 from jax._src import test_util as jtu
@@ -43,10 +45,9 @@ class _Recording:
     self.artifacts[self.key(request)] = artifact
 
 
-def _kernel(scale: float, metadata: bytes = b""):
+def _kernel(scale: float):
   @plgpu.kernel(out_type=jax.ShapeDtypeStruct((128,), jnp.float32),
-                kernel_name="scaled",
-                compiler_params=plgpu.CompilerParams(metadata=metadata))
+                kernel_name="scaled")
   def kernel(x_ref, o_ref):
     o_ref[...] = x_ref[...] * scale
   return kernel
@@ -103,13 +104,23 @@ class LoweringProviderTest(jtu.JaxTestCase):
     self.assertEqual((first.name, second.name), ("scaled", "scaled"))
     self.assertNotEqual(str(first.jaxpr), str(second.jaxpr))
 
-  def test_a_request_holds_no_caller_metadata_and_its_call_its_own(self):
-    _lowered(_kernel(2.0, metadata=b"first"))
-    provided = _lowered(_kernel(2.0, metadata=b"second"))
-    first, second = self.provider.lookups
-    self.assertEqual((first.params.metadata, second.params.metadata), (b"", b""))
-    self.assertIn("second", provided)
-    self.assertNotIn("first", provided)
+  def test_a_request_states_its_serialization_mode(self):
+    _lowered(_kernel(2.0))
+    (request,) = self.provider.lookups
+    self.assertFalse(request.forward_compatible)
+
+  def test_an_artifact_of_the_other_mode_is_lowered_afresh(self):
+    # A provider keying requests without their mode hands back an artifact
+    # serialized for forward compatibility: this request lowers afresh.
+    _lowered(_kernel(2.0))
+    (key,) = self.provider.artifacts
+    line, newline, kernel = self.provider.artifacts[key].partition(b"\n")
+    header = json.loads(line)
+    header["forward_compatible"] = True
+    other = json.dumps(header, sort_keys=True).encode() + newline + kernel
+    self.provider.artifacts[key] = other
+    _lowered(_kernel(2.0))
+    self.assertNotEqual(self.provider.artifacts[key], other)
 
   def test_an_artifact_round_trips(self):
     _lowered(_kernel(2.0))

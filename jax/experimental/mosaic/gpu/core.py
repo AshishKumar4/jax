@@ -34,6 +34,7 @@ import jax
 from jax._src import core as jax_core
 from jax._src import custom_call_targets
 from jax._src import dtypes
+from jax._src import lib
 from jax._src import mesh as mesh_lib
 from jax._src import sharding_impls
 from jax._src import util as jax_util
@@ -60,6 +61,9 @@ from . import profiler
 from . import tcgen05
 from . import utils
 
+# Point Mosaic GPU tools (like nvdisasm) to the CUDA path
+cuda_root = lib.cuda_path or "/usr/local/cuda"
+os.environ["MOSAIC_GPU_CUDA_ROOT"] = cuda_root
 PYTHON_RUNFILES = os.environ.get("PYTHON_RUNFILES")
 BAZEL_TEST = os.environ.get("BAZEL_TEST", "0")
 
@@ -329,15 +333,11 @@ def _mosaic_gpu_lowering_rule(
     cost_estimate: Any = None,
     skip_device_barrier: bool = False,
     collective_id: int | None = None,
-    metadata: bytes = b"",
     serialized: SerializedKernel | None = None,
 ):
   """`module` as XLA's Mosaic GPU custom call.
 
-  `metadata`, where given, is the caller's statement of the launch (an
-  identity, a resource decision), opaque to Mosaic and kept in the compiled
-  call's serialization (MosaicGpuKernelProto.caller_metadata). `serialized`,
-  where given, is what the call holds of `module` (`serialized_kernel`, as a
+  `serialized`, where given, is what the call holds of `module` (`serialized_kernel`, as a
   lowering cache kept it): it is used as it is where it was made for this
   lowering's forward compatibility, and made from `module` otherwise. A cached
   lowering's call holds no module (None), only its serialized kernel.
@@ -414,8 +414,6 @@ def _mosaic_gpu_lowering_rule(
           serialized.uses_collective_metadata
       ),
   )
-  if metadata:
-    backend_config["metadata"] = ir.StringAttr.get(metadata)
   if cost_estimate is not None:
     backend_config["cost_estimate_json"] = ir.StringAttr.get(
         json.dumps(dataclasses.asdict(cost_estimate))

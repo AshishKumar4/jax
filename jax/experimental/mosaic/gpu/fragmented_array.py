@@ -3720,6 +3720,11 @@ class FragmentedArray:
           else:
             raise NotImplementedError(self.mlir_dtype)
           splat_op = lambda x: x
+        case "or" | "and" if isinstance(self.mlir_dtype, ir.IntegerType):
+          # A predicate's, or any integer's, bitwise: idempotent, so a
+          # replicated element reduces to itself.
+          op = arith.ori if op == "or" else arith.andi
+          splat_op = lambda x: x
         case "min":
           default_acc_ilp = 8
           if isinstance(self.mlir_dtype, ir.F32Type):

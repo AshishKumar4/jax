@@ -530,6 +530,7 @@ nanobind_extension(
         "//jaxlib:kernel_nanobind_helpers",
         "//jaxlib/cuda:cuda_vendor",
         "//jaxlib/mosaic/gpu:target",
+        "//jaxlib/mosaic/gpu:mosaic_gpu_cc_proto",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings",
         "@nanobind",

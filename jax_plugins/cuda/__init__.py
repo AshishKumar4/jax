@@ -379,6 +379,10 @@ def initialize():
   else:
     _check_cuda_versions(raise_on_first_error = True)
 
+  # This plugin's CUDA selects the toolkit XLA and Mosaic GPU use with it.
+  from jax._src import lib as jax_lib  # pylint: disable=g-import-not-at-top
+  jax_lib.select_cuda_toolkit(
+      13 if pathlib.Path(__file__).resolve().parent.name.endswith("13") else 12)
   options = xla_client.generate_pjrt_gpu_plugin_options()
   c_api = xb.register_plugin(
       'cuda', priority=500, library_path=str(path), options=options,

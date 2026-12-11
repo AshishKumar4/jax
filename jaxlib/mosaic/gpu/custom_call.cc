@@ -1072,9 +1072,6 @@ struct CustomCallResources {
   bool uses_xla_collective_metadata = false;
   bool skip_device_barrier = false;
   std::optional<int64_t> collective_id;
-  // The custom call's `metadata` attribute: its caller's statement of the
-  // launch, one per call (calls of one kernel share `kernel`, not this).
-  std::string metadata;
 
   static absl::StatusOr<std::string> Serialize(
       const CustomCallResources& resources);
@@ -1112,7 +1109,6 @@ absl::StatusOr<std::string> CustomCallResources::Serialize(
   if (resources.collective_id.has_value()) {
     kernel_proto.set_collective_id(*resources.collective_id);
   }
-  kernel_proto.set_caller_metadata(resources.metadata);
   for (const PtxasNote& note : kernel->assembler_notes) {
     mosaic::gpu::AssemblerNote* stated = kernel_proto.add_assembler_notes();
     stated->set_code(note.code);
@@ -1139,7 +1135,6 @@ CustomCallResources::Deserialize(absl::string_view data) {
   }
   std::memcpy(resources->hash.data(), kernel_proto.kernel_hash().data(),
               sizeof(KernelHash));
-  resources->metadata = kernel_proto.caller_metadata();
 
   if (kernel_proto.version() != kKernelProtoVersion) {
     return absl::InternalError(absl::StrCat(
@@ -1272,8 +1267,6 @@ absl::StatusOr<std::unique_ptr<CustomCallResources>> InstantiateResources(
                    attrs.get<std::string_view>("kernel_hash"));
   ASSIGN_OR_RETURN(std::string_view module,
                    attrs.get<std::string_view>("module"));
-  const std::string_view metadata =
-      attrs.get<std::string_view>("metadata").value_or("");
   if (kernel_hash.size() != sizeof(KernelHash)) {
     return absl::InvalidArgumentError(
         absl::StrFormat("Kernel hash size is %d bytes, expected %d bytes",
@@ -1325,7 +1318,6 @@ absl::StatusOr<std::unique_ptr<CustomCallResources>> InstantiateResources(
       // barrier semaphores.
       .collective_id = collective_id.ok() ? std::make_optional(*collective_id)
                                           : std::nullopt,
-      .metadata = std::string(metadata),
   });
 }
 
@@ -2013,8 +2005,6 @@ XLA_FFI_DEFINE_HANDLER(kMosaicGpuPrepare, MosaicGpuPrepare,
 // - module: the serialized MLIR module.
 // - skip_device_barrier (optional)
 // - uses_xla_collective_metadata (optional)
-// - metadata (optional): the caller's statement of the launch, kept in the
-//   serialized call (MosaicGpuKernelProto.caller_metadata).
 // - xla_replica_ids (required if uses_xla_collective_metadata is true)
 // - symmetric_memory_parameters (optional)
 // - collective_id (optional, enables barrier semaphores)

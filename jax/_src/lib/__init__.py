@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import gc
 import importlib
-import importlib.util
 import os
 import pathlib
 import re
@@ -182,7 +181,10 @@ import jaxlib.mosaic.python.tpu as tpu  # noqa: F401
 
 # TODO(rocm): check if we need the same for rocm.
 
-def _cuda_path() -> str | None:
+def cuda_toolkit(cuda_major: int | None = None) -> str | None:
+  """The CUDA toolkit for a CUDA plugin of `cuda_major` (12, 13; None where
+  no plugin has selected one): CUDA_ROOT, Bazel's runfiles, or the NVIDIA
+  package of that CUDA holding the assembler."""
   def _try_cuda_root_environment_variable() -> str | None:
     """Use `CUDA_ROOT` environment variable if set."""
     return os.environ.get('CUDA_ROOT', None)
@@ -196,12 +198,13 @@ def _cuda_path() -> str | None:
     `bin/ptxas`: CUDA 13's wheels share `nvidia/cu13`, so one of its other tools
     alone (nvdisasm, beside CUDA 12's nvcc) makes a package that is no toolkit.
     """
-    # A compile-only install can carry both assemblers but just one plugin.
-    packages = ('nvidia.cu13', 'nvidia.cuda_nvcc')
-    cuda12 = importlib.util.find_spec('jax_cuda12_plugin') is not None
-    cuda13 = importlib.util.find_spec('jax_cuda13_plugin') is not None
-    if cuda12 != cuda13:
-      packages = ('nvidia.cuda_nvcc',) if cuda12 else ('nvidia.cu13',)
+    # The plugin's own CUDA's package; with none selected, either.
+    if cuda_major == 12:
+      packages = ('nvidia.cuda_nvcc',)
+    elif cuda_major == 13:
+      packages = ('nvidia.cu13',)
+    else:
+      packages = ('nvidia.cu13', 'nvidia.cuda_nvcc')
     for name in packages:
       try:
         nvcc_module = importlib.import_module(name)
@@ -238,8 +241,24 @@ def _cuda_path() -> str | None:
 
   return None
 
-cuda_path = _cuda_path()
-# Mosaic constructs its provider on first use, including extension-only calls
-# before jax.experimental.mosaic.gpu.core is imported. Set the same root XLA gets.
-if cuda_path is not None:
-  os.environ['MOSAIC_GPU_CUDA_ROOT'] = cuda_path
+# A root its user set before jax was imported, which no selection overrides.
+_stated_mosaic_root = os.environ.get('MOSAIC_GPU_CUDA_ROOT')
+# The CUDA toolkit XLA and Mosaic GPU use: the one its user set, else the
+# selected CUDA plugin's (`select_cuda_toolkit`), else one for either CUDA.
+cuda_path = _stated_mosaic_root or cuda_toolkit()
+
+
+def select_cuda_toolkit(cuda_major: int) -> None:
+  """Selects the toolkit of the CUDA plugin of `cuda_major` that registered as
+  the CUDA backend, as it initializes (before any program lowers for it):
+  XLA's (xla_gpu_cuda_data_dir), and Mosaic GPU's native helpers', its
+  extension's and its plugin custom call's alike, which read it from
+  MOSAIC_GPU_CUDA_ROOT, the one channel both share. A MOSAIC_GPU_CUDA_ROOT its
+  user set stands for both."""
+  global cuda_path
+  if _stated_mosaic_root is not None:
+    cuda_path = _stated_mosaic_root
+    return
+  cuda_path = cuda_toolkit(cuda_major)
+  if cuda_path is not None:
+    os.environ['MOSAIC_GPU_CUDA_ROOT'] = cuda_path

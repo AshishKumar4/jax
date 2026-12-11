@@ -12,73 +12,59 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.util
-import os
-
 from absl.testing import absltest
-from google.protobuf import descriptor_pb2
 
-from jax._src import mosaic_gpu_protos
 from jax._src import test_util as jtu
-from jax.extend import mosaic_gpu
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _generator():
-  spec = importlib.util.spec_from_file_location(
-      "generate_mosaic_gpu_protos",
-      os.path.join(ROOT, "build", "generate_mosaic_gpu_protos.py"),
-  )
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
-  return module
+def _field(number: int, wire: int, payload: bytes) -> bytes:
+  return _varint(number << 3 | wire) + payload
+
+
+def _varint(value: int) -> bytes:
+  out = bytearray()
+  while True:
+    byte, value = value & 0x7F, value >> 7
+    out.append(byte | (0x80 if value else 0))
+    if not value:
+      return bytes(out)
+
+
+def _bytes(number: int, value: bytes) -> bytes:
+  return _field(number, 2, _varint(len(value)) + value)
 
 
 class MosaicGpuRecordsTest(jtu.JaxTestCase):
 
-  def test_the_shipped_schema_describes_the_plugins_proto(self):
-    # The descriptor jax ships is protoc's description of the .proto the CUDA
-    # plugin is built from, so the reader and the writer state one schema.
-    generator = _generator()
-    shipped = descriptor_pb2.FileDescriptorSet.FromString(
-        mosaic_gpu_protos.FILE_DESCRIPTOR_SET
-    )
-    described = descriptor_pb2.FileDescriptorSet.FromString(
-        generator.described(ROOT, [generator.MOSAIC_GPU_PROTO])
-    )
-    self.assertEqual(shipped, described)
+  def setUp(self):
+    super().setUp()
+    try:
+      from jax.extend import mosaic_gpu
+      mosaic_gpu.kernel_record(b"")
+    except ModuleNotFoundError:
+      self.skipTest("no Mosaic GPU extension in this jaxlib")
+    self.mosaic_gpu = mosaic_gpu
 
   def test_a_kernel_record_reads_every_field_the_writer_sets(self):
-    # A record as the plugin writes one, every field the reader names set.
-    record = mosaic_gpu.kernel_record_class()(
-        version=4, gpu_binary=b"\x7fELF", kernel_name="kernel",
-        smem_bytes=1024, cluster_size=2, caller_metadata=b"launch",
-    )
-    read = mosaic_gpu.kernel_record(record.SerializeToString())
-    self.assertEqual(
-        (read.version, read.gpu_binary, read.kernel_name, read.smem_bytes,
-         read.cluster_size, read.caller_metadata),
-        (4, b"\x7fELF", "kernel", 1024, 2, b"launch"),
-    )
-
-  def test_a_kernel_record_tells_a_measured_zero_spill_from_none_measured(self):
-    kernel = dict(gpu_binary=b"\x7fELF", kernel_name="kernel")
-    measured = mosaic_gpu.kernel_record(
-        mosaic_gpu.kernel_record_class()(**kernel, spilled_bytes=0).SerializeToString())
-    unmeasured = mosaic_gpu.kernel_record(
-        mosaic_gpu.kernel_record_class()(**kernel).SerializeToString())
-    self.assertEqual(
-        (measured.HasField("spilled_bytes"), measured.spilled_bytes,
-         unmeasured.HasField("spilled_bytes")),
-        (True, 0, False),
-    )
+    # A record as the plugin writes one (protobuf's wire format), every fact
+    # the reader names set.
+    note = _bytes(1, b"spill") + _bytes(2, b"8 bytes spill stores")
+    record = (_field(1, 0, _varint(4)) + _bytes(8, b"\x7fELF")
+              + _bytes(9, b"kernel") + _field(10, 0, _varint(1024))
+              + _field(11, 0, _varint(2)) + _field(100, 0, _varint(8))
+              + _bytes(102, note))
+    read = self.mosaic_gpu.kernel_record(record)
+    self.assertEqual(read, {
+        "kernel_name": "kernel", "gpu_binary": b"\x7fELF", "smem_bytes": 1024,
+        "cluster_size": 2, "spilled_bytes": 8,
+        "assembler_notes": [("spill", "8 bytes spill stores")]})
 
   def test_bytes_that_are_no_kernel_record_read_as_none(self):
-    # Not a proto; a proto with a field the schema does not name; a record
-    # naming no kernel.
-    for serialized in (b"\xff\xff\xff", b"\xa8\x06\x01", b"\x08\x04"):
-      self.assertIsNone(mosaic_gpu.kernel_record(serialized))
+    # An unknown field, no binary, or bytes that do not parse.
+    self.assertIsNone(self.mosaic_gpu.kernel_record(
+        _bytes(8, b"\x7fELF") + _bytes(9, b"k") + _bytes(200, b"x")))
+    self.assertIsNone(self.mosaic_gpu.kernel_record(_bytes(9, b"k")))
+    self.assertIsNone(self.mosaic_gpu.kernel_record(b"\xff\xff\xff"))
 
 
 if __name__ == "__main__":

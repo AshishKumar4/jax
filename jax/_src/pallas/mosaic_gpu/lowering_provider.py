@@ -41,16 +41,13 @@ from jax._src.pallas.mosaic_gpu import lowering
 import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import core as mgpu_core
 from jax.experimental.mosaic.gpu import lowering_inputs as mgpu_lowering_inputs
-from jax.experimental.mosaic.gpu import utils as mgpu_utils
 import numpy as np
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Request:
   """A kernel's lowering as it is asked for: what the lowering is given, and
-  what it reads of the process (``inputs``, held fixed while it lowers). Its
-  ``params`` hold no caller metadata, which the kernel's call carries and no
-  lowering reads (``CompilerParams.metadata``)."""
+  what it reads of the process (``inputs``, held fixed while it lowers)."""
 
   name: str
   jaxpr: jax_core.Jaxpr
@@ -60,6 +57,9 @@ class Request:
   gpu_mesh: gpu_core.Mesh
   jax_mesh: Any
   inputs: mgpu_lowering_inputs.LoweringInputs
+  # Whether the kernel is serialized for forward compatibility (the module's
+  # export mode): an artifact made in one mode is not the other's.
+  forward_compatible: bool
 
 
 class Provider(Protocol):
@@ -158,25 +158,6 @@ def deserialized(artifact: bytes) -> lowering.LoweringResult:
     raise ValueError(f"an artifact's header lacks a field: {e}") from e
 
 
-_UNREADABLE = (ValueError, RuntimeError, IndexError)
-
-
-def _inputs(jax_mesh: Any) -> mgpu_lowering_inputs.LoweringInputs | None:
-  """What a lowering reads of the process, read once; None where one cannot be
-  read, so the lowering reads the process itself."""
-  try:
-    return mgpu_lowering_inputs.LoweringInputs(
-        arch=mgpu_utils._infer_arch(),
-        max_smem_bytes=int(mgpu_core._max_smem_bytes()),
-        single_process_multi_device_topology=bool(
-            mgpu_core.is_single_process_multi_device_topology()),
-        nvshmem_available=bool(mgpu_core.is_nvshmem_available()),
-        mesh=jax_mesh,
-        known_multihost_mesh=bool(mgpu_core._is_known_multihost_mesh(jax_mesh)),
-        smem_size_bound=mgpu_core._SMEM_SIZE_BOUND,
-    )
-  except _UNREADABLE:
-    return None
 
 
 def _provided(params: gpu_core.CompilerParams, context: ir.Context) -> bool:
@@ -206,7 +187,7 @@ def lower_unpipelined_jaxpr_to_module(
   context = ctx.module_context.context
   inputs = None
   if provider is not None and _provided(params, context):
-    inputs = _inputs(jax_mesh)
+    inputs = lowering.lowering_inputs(jax_mesh)
   if provider is None or inputs is None:
     return lowering.lower_unpipelined_jaxpr_to_module(
         gpu_mesh, jax_mesh, jaxpr, in_shapes, out_shapes, params,
@@ -215,24 +196,30 @@ def lower_unpipelined_jaxpr_to_module(
   request = Request(
       name=jaxpr.debug_info.func_name, jaxpr=jaxpr, in_shapes=tuple(in_shapes),
       out_shapes=tuple(out_shapes),
-      params=dataclasses.replace(params, metadata=b""), gpu_mesh=gpu_mesh,
+      params=params, gpu_mesh=gpu_mesh,
       jax_mesh=jax_mesh, inputs=inputs,
+      forward_compatible=ctx.is_forward_compat(),
   )
   if (artifact := provider.lookup(request)) is not None:
     try:
-      return deserialized(artifact)
+      found = deserialized(artifact)
     except ValueError:
-      pass  # Lowered afresh, and the provider handed the lowering made.
+      found = None  # Lowered afresh, and the provider handed the lowering made.
+    # An artifact serialized in the other mode answers no request of this one.
+    if (found is not None and found.serialized is not None
+        and found.serialized.forward_compatible == request.forward_compatible):
+      return found
   # Lowered with what it reads held fixed and no source location, so the
   # artifact stands for another process's call of it: the serialized kernel is
   # made once, for this call and the artifact alike.
-  with mgpu_lowering_inputs.using(inputs), ir.Location.unknown(context):
+  with context:
     result = lowering.lower_unpipelined_jaxpr_to_module(
         gpu_mesh, jax_mesh, jaxpr, in_shapes, out_shapes, params,
-        outer_traceback=None,
+        inputs=inputs,
     )
   assert result.module is not None
-  kernel = mgpu_core.serialized_kernel(result.module, ctx.is_forward_compat())
+  kernel = mgpu_core.serialized_kernel(result.module,
+                                      request.forward_compatible)
   result = dataclasses.replace(result, serialized=kernel)
   provider.store(request, serialized(result))
   return result

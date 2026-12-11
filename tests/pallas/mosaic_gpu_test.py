@@ -1085,10 +1085,10 @@ class WarpgroupLoweringRulesTest(jtu.JaxTestCase):
         lowering_semantics=mgpu.LoweringSemantics.Warpgroup,
     )
     bool_aval = jax_core.ShapedArray((128, 64), jnp.bool_)
-    partial_res = mgpu_lowering._reduce_or_resource_estimator(
+    partial_res = mgpu_lowering._reduce_pred_resource_estimator(
         est_ctx, bool_aval, axes=(0,)
     )
-    whole_res = mgpu_lowering._reduce_or_resource_estimator(
+    whole_res = mgpu_lowering._reduce_pred_resource_estimator(
         est_ctx, bool_aval, axes=(0, 1)
     )
     self.assertEqual(partial_res.smem_scratch_bytes, 2048)

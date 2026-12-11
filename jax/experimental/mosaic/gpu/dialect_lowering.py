@@ -917,9 +917,6 @@ def _vector_multi_dim_reduction_op_lowering_rule(
         f" {acc_layout}"
     )
 
-  if len(op.reduction_dims) != 1:
-    raise NotImplementedError("Only 1 reduction dimension is supported.")
-
   op_kind = _combining_kind(op.kind)
   is_signed = _is_reduction_signed(op_kind)
   src = _fragmented_array_from_ir(op.source, in_layout, is_signed)
@@ -928,9 +925,11 @@ def _vector_multi_dim_reduction_op_lowering_rule(
   if not isinstance(src.layout, fa.TiledLayout):
     raise NotImplementedError(f"Unsupported layout: {src.layout}")
   num_untiled_dims = len(src.shape) - len(src.layout.base_tile_shape)
-  tiling_dim = op.reduction_dims[0] - num_untiled_dims
-  if tiling_dim >= 0 and any(
-      src.layout.tiling.tile_dimension(tiling_dim)[d]
+  tiled_dims = [d - num_untiled_dims for d in op.reduction_dims
+                if d >= num_untiled_dims]
+  if any(
+      src.layout.tiling.tile_dimension(tiled_dim)[d]
+      for tiled_dim in tiled_dims
       for d in src.layout.partitioned_warp_dims
   ):
     # cross-warp reductions require scratch space.
@@ -946,7 +945,7 @@ def _vector_multi_dim_reduction_op_lowering_rule(
   acc_ilp = None if acc_ilp_attr is None else ir.IntegerAttr(acc_ilp_attr).value
   reduce_src = functools.partial(
       src.reduce,
-      axis=op.reduction_dims[0],
+      axis=tuple(op.reduction_dims),
       scratch=scratch,
       acc_ilp=acc_ilp,
   )
@@ -959,6 +958,10 @@ def _vector_multi_dim_reduction_op_lowering_rule(
       result = reduce_src("max").max(acc)
     case vector.CombiningKind.MINUI | vector.CombiningKind.MINSI | vector.CombiningKind.MINIMUMF:
       result = reduce_src("min").min(acc)
+    case vector.CombiningKind.OR:
+      result = reduce_src("or") | acc
+    case vector.CombiningKind.AND:
+      result = reduce_src("and") & acc
     case _:
       raise NotImplementedError(f"Unsupported reduction kind: {op.kind}")
   assert result.layout == layouts_lib.from_layout_attr(out_layout)

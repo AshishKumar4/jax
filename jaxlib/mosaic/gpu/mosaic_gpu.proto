@@ -24,10 +24,7 @@ message MosaicGpuKernelProto {
   bool uses_pdl = 17;
   // The fields Dew's fork adds take numbers from 100 up, which upstream's own
   // numbering, from 1 up, leaves unused.
-  // What the kernel's caller stated of its launch (an identity, a resource
-  // decision), opaque to Mosaic: the custom call's `metadata` attribute, kept
-  // with the compiled call so a reader of a serialized executable finds it.
-  bytes caller_metadata = 101;
+  reserved 101;
   // What ptxas noted of a loss of performance in the kernel's assembly, in its
   // order: a warpgroup MMA serialized (C7510 to C7515), a register move it
   // ignores (C7507). Read once from ptxas's report as it assembled the kernel,

@@ -547,7 +547,8 @@ def _reduce_resource_estimator(
 
 
 @_register_resource_estimator(lax.reduce_or_p)
-def _reduce_or_resource_estimator(
+@_register_resource_estimator(lax.reduce_and_p)
+def _reduce_pred_resource_estimator(
     ctx: ResourceEstimatorContext, x_aval: jax_core.ShapedArray, *, axes,
     **kwargs
 ) -> Resources:
@@ -847,6 +848,29 @@ class LoweringError(Exception):
   pass
 
 
+def lowering_inputs(
+    jax_mesh: mesh_lib.Mesh | None,
+) -> mgpu_lowering_inputs.LoweringInputs | None:
+  """What this lowering reads of the process, typed and read once: its GPU's
+  architecture and shared memory, the device topology, NVSHMEM and the mesh's
+  hosts; None where they cannot be read, as on a host with no GPU for a target
+  it does not state."""
+  try:
+    return mgpu_lowering_inputs.LoweringInputs(
+        arch=mgpu_utils._infer_arch(),
+        max_smem_bytes=int(mgpu_core._max_smem_bytes()),
+        single_process_multi_device_topology=bool(
+            mgpu_core.is_single_process_multi_device_topology()),
+        nvshmem_available=bool(mgpu_core.is_nvshmem_available()),
+        mesh=jax_mesh,
+        known_multihost_mesh=bool(
+            mgpu_core._is_known_multihost_mesh(jax_mesh)),
+        smem_size_bound=mgpu_core._SMEM_SIZE_BOUND,
+    )
+  except (ValueError, RuntimeError, IndexError):
+    return None
+
+
 def lower_unpipelined_jaxpr_to_module(
     gpu_mesh: gpu_core.Mesh,
     jax_mesh: mesh_lib.Mesh | None,
@@ -856,6 +880,7 @@ def lower_unpipelined_jaxpr_to_module(
     params: gpu_core.CompilerParams,
     *,
     outer_traceback: xc.Traceback | None = None,
+    inputs: mgpu_lowering_inputs.LoweringInputs | None = None,
 ) -> LoweringResult:
   """Lowers a jaxpr that operates directly on GMEM refs, without pipelining.
 
@@ -863,7 +888,14 @@ def lower_unpipelined_jaxpr_to_module(
   the GMEM refs for all inputs and outputs directly, without any block-level
   pipelining. This is used by ``mpmd_map``, whose kernels perform their own
   memory transfers.
+
+  With ``inputs`` (`lowering_inputs`), the lowering reads them in place of
+  the process, with no source locations: one a cache keys by them.
   """
+  if inputs is not None:
+    with mgpu_lowering_inputs.using(inputs), ir.Location.unknown():
+      return lower_unpipelined_jaxpr_to_module(
+          gpu_mesh, jax_mesh, jaxpr, in_shapes, out_shapes, params)
   assert len(jaxpr.outvars) == 0
   if params.dimension_semantics is not None:
     raise NotImplementedError(
@@ -3730,14 +3762,14 @@ register_lowering_rule(lax.reduce_prod_p, mgpu.LoweringSemantics.Lane)(
 )
 
 
-def _check_reduce_pred(op: str, x_aval, axes) -> None:
-  """A predicate reduction lowers for a boolean array reduced whole: the
-  scalar `pl.when` takes (`jnp.any`, `jnp.all`)."""
+def _check_reduce_pred(op: str, x_aval, axes, *, whole: bool = True) -> None:
+  """A predicate reduction lowers for a boolean array, reduced whole (the
+  scalar `pl.when` takes: `jnp.any`, `jnp.all`) where `whole` says."""
   if x_aval.dtype != jnp.bool_:
     raise NotImplementedError(
         f"reduce_{op} lowers for booleans alone, not {x_aval.dtype}"
     )
-  if set(axes) != set(range(x_aval.ndim)):
+  if whole and set(axes) != set(range(x_aval.ndim)):
     raise NotImplementedError(
         f"reduce_{op} lowers over every axis alone, not {tuple(axes)} of"
         f" {x_aval.ndim}"
@@ -3896,41 +3928,26 @@ def _reduce_prod_lowering_rule_wg(
   )
 
 
-@register_lowering_rule(lax.reduce_or_p, mgpu.LoweringSemantics.Warpgroup)
-def _reduce_or_lowering_rule_wg(ctx: LoweringRuleContext, x, *, axes):
+def _reduce_pred_lowering_rule_wg(
+    op: Literal["or", "and"], ctx: LoweringRuleContext, x, *, axes
+):
+  """A predicate reduction over every axis or some, by the vector dialect's
+  OR or AND, which the dialect's reduction lowers as any other kind."""
   [x_aval] = ctx.avals_in
-  if x_aval.dtype != jnp.bool_:
-    raise NotImplementedError(
-        f"reduce_or lowers for booleans alone, not {x_aval.dtype}"
-    )
+  _check_reduce_pred(op, x_aval, axes, whole=False)
   if not axes:  # A scalar's: itself.
     return _ensure_ir_value(x, x_aval.dtype)
-  if set(axes) == set(range(x_aval.ndim)):
-    return _reduce_lowering_rule_wg(
-        ctx, vector_dialect.CombiningKind.OR, 0, x, axes
-    )
-  def _reduce_axes(v):
-    acc = v.astype(jnp.int32)
-    for axis in sorted(axes, reverse=True):
-      acc = lax.reduce_max(acc, (axis,))
-    return acc != 0
+  kind, identity = ((vector_dialect.CombiningKind.OR, 0) if op == "or"
+                    else (vector_dialect.CombiningKind.AND, 1))
+  return _reduce_lowering_rule_wg(ctx, kind, identity, x, axes)
 
-  ir_x = _ensure_ir_value(x, x_aval.dtype)
-  closed = jax.make_jaxpr(_reduce_axes)(x_aval)
-  (out,) = lower_jaxpr_to_mosaic_gpu(
-      ctx.module_ctx, ctx.launch_ctx, closed.jaxpr, (ir_x,), closed.consts
-  )
-  return out
 
-@register_lowering_rule(lax.reduce_and_p, mgpu.LoweringSemantics.Warpgroup)
-def _reduce_and_lowering_rule_wg(ctx: LoweringRuleContext, x, *, axes):
-  [x_aval] = ctx.avals_in
-  _check_reduce_pred("and", x_aval, axes)
-  if not axes:  # A scalar's: itself.
-    return x
-  return _reduce_lowering_rule_wg(
-      ctx, vector_dialect.CombiningKind.AND, 1, x, axes
-  )
+register_lowering_rule(lax.reduce_or_p, mgpu.LoweringSemantics.Warpgroup)(
+    functools.partial(_reduce_pred_lowering_rule_wg, "or")
+)
+register_lowering_rule(lax.reduce_and_p, mgpu.LoweringSemantics.Warpgroup)(
+    functools.partial(_reduce_pred_lowering_rule_wg, "and")
+)
 
 
 def _block_id(ctx: LoweringRuleContext, dim: gpu_dialect.Dimension) -> ir.Value:

@@ -11,49 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A compiled Mosaic GPU kernel's record read through its own schema (the CUDA plugin's
-`mosaic.gpu.MosaicGpuKernelProto`, jax._src.mosaic_gpu_protos): what a serialized executable keeps of each
-kernel (its binary, its function's name, the dynamic shared memory its launch asks for, its cluster, its
-caller's metadata)."""
+"""A compiled Mosaic GPU kernel's record (`mosaic.gpu.MosaicGpuKernelProto`), read by
+the Mosaic GPU extension through the schema it is built with: what a serialized
+executable keeps of each kernel (its binary, its function's name, the dynamic
+shared memory its launch asks for, its cluster, what its assembler reported)."""
 
 from __future__ import annotations
 
-import functools
 from typing import Any
 
 
-@functools.cache
-def kernel_record_class() -> Any:
-  """The class of a Mosaic GPU kernel's record (`MosaicGpuKernelProto`), built
-  from the schema the CUDA plugin is built from: what `kernel_record` returns,
-  and what a writer of one (a test's) constructs."""
-  from google.protobuf import descriptor_pb2
-  from google.protobuf import descriptor_pool
-  from google.protobuf import message_factory
-  from jax._src import mosaic_gpu_protos
+def kernel_record(serialized: bytes) -> dict[str, Any] | None:
+  """`serialized` read as a Mosaic GPU kernel's record: its compiler facts by
+  name (kernel_name, gpu_binary, smem_bytes, cluster_size, spilled_bytes,
+  assembler_notes as (code, message) pairs); None where it is no such record
+  (it does not parse as one, holds a field the schema does not name, or names
+  no kernel)."""
+  from jax._src.lib import mosaic_gpu
 
-  pool = descriptor_pool.DescriptorPool()
-  for file in descriptor_pb2.FileDescriptorSet.FromString(
-      mosaic_gpu_protos.FILE_DESCRIPTOR_SET
-  ).file:
-    pool.Add(file)
-  return message_factory.GetMessageClass(
-      pool.FindMessageTypeByName("mosaic.gpu.MosaicGpuKernelProto")
-  )
-
-
-def kernel_record(serialized: bytes) -> Any | None:
-  """`serialized` read as a Mosaic GPU kernel's record (a `MosaicGpuKernelProto`), None where it is no
-  such record: it does not parse as one, or holds a field the schema does not name, or names no kernel
-  (no binary, no function)."""
-  from google.protobuf.message import DecodeError
-  from google.protobuf.unknown_fields import UnknownFieldSet
-
-  record = kernel_record_class()()
-  try:
-    record.ParseFromString(serialized)
-  except DecodeError:
-    return None
-  if len(UnknownFieldSet(record)) or not record.gpu_binary or not record.kernel_name:
-    return None
-  return record
+  return mosaic_gpu._mosaic_gpu_ext.kernel_record(serialized)

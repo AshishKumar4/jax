@@ -92,12 +92,18 @@ absl::StatusOr<std::string> RunCUDATool(const char* tool,
                                         const std::vector<const char*>& args,
                                         bool stderr_to_stdout = true) {
   CHECK(!args.empty() && args.back() == nullptr);
+  // The selected toolkit's tool, where it holds one; else the tool on PATH
+  // (a pip toolkit may hold ptxas and no nvdisasm, a system install both).
   const char* cuda_path_ptr = mosaic::gpu::GetCUDARoot();
-  if (!cuda_path_ptr)
-    return absl::InternalError("Failed to get the CUDA toolkit path");
-  std::string tool_path(cuda_path_ptr);
-  tool_path += "/bin/";
-  tool_path += tool;
+  std::string tool_path;
+  if (cuda_path_ptr != nullptr && cuda_path_ptr[0] != '\0') {
+    tool_path = absl::StrCat(cuda_path_ptr, "/bin/", tool);
+  }
+  const bool on_path =
+      tool_path.empty() || access(tool_path.c_str(), X_OK) != 0;
+  if (on_path) {
+    tool_path = tool;
+  }
   int stdout_pipe[2] = {-1, -1};
   pid_t child_pid;
   posix_spawn_file_actions_t file_actions;
@@ -129,7 +135,8 @@ absl::StatusOr<std::string> RunCUDATool(const char* tool,
   // execv is guaranteed by POSIX to not modify the args (other than
   // replacing the whole process image), so the const_cast is valid.
   if (int status =
-          posix_spawn(&child_pid, tool_path.c_str(), &file_actions, nullptr,
+          (on_path ? posix_spawnp : posix_spawn)(
+              &child_pid, tool_path.c_str(), &file_actions, nullptr,
                       const_cast<char* const*>(args.data()), environ)) {
     return absl::InternalError(
         absl::StrCat("Process spawn failed: ", strerror(status)));

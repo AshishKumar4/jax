@@ -60,22 +60,30 @@ class CudaPathTest(absltest.TestCase):
     # CUDA 13's nvdisasm wheel alone lays out nvidia/cu13 with no ptxas, beside CUDA 12's nvcc wheel.
     self.installed('cu13', ptxas=False, init=False)
     nvcc = self.installed('cuda_nvcc', ptxas=True, init=True)
-    self.assertEqual(lib._cuda_path(), str(nvcc))
+    self.assertEqual(lib.cuda_toolkit(), str(nvcc))
 
   def test_a_cu13_toolkit_with_ptxas_is_the_root(self):
     cu13 = self.installed('cu13', ptxas=True, init=False)
     self.installed('cuda_nvcc', ptxas=True, init=True)
-    self.assertEqual(lib._cuda_path(), str(cu13))
+    self.assertEqual(lib.cuda_toolkit(), str(cu13))
 
-  def test_cuda12_plugin_uses_its_assembler_when_both_toolkits_are_installed(self):
-    (self.root / 'jax_cuda12_plugin').mkdir()
-    self.installed('cu13', ptxas=True, init=False)
+  def test_a_cuda_plugin_takes_its_own_cudas_assembler(self):
+    # Both toolkits installed: the CUDA 12 plugin's is nvcc's, CUDA 13's cu13's,
+    # and selecting one points Mosaic GPU's native helpers at it.
+    cu13 = self.installed('cu13', ptxas=True, init=False)
     nvcc = self.installed('cuda_nvcc', ptxas=True, init=True)
-    self.assertEqual(lib._cuda_path(), str(nvcc))
+    self.assertEqual(lib.cuda_toolkit(12), str(nvcc))
+    self.assertEqual(lib.cuda_toolkit(13), str(cu13))
+    self.enter_context(absltest.mock.patch.object(lib, 'cuda_path', None))
+    self.enter_context(
+        absltest.mock.patch.object(lib, '_stated_mosaic_root', None))
+    lib.select_cuda_toolkit(12)
+    self.assertEqual(lib.cuda_path, str(nvcc))
+    self.assertEqual(os.environ['MOSAIC_GPU_CUDA_ROOT'], str(nvcc))
 
   def test_no_toolkit_with_ptxas_is_no_root(self):
     self.installed('cu13', ptxas=False, init=False)
-    self.assertIsNone(lib._cuda_path())
+    self.assertIsNone(lib.cuda_toolkit())
 
 
 if __name__ == '__main__':
