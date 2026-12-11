@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "nanobind/nanobind.h"
+#include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/tuple.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/absl_status_casters.h"
@@ -35,6 +36,27 @@ namespace jax::cuda {
 namespace {
 
 namespace nb = nanobind;
+
+// The compilation provider that assembles a kernel's PTX, or a Python
+// RuntimeError where none is found: its status as its message, and any
+// exception its construction raises as one of this module's own. An exception
+// of another C++ runtime, which nanobind cannot translate, reached Python as
+// a SystemError with nothing of its cause on a CPU host whose CUDA plugin had
+// no ptxas beside it (0.12.2.post4, Dew row 14649).
+auto* AssemblerOrThrow() {
+  decltype(mosaic::gpu::GetAssemblyToBinaryCompilationProvider()) provider;
+  try {
+    provider = mosaic::gpu::GetAssemblyToBinaryCompilationProvider();
+  } catch (const std::exception& e) {
+    throw std::runtime_error(
+        absl::StrCat("Mosaic GPU found no PTX assembler: ", e.what()));
+  } catch (...) {
+    throw std::runtime_error(
+        "Mosaic GPU found no PTX assembler: its lookup raised an exception "
+        "this module cannot name");
+  }
+  return jax::ValueOrThrow(std::move(provider));
+}
 
 #define THROW(...)                                                 \
   do {                                                             \
@@ -440,12 +462,14 @@ NB_MODULE(_mosaic_gpu_ext, m) {
       },
       nb::arg("finalize") = true);
   m.def(
+      "_get_assembler",
+      []() -> std::string { return AssemblerOrThrow()->name(); },
+      "Returns the compilation provider that assembles a kernel's PTX, as it "
+      "names itself: a subprocess provider names the `ptxas` it runs.");
+  m.def(
       "_get_ptxas_isa_version",
       []() -> int {
-        return jax::ValueOrThrow(
-            jax::ValueOrThrow(
-                mosaic::gpu::GetAssemblyToBinaryCompilationProvider())
-                ->GetLatestPtxIsaVersion());
+        return jax::ValueOrThrow(AssemblerOrThrow()->GetLatestPtxIsaVersion());
       },
       "Returns the latest PTX ISA version supported by `ptxas`.\n\n"
       "NOTE: This PTX ISA version may not be supported by the LLVM compiler. "
