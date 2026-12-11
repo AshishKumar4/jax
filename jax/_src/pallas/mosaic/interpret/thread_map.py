@@ -12,20 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import collections
 from concurrent import futures
-import dataclasses
 import functools
-import hashlib
-import itertools
-import threading
-from typing import Any
-import weakref
 
 import jax
+from jax._src import cache_key
 from jax._src import callback
 from jax._src import core
-from jax._src import source_info_util
+from jax._src import util
 import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
@@ -56,189 +50,65 @@ def _run(jaxpr, consts, *args):
   jax_core.eval_jaxpr(jaxpr, consts, *args)
 
 
-# The executables compiled for thread maps' bodies, by what decides one (`_key`),
-# most recently used last, the oldest dropped past `_COMPILED_HELD`; and each key
-# being compiled, whose executable the maps that ask for it meanwhile wait for:
-# maps running at once (a sharded caller's, those nested in one map's threads)
-# compile a body once.
-_COMPILED: collections.OrderedDict[tuple, Any] = collections.OrderedDict()
-_COMPILED_HELD = 256
-_COMPILING: dict[tuple, futures.Future] = {}
-_compiled_lock = threading.Lock()
-
-
-class _Identity:
-  """A value keyed by its identity (one no key states by its contents: mutable,
-  or unhashable), held so its identity is not reused while a key holds it."""
+class _Unkeyed:
+  """A value a cached call reads that its key leaves out: every one equal."""
   __slots__ = ["value"]
 
   def __init__(self, value):
     self.value = value
 
   def __eq__(self, other):
-    return isinstance(other, _Identity) and other.value is self.value
+    return isinstance(other, _Unkeyed)
 
   def __hash__(self):
-    return id(self.value)
+    return 0
 
 
-def _structure(jaxpr: core.Jaxpr, *, consts: bool) -> tuple:
-  """`jaxpr` as a key equal for two jaxprs that compute alike: its binders'
-  types, its equations' primitives, operands by position, parameters (`_value`),
-  contexts and effects, its outputs, and, where `consts`, its constants' values
-  (a nested jaxpr's, which it computes with; a body's own are its executable's
-  arguments). Its source locations and debug names are none of it."""
-  numbered: dict[Any, int] = {}
-
-  def bound(variables) -> tuple:
-    for variable in variables:
-      numbered[variable] = len(numbered)
-    return tuple(_value(variable.aval) for variable in variables)
-
-  def read(atom):
-    if isinstance(atom, core.Literal):
-      return ("literal", _value(atom.val), _value(atom.aval))
-    return numbered[atom]
-
-  binders = (bound(jaxpr.constvars), bound(jaxpr.invars))
-  equations = tuple(
-      (eqn.primitive, tuple(read(atom) for atom in eqn.invars),
-       tuple(sorted((name, _value(param))
-                    for name, param in eqn.params.items())),
-       eqn.ctx, frozenset(eqn.effects), bound(eqn.outvars))
-      for eqn in jaxpr.eqns)
-  values = tuple(_value(const) for const in jaxpr.consts) if consts else ()
-  return ("jaxpr", binders, values, equations,
-          tuple(read(atom) for atom in jaxpr.outvars), frozenset(jaxpr.effects))
+@util.cache(max_size=256, trace_context_in_key=False)
+def _executable(identity: bytes, types: tuple, callbacks: tuple,
+                lowered: _Unkeyed):
+  """The executable of a thread map body of the compiler's structural
+  `identity` (its module's location-free digest) for arguments of `types`,
+  calling the host `callbacks` its module refers to by position (the
+  interpreter's, each closing over its kernel's state, which its text does
+  not name), compiled once a key: maps running at once (a sharded caller's,
+  those nested in one map's threads) wait for one compile (the cache's single
+  flight). A kernel's forward, tangent and transpose traces each make a new
+  jaxpr of one structure, compiled once (a recurrence test's 76 bodies were 44
+  texts)."""
+  del identity, types, callbacks
+  return lowered.value.compile()
 
 
-def _value(value):
-  """A parameter's key: a jaxpr's structure with its constants, an array's
-  bytes, a partial function's function and arguments, a frozen dataclass's
-  fields (a host callback's function and argument tree), a source location as
-  the place it names (it reports errors alone), a tuple's elements, a number
-  by its type and bits (True, 1 and 1.0, -0.0 and 0.0, two NaNs' payloads,
-  each equal as values, keyed apart), any other hashable immutable value
-  itself (its own equality), else its identity
-  (a list or a tracer among them)."""
-  if isinstance(value, core.Jaxpr):
-    return _structure(value, consts=True)
-  if isinstance(value, core.Tracer):
-    return _Identity(value)
-  if isinstance(value, (np.ndarray, np.generic, jax.Array)):
-    array = np.asarray(value)
-    return ("array", array.shape, str(array.dtype),
-            hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest())
-  if isinstance(value, functools.partial):
-    return ("partial", _value(value.func),
-            tuple(_value(argument) for argument in value.args),
-            tuple(sorted((name, _value(argument))
-                         for name, argument in value.keywords.items())))
-  params = getattr(type(value), "__dataclass_params__", None)
-  if params is not None and params.frozen and not isinstance(value, type):
-    return ("dataclass", type(value),
-            tuple(_value(getattr(value, field.name))
-                  for field in dataclasses.fields(value)))
-  if isinstance(value, source_info_util.SourceInfo):
-    return ("source", source_info_util.summarize(value))
-  if isinstance(value, tuple):
-    return ("tuple", tuple(_value(element) for element in value))
-  if isinstance(value, float):
-    return ("float", np.float64(value).tobytes())
-  if isinstance(value, complex):
-    return ("complex", np.complex128(value).tobytes())
-  if isinstance(value, (bool, int)):
-    return (type(value).__name__, value)
-  if isinstance(value, (list, dict, set)):
-    return _Identity(value)
-  try:
-    hash(value)
-  except TypeError:
-    return _Identity(value)
-  return value
-
-
-# Each body structure's id (`_structure`), the oldest dropped past
-# `_STRUCTURES_HELD`; ids are never reused, so a dropped one only compiles again.
-_STRUCTURES: collections.OrderedDict[tuple, int] = collections.OrderedDict()
-_STRUCTURES_HELD = 1024
-# Each body jaxpr object's structure id, found once an object: a kernel's thread
-# map runs its body once a block, and walking its structure each time cost an
-# interpreted kernel's test three to four times its run.
-_BODIES: weakref.WeakKeyDictionary[core.Jaxpr, int] = (
-    weakref.WeakKeyDictionary())
-
-
-def _body(jaxpr) -> int:
-  """`jaxpr`'s structure id, equal for two jaxprs of one structure."""
-  with _compiled_lock:
-    found = _BODIES.get(jaxpr)
-  if found is not None:
-    return found
-  structure = _structure(jaxpr, consts=False)
-  with _compiled_lock:
-    found = _STRUCTURES.get(structure)
-    if found is None:
-      found = _STRUCTURES[structure] = next(_ids)
-      if len(_STRUCTURES) > _STRUCTURES_HELD:
-        _STRUCTURES.popitem(last=False)
-    else:
-      _STRUCTURES.move_to_end(structure)
-    _BODIES[jaxpr] = found
-  return found
-
-
-_ids = itertools.count()
-
-
-def _key(jaxpr, args) -> tuple:
-  """What decides a thread map body's executable: its jaxpr's structure
-  (`_body`) and its arguments' (its constants', its thread ID's and its
-  inputs') types and devices. A kernel's forward, tangent and transpose traces
-  each make a new jaxpr of one structure; keyed by the jaxpr object, each
-  compiled again (a recurrence test's 76 bodies were 44 texts)."""
-  types = tuple((np.shape(leaf), str(leaf.dtype), frozenset(leaf.devices()))
-                for leaf in args)
-  return _body(jaxpr), types
+@util.weakref_lru_cache
+def _body(jaxpr: core.Jaxpr, tree, types: tuple):
+  """`jaxpr`'s executable for arguments of `types`, lowered once a jaxpr object
+  (a kernel's thread map runs its body once a block)."""
+  # Every argument kept, so a role body's compiled signature is its jaxpr's:
+  # with its unused arguments pruned, a Blackwell causal forward's role thread
+  # under Mosaic GPU's interpreter met XLA's verifier with a parameter tuple a
+  # leaf short of its shardings (9 leaves against 10, hlo_sharding.cc:819).
+  # Which pass drops the leaf is not established; keeping the arguments
+  # avoids it, at the cost of passing buffers the body does not read.
+  consts, args = jax.tree.unflatten(tree, [
+      jax.ShapeDtypeStruct(
+          shape, dtype,
+          sharding=jax.sharding.make_single_device_sharding(device))
+      for shape, dtype, device in types])
+  lowered = jax.jit(_run, static_argnums=(0,), keep_unused=True).trace(
+      jaxpr, consts, *args).lower()
+  identity = cache_key.ComputationDigests(
+      lowered.compiler_ir("stablehlo"), True).shared
+  callbacks = tuple(lowered._lowering.compile_args.get("host_callbacks", ()))
+  return _executable(identity, types, callbacks, _Unkeyed(lowered))
 
 
 def _compiled(jaxpr, consts, args):
-  """`jaxpr`'s executable for `consts` and `args`, compiled once a key."""
-  key = _key(jaxpr, jax.tree.leaves((consts, args)))
-  with _compiled_lock:
-    executable = _COMPILED.get(key)
-    if executable is not None:
-      _COMPILED.move_to_end(key)
-      return executable
-    compiling = _COMPILING.get(key)
-    if compiling is None:
-      compiling = _COMPILING[key] = futures.Future()
-      compiles = True
-    else:
-      compiles = False
-  if not compiles:
-    return compiling.result()
-  try:
-    # Every argument kept, so a role body's compiled signature is its jaxpr's:
-    # with its unused arguments pruned, a Blackwell causal forward's role thread
-    # under Mosaic GPU's interpreter met XLA's verifier with a parameter tuple a
-    # leaf short of its shardings (9 leaves against 10, hlo_sharding.cc:819).
-    # Which pass drops the leaf is not established; keeping the arguments
-    # avoids it, at the cost of passing buffers the body does not read.
-    executable = jax.jit(_run, static_argnums=(0,), keep_unused=True).trace(
-        jaxpr, consts, *args).lower().compile()
-  except BaseException as e:
-    with _compiled_lock:
-      del _COMPILING[key]
-    compiling.set_exception(e)
-    raise
-  with _compiled_lock:
-    _COMPILED[key] = executable
-    if len(_COMPILED) > _COMPILED_HELD:
-      _COMPILED.popitem(last=False)
-    del _COMPILING[key]
-  compiling.set_result(executable)
-  return executable
+  """`jaxpr`'s executable for `consts` and `args`."""
+  leaves, tree = jax.tree.flatten((consts, list(args)))
+  return _body(jaxpr, tree, tuple(
+      (np.shape(leaf), np.dtype(leaf.dtype), next(iter(leaf.devices())))
+      for leaf in leaves))
 
 
 def _thread_map_callback(jaxpr, token, device_id, num_threads, consts, invals,

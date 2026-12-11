@@ -227,17 +227,18 @@ class InterpretThreadMapCompileTest(jtu.JaxTestCase):
     self.assertEqual(barrier.n_waiting, 0)
     self.assertLen(compiles, 2, compiles)
 
-  def test_a_body_run_again_is_keyed_without_walking_it_again(self):
-    # An interpreted kernel's thread map runs its body once a block: the body's
-    # structure is walked once a jaxpr object, not once a run.
+  def test_a_body_run_again_is_keyed_without_lowering_it_again(self):
+    # An interpreted kernel's thread map runs its body once a block: the body
+    # is lowered and keyed once a jaxpr object, not once a run.
     from jax._src.pallas.mosaic.interpret import thread_map as thread_map_lib
 
-    walked = []
-    structure = thread_map_lib._structure
+    lowered = []
+    executable = thread_map_lib._executable
 
-    def counted(jaxpr, **kwargs):
-      walked.append(jaxpr)
-      return structure(jaxpr, **kwargs)
+    def counted(identity, types, callbacks, body):
+      # Each lowering of a body asks for its executable once.
+      lowered.append(identity)
+      return executable(identity, types, callbacks, body)
 
     def f(thread, token, x):
       del token
@@ -245,10 +246,10 @@ class InterpretThreadMapCompileTest(jtu.JaxTestCase):
 
     mapped = jax.jit(lambda x: thread_map(f, 4, jnp.int32(0), x))
     x = jnp.arange(5, dtype=jnp.float32)
-    with mock.patch.object(thread_map_lib, "_structure", counted):
+    with mock.patch.object(thread_map_lib, "_executable", counted):
       for _ in range(3):
         jax.block_until_ready(mapped(x))
-    self.assertLen(walked, 1)
+    self.assertLen(lowered, 1)
 
   def test_bodies_alike_but_for_their_callbacks_each_run_their_own(self):
     # Two closures of one factory print alike in a jaxpr; each body still

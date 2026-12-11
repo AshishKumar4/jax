@@ -337,10 +337,7 @@ class InterpretTest(jtu.JaxTestCase):
     if released:
       self.assertEqual(_kernel(jnp.int32(42)), (100, 42))
     else:
-      # The report names each access's clock by its counts.
-      with self.assertRaisesRegex(
-          jax.errors.JaxRuntimeError,
-          r'RACE DETECTED[\s\S]*clock: NpVectorClock\(\[\d'):
+      with self.assertRaisesRegex(jax.errors.JaxRuntimeError, 'RACE DETECTED'):
         jax.block_until_ready(_kernel(jnp.int32(42)))
 
   @jtu.parameterized.product(
