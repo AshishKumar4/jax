@@ -969,6 +969,64 @@ class CompilationCacheTest(CompilationCacheTestCase):
       elif process_id == 1:
         self.assertEqual(files_in_directory, 0)
 
+  def test_processes_requesting_programs_in_opposite_orders_agree_each(self):
+    # Two programs of one module name, one held in one process's cache alone
+    # and the other in both, which the two processes of a multi-process program
+    # request at once in opposite orders (each on threads, as a step's programs
+    # are compiled): each process states its vote on a program before it reads
+    # its peer's, in the program's own round, so both read the one both hold
+    # and both compile the other.
+    def step(x):
+      return x + 1
+    first = jit(step).lower(1.).compiler_ir()
+    def step(x):  # noqa: F811
+      return x * 2
+    second = jit(step).lower(1.).compiler_ir()
+    devices = xc.DeviceList(tuple(jax.local_devices()))
+    programs = {"first": compiler._program(first, devices),
+                "second": compiler._program(second, devices)}
+    self.assertNotEqual(programs["first"], programs["second"])
+
+    stated, changed = {}, threading.Condition()
+
+    class Client:  # one process's distributed client, over the one store
+
+      def key_value_set(self, key, value):
+        with changed:
+          stated[key] = value
+          changed.notify_all()
+
+      def blocking_key_value_get(self, key, timeout_ms):
+        with changed:
+          changed.wait_for(lambda: key in stated, timeout_ms / 1000)
+          return stated[key]
+
+      def key_value_delete(self, key):
+        with changed:
+          stated.pop(key, None)
+
+    holds = {0: {"first", "second"}, 1: {"second"}}
+    orders = {0: ("first", "second"), 1: ("second", "first")}
+    read = {}
+
+    def request(process_id, client, occurrences, name):
+      agreement = compiler._Agreement(
+          client, process_id, (0, 1), programs[name], occurrences)
+      read[process_id, name] = agreement.holding(
+          "jit_step", "read", f"jit_step-{name}", name in holds[process_id])
+
+    threads = []
+    for process_id in (0, 1):
+      client, occurrences = Client(), compiler._Occurrences()
+      for name in orders[process_id]:
+        threads.append(threading.Thread(
+            target=request, args=(process_id, client, occurrences, name)))
+        threads[-1].start()
+    for thread in threads:
+      thread.join()
+    self.assertEqual(read, {(0, "first"): False, (1, "first"): False,
+                            (0, "second"): True, (1, "second"): True})
+
   def test_backend_serialization_deserialization(self):
     backend = xla_bridge.get_backend()
     executable = (

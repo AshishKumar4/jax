@@ -16,17 +16,21 @@
 
 from __future__ import annotations
 
+import collections
 from collections.abc import Callable
 from collections.abc import Sequence
 import copy
+import dataclasses
 import enum
 from functools import partial
+import hashlib
 import logging
 import threading
 import time
 from typing import Any
 import warnings
 
+from jax._src import cache_key as cache_key_lib
 from jax._src import compilation_cache
 from jax._src import config as config
 from jax._src import distributed
@@ -493,7 +497,7 @@ def compile_or_get_cached(
   # Every process of a multi-process program reads it from its cache, or every
   # one compiles it: one reading it while its peers compile would leave them
   # waiting inside a compile it never enters.
-  agreeing = _agreeing(is_multi_process)
+  agreeing = _agreeing(is_multi_process, computation, executable_devices)
 
   # cache_key: may be None if compilation caching is disabled
   cache_key, compile_options = _resolve_compilation_strategy(
@@ -524,10 +528,9 @@ def compile_or_get_cached(
     cache_retrieval_time = time.monotonic() - cache_retrieval_start
 
   # A process with no key (its cache off, or its key's computation failed)
-  # states a miss: every process votes in every round.
-  if agreeing is not None and not _agreed_holding(
-      agreeing, executable_devices, module_name, "read", cache_key,
-      retrieved_executable is not None):
+  # states a miss: every process votes on every program it requests.
+  if agreeing is not None and not agreeing.holding(
+      module_name, "read", cache_key, retrieved_executable is not None):
     retrieved_executable = None
 
   if cache_key is None:
@@ -609,7 +612,7 @@ def _resolve_compilation_strategy(
     pgle_profiler: profiler.PGLEProfiler | None,
     is_multi_process: bool,
     module_name: str,
-    agreeing: lib._jax.DistributedRuntimeClient | None = None,
+    agreeing: _Agreement | None = None,
 ) -> tuple[str | None, xc.CompileOptions]:
   is_auto_pgle_used = (
       config.enable_pgle.value and config.pgle_profiling_runs.value > 0
@@ -648,8 +651,8 @@ def _resolve_compilation_strategy(
     optimized = (cache_key is not None and pgle_optimized_cache_key is not None
                  and _is_executable_in_cache(backend, pgle_optimized_cache_key))
     if agreeing is not None:
-      optimized = _agreed_holding(agreeing, devices, module_name, "pgle",
-                                  pgle_optimized_cache_key, optimized)
+      optimized = agreeing.holding(module_name, "pgle",
+                                   pgle_optimized_cache_key, optimized)
     if optimized:
       if config.compilation_cache_expect_pgle.value:
         logger.info(f"PGLE-optimized {module_name} loaded from compilation cache")
@@ -906,90 +909,113 @@ def _should_raise_persistent_cache_error(ex: Exception) -> bool:
   )
 
 
-def _agreeing(is_multi_process: bool) -> lib._jax.DistributedRuntimeClient | None:
-  """The distributed client a multi-process program's processes agree its
-  persistent-cache reads over (`jax_agree_cache_reads_between_hosts`), None
+def _agreeing(
+    is_multi_process: bool, computation: ir.Module, devices: xc.DeviceList,
+) -> _Agreement | None:
+  """How the processes of the multi-process program `computation` on `devices`
+  agree its persistent-cache reads (`jax_agree_cache_reads_between_hosts`), None
   where they agree none."""
   if (config.agree_cache_reads_between_hosts.value and is_multi_process
       and distributed.global_state.client is not None):
-    return distributed.global_state.client
+    return _Agreement(
+        distributed.global_state.client, distributed.global_state.process_id,
+        tuple(sorted(devices.process_indices)), _program(computation, devices),
+        _occurrences)
   return None
 
 
-class _VoteRounds:
-  """A distributed session's rounds of cache votes, numbered in the order every
-  process makes its multi-process compile requests, from 1 for each client."""
+def _program(computation: ir.Module, devices: xc.DeviceList) -> str:
+  """A multi-process program's identity, alike on every one of its processes:
+  its IR as its cache key hashes it (no debug info, no custom-partitioning
+  callback pointers) and its devices' ids, so two programs of one module name
+  are two."""
+  digest = hashlib.sha256(cache_key_lib._canonicalize_ir(
+      computation, ignore_custom_partitioning=True))
+  digest.update(",".join(str(device.id) for device in devices).encode())
+  return digest.hexdigest()
+
+
+class _Occurrences:
+  """How many cache votes of each kind on each program a distributed session has
+  asked, from 1 for each client: a program's n-th vote of a kind is its n-th on
+  every process, whatever order the processes request their programs in (one
+  may compile a step's programs on threads at once)."""
 
   def __init__(self):
     self.lock = threading.Lock()
-    self.client: lib._jax.DistributedRuntimeClient | None = None
-    self.rounds = 0
+    self.client: Any = None
+    self.counts: collections.Counter[str] = collections.Counter()
 
-  def next(self, client: lib._jax.DistributedRuntimeClient) -> int:
+  def next(self, client: Any, name: str) -> int:
     with self.lock:
       if self.client is not client:
-        self.client, self.rounds = client, 0
-      self.rounds += 1
-      return self.rounds
+        self.client, self.counts = client, collections.Counter()
+      self.counts[name] += 1
+      return self.counts[name]
 
 
-_vote_rounds = _VoteRounds()
+_occurrences = _Occurrences()
 
 
-def _agreed_holding(
-    client: lib._jax.DistributedRuntimeClient,
-    devices: xc.DeviceList,
-    module_name: str,
-    kind: str,
-    cache_key: str | None,
-    held: bool,
-) -> bool:
-  """Whether every process of the multi-process program `module_name` holds it
-  in its persistent cache under one key: each states over `client`, in this
-  round of its session, the `kind` of its read (a program's, or a PGLE-optimized
-  entry's), the program, its key (none where its cache is off or the key's
-  computation failed, a miss) and whether it holds it (`held`), so every process
-  reads it where every one holds it and every one compiles it otherwise. A round
-  whose statements name another kind or program is refused: its processes are
-  out of step. Each process retires its own statement of the previous round,
-  which every peer read before stating this one's."""
-  processes = sorted(devices.process_indices)
-  number = _vote_rounds.next(client)
-  process_id = distributed.global_state.process_id
-  statement = "|".join((kind, module_name, cache_key or "", "1" if held else "0"))
-  client.key_value_set(f"jax_cache_votes/{number}/{process_id}", statement)
-  timeout_ms = config.agree_cache_reads_between_hosts_timeout_ms.value
-  deadline = time.monotonic() + timeout_ms / 1000
-  stated, silent = {}, []
-  for process in processes:
-    left_ms = max(int((deadline - time.monotonic()) * 1000), 1)
-    try:
-      stated[process] = client.blocking_key_value_get(
-          f"jax_cache_votes/{number}/{process}", left_ms)
-    except _jax.JaxRuntimeError:
-      silent.append(process)
-  if silent:
-    raise RuntimeError(
-        f"processes {silent} did not state within {timeout_ms / 1000:.0f} s "
-        f"whether their persistent compilation cache holds '{module_name}' "
-        f"(round {number} of this session)")
-  if number > 1:
-    client.key_value_delete(f"jax_cache_votes/{number - 1}/{process_id}")
-  votes = [said.split("|") for said in stated.values()]
-  if {(vote[0], vote[1]) for vote in votes} != {(kind, module_name)}:
-    raise RuntimeError(
-        f"the processes of '{module_name}' compile out of step: round {number} "
-        f"states {sorted(stated.items())}")
-  holders = [process for process, vote in zip(stated, votes) if vote[3] == "1"]
-  agreed = len(holders) == len(processes) and len({vote[2] for vote in votes}) == 1
-  if held and not agreed:
-    monitoring.record_event('/jax/compilation_cache/cache_reads_declined')
-  logger.log(
-      logging.WARNING if holders and not agreed else logging.DEBUG,
-      "Persistent compilation cache for '%s' (%s, key %r): processes %s of %s "
-      "hold it, so every process %s it", module_name, kind, cache_key, holders,
-      processes, "reads" if agreed else "compiles")
-  return agreed
+@dataclasses.dataclass(frozen=True)
+class _Agreement:
+  """How a multi-process program's processes agree its persistent-cache reads:
+  over `client` (a distributed runtime client), this process `process_id` among
+  the program's `processes`, on the program `program` (`_program`), each vote
+  numbered by its occurrence in the session (`occurrences`)."""
+  client: Any
+  process_id: int
+  processes: tuple[int, ...]
+  program: str
+  occurrences: _Occurrences
+
+  def holding(self, module_name: str, kind: str, cache_key: str | None,
+              held: bool) -> bool:
+    """Whether every process holds the program in its persistent cache under
+    one key: each states over the client, in the round of the program's `kind`
+    (a program's read, or a PGLE-optimized entry's) numbered by its occurrence
+    in the session, its key (none where its cache is off or the key's
+    computation failed, a miss) and whether it holds it (`held`), before it
+    reads its peers' statements; every process reads it where every one holds
+    it and every one compiles it otherwise. Each process retires its own
+    statement of the program's previous round of the kind, which every peer
+    read before stating this one's; a program's last round stays stated for the
+    session."""
+    rounds = f"jax_cache_votes/{kind}/{self.program}"
+    number = self.occurrences.next(self.client, rounds)
+    self.client.key_value_set(f"{rounds}/{number}/{self.process_id}",
+                              f"{cache_key or ''}|{int(held)}")
+    timeout_ms = config.agree_cache_reads_between_hosts_timeout_ms.value
+    deadline = time.monotonic() + timeout_ms / 1000
+    stated, silent = {}, []
+    for process in self.processes:
+      left_ms = max(int((deadline - time.monotonic()) * 1000), 1)
+      try:
+        stated[process] = self.client.blocking_key_value_get(
+            f"{rounds}/{number}/{process}", left_ms)
+      except _jax.JaxRuntimeError:
+        silent.append(process)
+    if silent:
+      raise RuntimeError(
+          f"processes {silent} did not state within {timeout_ms / 1000:.0f} s "
+          f"whether their persistent compilation cache holds '{module_name}' "
+          f"({kind} vote {number} on it in this session)")
+    if number > 1:
+      self.client.key_value_delete(
+          f"{rounds}/{number - 1}/{self.process_id}")
+    votes = [said.rpartition("|") for said in stated.values()]
+    holders = [process for process, (_, _, holds) in zip(stated, votes)
+               if holds == "1"]
+    agreed = (len(holders) == len(self.processes)
+              and len({key for key, _, _ in votes}) == 1)
+    if held and not agreed:
+      monitoring.record_event('/jax/compilation_cache/cache_reads_declined')
+    logger.log(
+        logging.WARNING if holders and not agreed else logging.DEBUG,
+        "Persistent compilation cache for '%s' (%s, key %r): processes %s of "
+        "%s hold it, so every process %s it", module_name, kind, cache_key,
+        holders, list(self.processes), "reads" if agreed else "compiles")
+    return agreed
 
 
 def _is_executable_in_cache(backend, cache_key) -> bool:
