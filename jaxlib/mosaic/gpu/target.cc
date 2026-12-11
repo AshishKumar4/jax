@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/strip.h"
+#include "jaxlib/mosaic/gpu/library_paths.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/TargetParser/Triple.h"
@@ -36,6 +37,11 @@ limitations under the License.
 namespace mosaic::gpu {
 
 namespace se = stream_executor;
+
+std::string CudaDataDir() {
+  const char* root = GetCUDARoot();
+  return root != nullptr && root[0] != '\0' ? root : "./cuda_sdk_lib";
+}
 
 absl::StatusOr<std::string> GetSmVersion(int major, int minor) {
   // "base" compute capability as reported by the driver.
@@ -124,7 +130,7 @@ GetAssemblyToBinaryCompilationProvider() {
         se::cuda::CompilationProviderOptions opts(
             se::cuda::CompilationProviderOptions::NvJitLinkMode::kDisabled,
             /*enable_libnvptxcompiler=*/se::IsLibNvPtxCompilerSupported(),
-            enable_driver_compilation, std::string(kDefaultCudaDataDir));
+            enable_driver_compilation, CudaDataDir());
         return se::cuda::AssembleCompilationProvider(opts);
       }());
 
