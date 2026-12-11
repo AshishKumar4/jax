@@ -131,6 +131,7 @@ limitations under the License.
 #include "jaxlib/mosaic/gpu/assembly_to_binary.h"
 #include "jaxlib/mosaic/gpu/dump.h"
 #include "jaxlib/mosaic/gpu/gpu_module_to_assembly.h"
+#include "jaxlib/mosaic/gpu/kernel_cache.h"
 #include "jaxlib/mosaic/gpu/launch_config.h"
 #include "jaxlib/mosaic/gpu/launch_lowering.h"
 #include "jaxlib/mosaic/gpu/mosaic_gpu.pb.h"
@@ -171,6 +172,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/collective_kernel_metadata.h"
 #include "xla/util.h"
+#include "tsl/platform/fingerprint.h"
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/traceme.h"
 
@@ -182,7 +184,8 @@ namespace ffi = xla::ffi;
 namespace se = ::stream_executor;
 // Emitted host function that fills/builds the kernel spec but does not launch.
 using MosaicHostFunc = void(mosaic::gpu::MosaicKernelSpec*, void**);
-using KernelHash = std::array<uint64_t, 4>;
+using ::mosaic::gpu::KernelHash;
+using ::mosaic::gpu::KernelKey;
 
 // Returns the latest PTX ISA version supported by both LLVM and the underlying
 // PTX compiler.
@@ -495,8 +498,8 @@ struct CompiledKernel {
         object_file(std::move(object_file)),
         host_func_name(std::move(host_func_name)) {}
 
-  // CompiledKernel is neither copyable nor movable. Custom call resources keep
-  // a CompiledKernel*, so we require pointer stability.
+  // CompiledKernel is neither copyable nor movable: custom call resources
+  // share one (`KernelCache`).
   CompiledKernel(const CompiledKernel&) = delete;
   CompiledKernel(CompiledKernel&& other) = delete;
 
@@ -949,54 +952,15 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
   return kernel;
 }
 
-struct KernelCache {
-  absl::Mutex mutex;
-  absl::flat_hash_map<KernelHash, std::unique_ptr<CompiledKernel>> kernels
-      ABSL_GUARDED_BY(mutex);
-  // The kernels a thread is compiling: another thread asking one waits for
-  // it rather than compiling it again.
-  absl::flat_hash_set<KernelHash> compiling ABSL_GUARDED_BY(mutex);
-};
-
-static KernelCache& GetKernelCache() {
-  static absl::NoDestructor<KernelCache> cache;
+static mosaic::gpu::KernelCache<CompiledKernel>& GetKernelCache() {
+  static absl::NoDestructor<mosaic::gpu::KernelCache<CompiledKernel>> cache;
   return *cache;
 }
 
-absl::StatusOr<CompiledKernel*> GetOrCreateKernel(
-    const KernelHash& kernel_hash,
-    absl::FunctionRef<absl::StatusOr<std::unique_ptr<CompiledKernel>>()>
-        factory) {
-  auto& cache = GetKernelCache();
-  {
-    absl::MutexLock lock(cache.mutex);
-    // A kernel another thread is compiling is waited for, compiled once: XLA
-    // instantiates a program's calls together, and a program calls one kernel
-    // from many places (each layer of a model).
-    std::pair<KernelCache*, const KernelHash*> asked(&cache, &kernel_hash);
-    cache.mutex.Await(absl::Condition(
-        +[](std::pair<KernelCache*, const KernelHash*>* asked)
-            ABSL_EXCLUSIVE_LOCKS_REQUIRED(asked->first->mutex) {
-              return !asked->first->compiling.contains(*asked->second);
-            },
-        &asked));
-    auto it = cache.kernels.find(kernel_hash);
-    if (it != cache.kernels.end()) {
-      VLOG(5) << "Found Mosaic GPU kernel in cache";
-      return it->second.get();
-    }
-    cache.compiling.insert(kernel_hash);
-  }
-  // The lock released while compiling, so other kernels compile beside it.
-  absl::StatusOr<std::unique_ptr<CompiledKernel>> kernel = factory();
-  absl::MutexLock lock(cache.mutex);
-  cache.compiling.erase(kernel_hash);
-  if (!kernel.ok()) {
-    return kernel.status();
-  }
-  auto [iter, _] = cache.kernels.try_emplace(kernel_hash, *std::move(kernel));
-  return iter->second.get();
-}
+struct InitResult {
+  CUmodule module;
+  CUfunction function;
+};
 
 // Checks that `device` can run a kernel that uses multimem instructions.
 absl::Status ValidateMultimemSupport(const CompiledKernel& kernel,
@@ -1093,7 +1057,7 @@ constexpr int kKernelProtoVersion = 6;
 
 namespace mosaic::gpu {
 struct CustomCallResources {
-  CompiledKernel* kernel = nullptr;
+  std::shared_ptr<CompiledKernel> kernel;
 
   // Handle to the kernel registered with XLA's FFI KernelRegistry, shared
   // across all devices in the executable.
@@ -1121,7 +1085,7 @@ struct CustomCallResources {
 absl::StatusOr<std::string> CustomCallResources::Serialize(
     const CustomCallResources& resources) {
   mosaic::gpu::MosaicGpuKernelProto kernel_proto;
-  CompiledKernel* kernel = resources.kernel;
+  CompiledKernel* kernel = resources.kernel.get();
   if (kernel == nullptr) {
     return absl::InternalError(
         "Failed to serialize CustomCallResources: CompiledKernel is null");
@@ -1200,10 +1164,17 @@ CustomCallResources::Deserialize(absl::string_view data) {
   int32_t smem_bytes = kernel_proto.smem_bytes();
   int32_t cluster_size = kernel_proto.cluster_size();
 
+  // A kernel read back is keyed by what it holds, which no target states: one
+  // serialized for another GPU is another kernel.
+  tsl::Fprint128 held = tsl::Fingerprint128(absl::StrCat(
+      kernel_proto.object_file().size(), ":", kernel_proto.object_file(),
+      kernel_proto.gpu_binary().size(), ":", kernel_proto.gpu_binary(),
+      host_func_name.size(), ":", host_func_name, kernel_name));
   ASSIGN_OR_RETURN(
       resources->kernel,
-      GetOrCreateKernel(
-          resources->hash,
+      GetKernelCache().GetOrCreate(
+          {resources->hash,
+           absl::StrCat("serialized:", held.high64, ":", held.low64)},
           [&]() -> absl::StatusOr<std::unique_ptr<CompiledKernel>> {
             ASSIGN_OR_RETURN(
                 std::unique_ptr<CompiledKernel> kernel,
@@ -1312,10 +1283,18 @@ absl::StatusOr<std::unique_ptr<CustomCallResources>> InstantiateResources(
   std::memcpy(hash.data(), kernel_hash.data(), sizeof(KernelHash));
   CHECK(cc != nullptr);
   CHECK(cpu_target_machine_options != nullptr);
+  // Keyed by the target it is compiled for: one module compiled for two GPUs,
+  // or two hosts, is two kernels.
+  std::string target = absl::StrCat(
+      cc->cuda_compute_capability()->ToString(), ":",
+      cpu_target_machine_options->triple(), ":",
+      cpu_target_machine_options->cpu(), ":",
+      cpu_target_machine_options->GetTargetMachineFeatures());
   ASSIGN_OR_RETURN(
-      CompiledKernel * kernel,
-      GetOrCreateKernel(
-          hash, [&]() -> absl::StatusOr<std::unique_ptr<CompiledKernel>> {
+      std::shared_ptr<CompiledKernel> kernel,
+      GetKernelCache().GetOrCreate(
+          {hash, std::move(target)},
+          [&]() -> absl::StatusOr<std::unique_ptr<CompiledKernel>> {
             return Compile(module, *cc->cuda_compute_capability(),
                            *cpu_target_machine_options);
           }));
@@ -1336,7 +1315,7 @@ absl::StatusOr<std::unique_ptr<CustomCallResources>> InstantiateResources(
         ParseCollectiveMemoryParameters(attrs, inputs.size() + results.size()));
   }
   return absl::WrapUnique(new CustomCallResources{
-      .kernel = kernel,
+      .kernel = std::move(kernel),
       .hash = hash,
       .xla_replica_ids = std::move(xla_replica_ids),
       .symmetric_memory_parameters = std::move(symmetric_memory_parameters),
@@ -1881,7 +1860,7 @@ BuildKernelSpec(const xla::gpu::CollectiveParams* collective_params,
     }
   }
 
-  CompiledKernel* kernel = resources.kernel;
+  CompiledKernel* kernel = resources.kernel.get();
   TF_RET_CHECK(kernel->host_func != nullptr)
       << "build_kernel_spec is null";
   mosaic::gpu::MosaicKernelSpec cfg;
@@ -1895,7 +1874,7 @@ absl::Status MosaicGpuRecord(
     ffi::RecordContext record_ctx, ffi::RemainingArgs inputs,
     ffi::RemainingRets results, CustomCallResources* resources) {
   tsl::profiler::TraceMe trace("MosaicGpuRecord");
-  CompiledKernel* kernel = resources->kernel;
+  CompiledKernel* kernel = resources->kernel.get();
   const int device_ordinal = stream->parent()->device_ordinal();
   XLA_VLOG_DEVICE(5, device_ordinal)
       << "MosaicGpuRecord called for " << kernel->kernel_name << " with "
@@ -1963,7 +1942,7 @@ absl::Status MosaicGpuExecute(
     const xla::gpu::CollectiveCliques* collective_cliques,
     ffi::RemainingArgs inputs, ffi::RemainingRets results,
     CustomCallResources* resources) {
-  CompiledKernel* kernel = resources->kernel;
+  CompiledKernel* kernel = resources->kernel.get();
   DeviceState& device_state =
       GetDeviceState(resources, collective_params->local_device_id.value());
   int device_ordinal = collective_params->global_device_id.value();
@@ -2080,8 +2059,8 @@ XLA_FFI_DEFINE_HANDLER(kMosaicGpuExecute, MosaicGpuExecute,
                        {ffi::Traits::kCmdBufferCompatible});
 
 // Its instantiate stage compiles the kernel into a cache that compiles
-// concurrently (`GetOrCreateKernel`), each compile in an MLIR context of its
-// own, so XLA instantiates a program's calls together.
+// concurrently (`KernelCache::GetOrCreate`), each compile in an MLIR context of
+// its own, so XLA instantiates a program's calls together.
 XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "mosaic_gpu_v2", "CUDA",
                          {
                              .instantiate = kMosaicGpuInstantiate,
@@ -2140,9 +2119,7 @@ __attribute__((visibility("default"))) void MosaicGpuUnload(void** tuple_ptr) {
 }
 
 __attribute__((visibility("default"))) void MosaicGpuClearKernelCache() {
-  auto& cache = GetKernelCache();
-  absl::MutexLock lock(cache.mutex);
-  cache.kernels.clear();
+  GetKernelCache().Clear();
 }
 
 }  // extern "C"
