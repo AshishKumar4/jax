@@ -212,9 +212,12 @@ bool StrongKey::operator==(const StrongKey& other) const {
   return true;
 }
 
+// A key whose arguments the cache flattened (it has a treedef, as
+// MultiWeakrefLRUCache's do) holds their strong leaves, not one object per
+// argument: a keyword whose value holds no strong leaf adds a name and no
+// argument. Its args() are those leaves and its kwargs() none.
 nb::object StrongKey::args() const {
-  size_t num_kwargs = kwnames_.size();
-  size_t num_pos = args_.size() - num_kwargs;
+  size_t num_pos = treedef_ ? args_.size() : args_.size() - kwnames_.size();
   nb::tuple_builder t(num_pos);
   for (size_t i = 0; i < num_pos; ++i) {
     t.put(args_[i]);
@@ -224,6 +227,9 @@ nb::object StrongKey::args() const {
 
 nb::object StrongKey::kwargs() const {
   nb::dict d;
+  if (treedef_) {
+    return d;
+  }
   size_t num_kwargs = kwnames_.size();
   size_t num_pos = args_.size() - num_kwargs;
   for (size_t i = 0; i < num_kwargs; ++i) {

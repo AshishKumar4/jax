@@ -217,6 +217,12 @@ class UtilTest(jtu.JaxTestCase):
     c7 = myfun.cache_info()
     self.assertEqual(0 if weakref_count > 0 else 2, c7.currsize )
 
+    if weakref_count > 0:
+      # Keywords whose values hold no strong leaf: the key holds a's alone.
+      k1_4 = Key(4)
+      myfun(2, k1_4, k2=k1_4, k3=k1_4)
+      self.assertIn(((2,), {}), [tuple(key[2:]) for key in myfun.cache_keys()])
+
   def test_multi_weak_ref_cache_custom_tuple(self):
     class MyTuple(tuple):
       pass
