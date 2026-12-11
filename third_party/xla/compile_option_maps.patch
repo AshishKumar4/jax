@@ -1,8 +1,41 @@
+diff --git a/xla/BUILD b/xla/BUILD
+index 0bfe2137..97da47e5 100644
+--- a/xla/BUILD
++++ b/xla/BUILD
+@@ -1354,9 +1354,11 @@ cc_library(
+     srcs = [
+         "debug_options_flags.cc",
+         "debug_options_parsers.cc",
++    ],
++    hdrs = [
++        "debug_options_flags.h",
+         "debug_options_parsers.h",
+     ],
+-    hdrs = ["debug_options_flags.h"],
+     copts = if_enable_acl([
+         "-DXLA_CPU_USE_ACL=1",
+     ]),
 diff --git a/xla/pjrt/pjrt_executable.cc b/xla/pjrt/pjrt_executable.cc
-index d5642c48..f8d9e501 100644
+index de8e9cdf..134152e0 100644
 --- a/xla/pjrt/pjrt_executable.cc
 +++ b/xla/pjrt/pjrt_executable.cc
-@@ -671,7 +671,9 @@ absl::Status CompileOptions::ApplyOption(const std::string& key,
+@@ -18,6 +18,7 @@ limitations under the License.
+ #include <algorithm>
+ #include <cstdint>
+ #include <limits>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -41,6 +42,7 @@ limitations under the License.
+ #include "google/protobuf/descriptor.h"
+ #include "xla/client/executable_build_options.h"
+ #include "xla/debug_options_flags.h"
++#include "xla/debug_options_parsers.h"
+ #include "xla/hlo/ir/hlo_sharding.h"
+ #include "xla/layout.h"
+ #include "xla/pjrt/pjrt_common.h"
+@@ -697,7 +699,9 @@ absl::Status CompileOptions::ApplyOption(const std::string& key,
      return InvalidArgument(
          "No reflection object associated with xla::DebugOptions.");
    }
@@ -13,7 +46,7 @@ index d5642c48..f8d9e501 100644
      debug_options.GetReflection()->ClearField(&debug_options, xla_field);
    }
    if (std::holds_alternative<std::string>(value)) {
-@@ -802,8 +804,45 @@ absl::Status ApplyOptionFromSingleString(
+@@ -828,8 +832,44 @@ absl::Status ApplyOptionFromSingleString(
        value, field->type_name());
  }
  
@@ -35,17 +68,16 @@ index d5642c48..f8d9e501 100644
 +        "from a string.",
 +        field->name());
 +  }
-+  if (value.empty()) {
-+    return absl::OkStatus();
-+  }
++  // The flag's own parser (parse_comma_separated_values): its empty entries
++  // and duplicate keys read alike.
++  std::map<std::string, std::string> entries;
++  parse_comma_separated_values(&entries, value);
 +  const tsl::protobuf::Reflection* reflection = debug_options.GetReflection();
-+  for (absl::string_view part : absl::StrSplit(value, ',')) {
-+    std::pair<std::string, std::string> entry =
-+        absl::StrSplit(part, absl::MaxSplits('=', 1));
++  for (const auto& [key, entry_value] : entries) {
 +    tsl::protobuf::Message* added =
 +        reflection->AddMessage(&debug_options, field);
-+    added->GetReflection()->SetString(added, key_field, entry.first);
-+    added->GetReflection()->SetString(added, value_field, entry.second);
++    added->GetReflection()->SetString(added, key_field, key);
++    added->GetReflection()->SetString(added, value_field, entry_value);
 +  }
 +  return absl::OkStatus();
 +}

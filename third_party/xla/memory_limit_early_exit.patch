@@ -45,18 +45,10 @@ index 67ba3293..b034421e 100644
      name = "gpu_compiler_legacy_hlo_runner_test",
      srcs = ["gpu_compiler_legacy_hlo_runner_test.cc"],
 diff --git a/xla/backends/gpu/gpu_compiler.cc b/xla/backends/gpu/gpu_compiler.cc
-index 7eb5e3de..ebdd0817 100644
+index 7eb5e3de..9053dde9 100644
 --- a/xla/backends/gpu/gpu_compiler.cc
 +++ b/xla/backends/gpu/gpu_compiler.cc
-@@ -42,6 +42,7 @@ limitations under the License.
- #include "absl/strings/string_view.h"
- #include "absl/synchronization/mutex.h"
- #include "absl/types/optional_ref.h"
-+#include "absl/types/span.h"
- #include "google/protobuf/text_format.h"
- #include "llvm/ADT/StringRef.h"
- #include "llvm/AsmParser/Parser.h"
-@@ -2338,6 +2339,18 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
+@@ -2338,6 +2338,18 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
      const CompileOptions& options) {
    const DebugOptions debug_opts = module->config().debug_options();
@@ -75,28 +67,17 @@ index 7eb5e3de..ebdd0817 100644
    ABSL_RETURN_IF_ERROR(LoadAutotuneResultsFromFile(debug_opts));
  
    std::unique_ptr<CompilationStats> compilation_stats;
-@@ -2834,6 +2847,68 @@ GpuCompiler::CompileToBackendResult(
+@@ -2834,6 +2846,57 @@ GpuCompiler::CompileToBackendResult(
                                     std::move(compile_module_results)};
  }
  
 +absl::StatusOr<std::unique_ptr<Executable>>
 +GpuCompiler::StoppedAtItsArguments(std::unique_ptr<HloModule> module,
-+                                   absl::Span<const int64_t> arguments,
++                                   int64_t argument_bytes,
 +                                   const GpuTopology& gpu_topology,
 +                                   const CompileOptions& options) {
-+  // Its buffer assignment is its entry arguments alone, each the bytes it
-+  // holds at least: its memory stats state them, and nothing else.
-+  std::vector<BufferAllocation> allocations;
-+  BufferAssignmentProto buffer_assignment_proto;
-+  int64_t bytes = 0;
-+  for (int64_t i = 0; i < arguments.size(); ++i) {
-+    BufferAllocation& allocation =
-+        allocations.emplace_back(i, arguments[i], /*color=*/0);
-+    allocation.set_entry_computation_parameter(
-+        i, /*param_shape_index=*/{}, /*parameter_aliased_with_output=*/false);
-+    *buffer_assignment_proto.add_buffer_allocations() = allocation.ToProto();
-+    bytes += arguments[i];
-+  }
++  // No buffer assignment: its entry arguments' bytes, the one fact it
++  // reached, are its stop's, which its memory stats state.
 +  const se::DeviceDescription& gpu_device_info =
 +      gpu_topology.gpu_target_config().device_description;
 +  ABSL_ASSIGN_OR_RETURN(
@@ -115,7 +96,7 @@ index 7eb5e3de..ebdd0817 100644
 +      /*output_info=*/{},
 +      /*module_name=*/std::move(module_name),
 +      /*program_shape=*/std::move(program_shape),
-+      /*allocations=*/std::move(allocations),
++      /*allocations=*/{},
 +      /*alias_info=*/GetAliasInfo(gpu_device_info),
 +      /*debug_options=*/debug_opts,
 +      /*device_description=*/gpu_device_info,
@@ -130,67 +111,58 @@ index 7eb5e3de..ebdd0817 100644
 +      options.cpu_target_config.has_value()
 +          ? options.cpu_target_config->cpu_target_machine_options
 +          : std::nullopt,
-+      /*buffer_assignment_proto=*/std::move(buffer_assignment_proto),
++      /*buffer_assignment_proto=*/{},
 +      /*buffer_allocations_debug_summary=*/
-+      absl::StrCat("its entry arguments alone, ", bytes,
++      absl::StrCat("its entry arguments alone, ", argument_bytes,
 +                   " bytes, over its compile's memory limit: not optimized"),
 +      /*gpu_topology=*/gpu_topology,
-+      /*expose_buffer_assignment_proto=*/
-+      debug_opts.xla_gpu_executable_embed_debug_info() &&
-+          options.embed_hlo_module,
-+      /*stopped_over_memory_limit=*/bytes});
++      /*expose_buffer_assignment_proto=*/false,
++      /*memory_limit_stop=*/
++      MemoryLimitStop{MemoryLimitStop::Stage::kEntryArguments,
++                      argument_bytes}});
 +}
 +
  absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
      const CompileOptions& options) {
-@@ -2862,6 +2937,13 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+@@ -2862,6 +2925,12 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
                          InferGpuTopology(module->config(), stream_exec, options,
                                           debug_opts, platform_id_));
  
-+  if (std::optional<std::vector<int64_t>> arguments =
-+          EntryArgumentsOverMemoryLimit(
-+              *module, debug_opts.xla_gpu_memory_limit_early_exit_bytes())) {
-+    return StoppedAtItsArguments(std::move(module), *arguments, gpu_topology,
-+                                 options);
++  if (std::optional<int64_t> argument_bytes = EntryArgumentsOverMemoryLimit(
++          *module, debug_opts.xla_gpu_memory_limit_early_exit_bytes())) {
++    return StoppedAtItsArguments(std::move(module), *argument_bytes,
++                                 gpu_topology, options);
 +  }
 +
    BinaryMap dnn_compiled_graphs;
    ABSL_RETURN_IF_ERROR(RunCudnnCompilerPasses(module.get(), stream_exec,
                                                gpu_topology.gpu_target_config(),
-@@ -2981,7 +3063,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+@@ -2981,7 +3050,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
            std::move(buffer_allocations_debug_summary),
            /*gpu_topology=*/gpu_topology,
            /*expose_buffer_assignment_proto=*/embed_debug_info &&
 -              options.embed_hlo_module}));
 +              options.embed_hlo_module,
-+          /*stopped_over_memory_limit=*/
-+          res.compile_module_results.stopped_over_memory_limit}));
++          /*memory_limit_stop=*/
++          res.compile_module_results.memory_limit_stop}));
    IncrementCompiledProgramsCount();
  
    if (buffer_assignment_proto_for_upload.has_value()) {
 diff --git a/xla/backends/gpu/gpu_compiler.h b/xla/backends/gpu/gpu_compiler.h
-index 5b4ed8b0..c524ed43 100644
+index 5b4ed8b0..d438033f 100644
 --- a/xla/backends/gpu/gpu_compiler.h
 +++ b/xla/backends/gpu/gpu_compiler.h
-@@ -31,6 +31,7 @@ limitations under the License.
- #include "absl/strings/string_view.h"
- #include "absl/synchronization/mutex.h"
- #include "absl/types/optional_ref.h"
-+#include "absl/types/span.h"
- #include "llvm/IR/Module.h"
- #include "mlir/IR/MLIRContext.h"
- #include "xla/autotune_results.pb.h"
-@@ -220,6 +221,14 @@ class GpuCompiler : public LLVMCompiler {
+@@ -220,6 +220,14 @@ class GpuCompiler : public LLVMCompiler {
        absl::string_view kernel_fingerprint, bool relocatable,
        std::optional<int> shard_number);
  
-+  // `module`'s executable where its entry arguments alone are over its
-+  // compile's memory limit (EntryArgumentsOverMemoryLimit, `arguments` each
-+  // one's bytes): no code, its memory stats its arguments', and refusing to
-+  // run (GpuExecutable::Runnable).
++  // `module`'s executable where its entry arguments alone, `argument_bytes`,
++  // are over its compile's memory limit (EntryArgumentsOverMemoryLimit): no
++  // code and no buffer assignment, its stop stating those bytes
++  // (MemoryLimitStop::Stage::kEntryArguments), refusing to run.
 +  absl::StatusOr<std::unique_ptr<Executable>> StoppedAtItsArguments(
-+      std::unique_ptr<HloModule> module, absl::Span<const int64_t> arguments,
++      std::unique_ptr<HloModule> module, int64_t argument_bytes,
 +      const GpuTopology& gpu_topology, const CompileOptions& options);
 +
    absl::Status LoadAutotuneResultsFromFile(const DebugOptions& debug_options);
@@ -198,10 +170,10 @@ index 5b4ed8b0..c524ed43 100644
        const DebugOptions& debug_options);
 diff --git a/xla/backends/gpu/gpu_compiler_memory_limit_test.cc b/xla/backends/gpu/gpu_compiler_memory_limit_test.cc
 new file mode 100644
-index 00000000..34848239
+index 00000000..7cd794f6
 --- /dev/null
 +++ b/xla/backends/gpu/gpu_compiler_memory_limit_test.cc
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,243 @@
 +/* Copyright 2026 The OpenXLA Authors.
 +
 +Licensed under the Apache License, Version 2.0 (the "License");
@@ -399,22 +371,42 @@ index 00000000..34848239
 +      ROOT out = s4[1000]{0} copy(p0)
 +    }
 +  )hlo"));
-+  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*module, 1),
-+            (std::vector<int64_t>{500, 1000, 19, 0}));
++  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*module, 1), 1519);
 +  // Within the limit: nothing, the limit's sum itself included.
 +  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*module, 1519), std::nullopt);
 +  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*module, 0), std::nullopt);
 +}
 +
 +TEST_F(GpuCompilerMemoryLimitTest,
-+       APartitionedOrUnlaidModuleIsNeverStoppedAtItsArguments) {
-+  // A partitioned module's arguments are each device's shards only after SPMD
-+  // partitioning, and an unset layout leaves its memory spaces unknown.
-+  HloModuleConfig config = GetModuleConfigForTest();
-+  config.set_num_partitions(2);
-+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> partitioned,
-+                          ParseAndReturnVerifiedModule(kHloText, config));
-+  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*partitioned, 1), std::nullopt);
++       APartitionedModulesArgumentIsSizedAsTheLeastADeviceHolds) {
++  // Over two partitions: a tiled argument holds half its rows on a device, a
++  // replicated one all of them, a tuple's leaves their own; one with no
++  // sharding, which propagation chooses, at least half of itself.
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                          ParseAndReturnVerifiedModule(R"hlo(
++    HloModule sized, num_partitions=2
++
++    ENTRY main {
++      p0 = f32[1000]{0} parameter(0), sharding={devices=[2]0,1}
++      p1 = f32[100]{0} parameter(1), sharding={replicated}
++      p2 = f32[10]{0} parameter(2)
++      p3 = (f32[64]{0}, f32[64]{0}) parameter(3),
++          sharding={{devices=[2]0,1}, {replicated}}
++      ROOT out = f32[1000]{0} copy(p0), sharding={devices=[2]0,1}
++    }
++  )hlo", /*replica_count=*/1, /*num_partitions=*/2));
++  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*module, 1),
++            (500 + 100 + 5 + 32 + 64) * 4);
++  // Propagation allowed to every parameter: each holds at least half itself.
++  module->mutable_config().set_allow_spmd_sharding_propagation_to_parameters(
++      {true});
++  EXPECT_EQ(EntryArgumentsOverMemoryLimit(*module, 1),
++            (500 + 50 + 5 + 32 + 32) * 4);
++}
++
++TEST_F(GpuCompilerMemoryLimitTest,
++       AnUnlaidModuleIsNeverStoppedAtItsArguments) {
++  // An unset layout leaves its memory spaces unknown.
 +  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> unlaid, Limited(1));
 +  ASSERT_TRUE(EntryArgumentsOverMemoryLimit(*unlaid, 1).has_value());
 +  unlaid->mutable_entry_computation_layout()
@@ -437,8 +429,49 @@ index 709740a2..41944c9b 100644
          "//xla/pjrt/proto:compile_options_proto_cc",
          "//xla/runtime:device_id",
          "//xla/runtime:hang_watchdog",
+diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc b/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc
+index 8af45cf4..1f0f7f32 100644
+--- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc
++++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc
+@@ -207,7 +207,16 @@ GpuAotCompilationResult::GetCompiledMemoryStats() const {
+       GetExecutableProto().buffer_assignment(), /*memory_color=*/0);
+   memory_stats.indefinite_allocations = ComputeIndefiniteAllocationsInBytes(
+       GetExecutableProto().buffer_assignment(), /*memory_color=*/0);
++  StateMemoryLimitStop(memory_limit_stop(), memory_stats);
+   return memory_stats;
+ }
+ 
++std::optional<MemoryLimitStop> GpuAotCompilationResult::memory_limit_stop()
++    const {
++  if (!GetExecutableProto().has_memory_limit_stop()) {
++    return std::nullopt;
++  }
++  return MemoryLimitStopFromProto(GetExecutableProto().memory_limit_stop());
++}
++
+ }  // namespace xla::gpu
+diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
+index 9605d013..7fa807e5 100644
+--- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
++++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
+@@ -17,6 +17,7 @@ limitations under the License.
+ #define XLA_BACKENDS_GPU_RUNTIME_GPU_AOT_COMPILATION_RESULT_H_
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <variant>
+@@ -92,6 +93,7 @@ class GpuAotCompilationResult : public CompiledModule {
+   }
+ 
+   absl::StatusOr<CompiledMemoryStats> GetCompiledMemoryStats() const final;
++  std::optional<MemoryLimitStop> memory_limit_stop() const final;
+ 
+  private:
+   const GpuExecutableProto& GetExecutableProto() const;
 diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
-index 5b94f5f0..d192f9d5 100644
+index 5b94f5f0..e32157a0 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable.cc
 @@ -17,6 +17,7 @@ limitations under the License.
@@ -449,15 +482,16 @@ index 5b94f5f0..d192f9d5 100644
  #include <cstdint>
  #include <deque>
  #include <memory>
-@@ -81,6 +82,7 @@ limitations under the License.
+@@ -81,6 +82,8 @@ limitations under the License.
  #include "xla/hlo/ir/hlo_input_output_alias_config.h"
  #include "xla/hlo/ir/hlo_instruction.h"
  #include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/ir/hlo_sharding.h"
 +#include "xla/pjrt/compiled_memory_stats.h"
  #include "xla/pjrt/proto/compile_options.pb.h"
  #include "xla/runtime/device_id.h"
  #include "xla/runtime/hang_watchdog.h"
-@@ -107,6 +109,8 @@ limitations under the License.
+@@ -107,6 +110,8 @@ limitations under the License.
  #include "xla/service/shaped_slice.h"
  #include "xla/service/stream_pool.h"
  #include "xla/service/xla_debug_info_manager.h"
@@ -466,7 +500,7 @@ index 5b94f5f0..d192f9d5 100644
  #include "xla/shape.h"
  #include "xla/shape_tree.h"
  #include "xla/shape_util.h"
-@@ -537,24 +541,30 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
+@@ -537,24 +542,30 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
    // thunk passes (which operate on SequentialThunk).
    auto seq_thunk = std::make_unique<SequentialThunk>(
        Thunk::ThunkInfo(), std::move(params.executable->thunks()));
@@ -491,7 +525,7 @@ index 5b94f5f0..d192f9d5 100644
 +  // An executable stopped at its memory limit holds no code: no pass runs on
 +  // it, nor are its outputs sliced (one stopped at its entry arguments has no
 +  // buffer assignment of them).
-+  if (!params.stopped_over_memory_limit.has_value()) {
++  if (!params.memory_limit_stop.has_value()) {
 +    ABSL_ASSIGN_OR_RETURN(
 +        std::vector<ShapedSlice> module_output_slices,
 +        GetModuleOutputSlices(params.program_shape, params.output_info,
@@ -515,34 +549,34 @@ index 5b94f5f0..d192f9d5 100644
    // Extract modified thunks back into a ThunkExecutor.
    auto executor =
        std::make_unique<ThunkExecutor>(std::move(seq_thunk->thunks()));
-@@ -583,7 +593,7 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
+@@ -583,7 +594,7 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
        params.expose_buffer_assignment_proto,
        std::move(params.buffer_allocations_debug_summary),
        collective_use_minimal_resource, std::move(params.gpu_topology),
 -      *std::move(module_config_metadata)));
-+      params.stopped_over_memory_limit, *std::move(module_config_metadata)));
++      params.memory_limit_stop, *std::move(module_config_metadata)));
  }
  
  // Implementation note: HLO profiling is always enabled for GPU executables,
-@@ -606,6 +616,7 @@ GpuExecutable::GpuExecutable(
+@@ -606,6 +617,7 @@ GpuExecutable::GpuExecutable(
      std::string buffer_allocations_debug_summary,
      bool collective_use_minimal_resource,
      std::optional<GpuTopology> gpu_topology,
-+    std::optional<int64_t> stopped_over_memory_limit,
++    std::optional<MemoryLimitStop> memory_limit_stop,
      ModuleConfigMetadata module_config_metadata)
      : HloModuleExecutable(std::move(debug_module)),
        binary_(std::move(binary)),
-@@ -655,7 +666,8 @@ GpuExecutable::GpuExecutable(
+@@ -655,7 +667,8 @@ GpuExecutable::GpuExecutable(
        buffer_allocations_debug_summary_(
            std::move(buffer_allocations_debug_summary)),
        collective_use_minimal_resource_(collective_use_minimal_resource),
 -      gpu_topology_(std::move(gpu_topology)) {
 +      gpu_topology_(std::move(gpu_topology)),
-+      stopped_over_memory_limit_(stopped_over_memory_limit) {
++      memory_limit_stop_(memory_limit_stop) {
    if (has_module() && enable_debug_info_manager_) {
      XlaDebugInfoManager::Get()->RegisterModule(shared_module(),
                                                 buffer_assignment_proto_);
-@@ -1473,6 +1485,7 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
+@@ -1473,6 +1486,7 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
          param_no};
    };
  
@@ -550,16 +584,20 @@ index 5b94f5f0..d192f9d5 100644
    ABSL_ASSIGN_OR_RETURN(
        std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope>
            allocation_scope,
-@@ -1652,6 +1665,17 @@ const BufferAssignmentProto* GpuExecutable::buffer_assignment_proto() const {
+@@ -1652,6 +1666,21 @@ const BufferAssignmentProto* GpuExecutable::buffer_assignment_proto() const {
    return expose_buffer_assignment_proto_ ? &buffer_assignment_proto_ : nullptr;
  }
  
 +absl::Status GpuExecutable::Runnable() const {
-+  if (!stopped_over_memory_limit_.has_value()) {
++  if (!memory_limit_stop_.has_value()) {
 +    return absl::OkStatus();
 +  }
 +  return absl::FailedPreconditionError(absl::StrCat(
-+      "Module ", module_name_, " holds ", *stopped_over_memory_limit_,
++      "Module ", module_name_, "'s ",
++      memory_limit_stop_->stage == MemoryLimitStop::Stage::kEntryArguments
++          ? "entry arguments hold "
++          : "buffers hold ",
++      memory_limit_stop_->device_bytes,
 +      " bytes of device memory, over its compile's "
 +      "xla_gpu_memory_limit_early_exit_bytes: its compile stopped there and "
 +      "emitted no code"));
@@ -568,10 +606,18 @@ index 5b94f5f0..d192f9d5 100644
  absl::Status GpuExecutable::ExecuteThunks(
      const BufferAllocations& buffer_allocations,
      const ServiceExecutableRunOptions* run_options,
-@@ -1706,6 +1730,59 @@ int64_t GpuExecutable::SizeOfGeneratedCodeInBytes() const {
+@@ -1706,6 +1735,92 @@ int64_t GpuExecutable::SizeOfGeneratedCodeInBytes() const {
    return size;
  }
  
++MemoryLimitStop MemoryLimitStopFromProto(const MemoryLimitStopProto& proto) {
++  return MemoryLimitStop{
++      proto.stage() == MemoryLimitStopProto::ENTRY_ARGUMENTS
++          ? MemoryLimitStop::Stage::kEntryArguments
++          : MemoryLimitStop::Stage::kBufferAssignment,
++      proto.device_bytes()};
++}
++
 +std::optional<int64_t> DeviceBytesOverMemoryLimit(
 +    absl::Span<const BufferAllocation> allocations, int64_t limit) {
 +  if (limit <= 0) {
@@ -593,106 +639,155 @@ index 5b94f5f0..d192f9d5 100644
 +  return bytes;
 +}
 +
-+std::optional<std::vector<int64_t>> EntryArgumentsOverMemoryLimit(
-+    const HloModule& module, int64_t limit) {
++std::optional<int64_t> EntryArgumentsOverMemoryLimit(const HloModule& module,
++                                                     int64_t limit) {
 +  const ComputationLayout& layout = module.entry_computation_layout();
-+  if (limit <= 0 || module.config().num_partitions() > 1 ||
-+      !layout.LayoutIsSet()) {
++  if (limit <= 0 || !layout.LayoutIsSet()) {
 +    return std::nullopt;
 +  }
-+  std::vector<int64_t> arguments;
-+  arguments.reserve(layout.parameter_count());
-+  int64_t total = 0;
++  const int64_t partitions = module.config().num_partitions();
++  const bool partitioned = partitions > 1;
++  // Whether sharding propagation may still choose parameter `i`'s sharding.
++  absl::Span<const bool> propagated =
++      module.config().allow_spmd_sharding_propagation_to_parameters();
++  auto may_propagate = [&](int64_t i) {
++    return propagated.size() == 1
++               ? propagated[0]
++               : static_cast<size_t>(i) < propagated.size() && propagated[i];
++  };
++  const HloComputation* entry = module.entry_computation();
++  int64_t bytes = 0;
 +  for (int64_t i = 0; i < layout.parameter_count(); ++i) {
-+    int64_t bytes = 0;
++    const Shape& shape = layout.parameter_shape(i);
++    const HloInstruction* parameter = entry->parameter_instruction(i);
 +    ShapeUtil::ForEachLeafShape(
-+        layout.parameter_shape(i), [&](const Shape& leaf, const ShapeIndex&) {
++        shape, [&](const Shape& leaf, const ShapeIndex& index) {
 +          if (!leaf.IsArray() ||
 +              leaf.layout().memory_space() == Layout::kHostMemorySpace) {
 +            return;
 +          }
-+          bytes += CeilOfRatio<int64_t>(
-+              ShapeUtil::ElementsIn(leaf) *
-+                  primitive_util::StorageBitWidth(leaf.element_type()),
-+              CHAR_BIT);
++          // A partitioned module's argument holds its largest tile on a
++          // device. One whose sharding propagation may still choose (none
++          // given, or propagation to parameters allowed) holds at least its
++          // share split over every partition: the guard counts no more than a
++          // device is sure to hold.
++          auto size = [](const Shape& held) {
++            return CeilOfRatio<int64_t>(
++                ShapeUtil::ElementsIn(held) *
++                    primitive_util::StorageBitWidth(held.element_type()),
++                CHAR_BIT);
++          };
++          if (!partitioned) {
++            bytes += size(leaf);
++          } else if (parameter->has_sharding() && !may_propagate(i)) {
++            const HloSharding& sharding = parameter->sharding();
++            bytes += size(sharding.IsTuple()
++                              ? sharding.GetSubSharding(shape, index)
++                                    .TileShape(leaf)
++                              : sharding.TileShape(leaf));
++          } else {
++            bytes += CeilOfRatio<int64_t>(size(leaf), partitions);
++          }
 +        });
-+    arguments.push_back(bytes);
-+    total += bytes;
 +  }
-+  if (total <= limit) {
++  if (bytes <= limit) {
 +    return std::nullopt;
 +  }
-+  return arguments;
++  return bytes;
 +}
 +
  absl::StatusOr<absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>>
  GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
    const HloInstruction* root =
-@@ -1830,6 +1907,9 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
+@@ -1830,10 +1945,26 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
  
    *proto.mutable_buffer_assignment() = buffer_assignment_proto_;
    proto.set_buffer_allocations_debug_summary(buffer_allocations_debug_summary_);
-+  if (stopped_over_memory_limit_.has_value()) {
-+    proto.set_stopped_over_memory_limit_bytes(*stopped_over_memory_limit_);
++  if (memory_limit_stop_.has_value()) {
++    MemoryLimitStopProto& stop = *proto.mutable_memory_limit_stop();
++    stop.set_stage(memory_limit_stop_->stage ==
++                           MemoryLimitStop::Stage::kEntryArguments
++                       ? MemoryLimitStopProto::ENTRY_ARGUMENTS
++                       : MemoryLimitStopProto::BUFFER_ASSIGNMENT);
++    stop.set_device_bytes(memory_limit_stop_->device_bytes);
 +  }
  
    if (has_module()) {
      *proto.mutable_hlo_module_with_config() = module().ToProtoWithConfig(
-@@ -1912,6 +1992,9 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+         HloProtoOptions{/*deduplicate_backend_config=*/true});
++    // A finished executable is the same under any limit it fits, as its
++    // persistent cache key is: it carries none (a stopped one keeps its own).
++    if (!memory_limit_stop_.has_value()) {
++      proto.mutable_hlo_module_with_config()
++          ->mutable_config()
++          ->mutable_debug_options()
++          ->clear_xla_gpu_memory_limit_early_exit_bytes();
++    }
+   }
+ 
+   proto.mutable_output_info_map()->Reserve(output_info_.size());
+@@ -1912,6 +2043,10 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
      std::shared_ptr<HloModule> debug_module) {
    Params params;
    params.debug_options = std::move(debug_options);
-+  if (proto.stopped_over_memory_limit_bytes() > 0) {
-+    params.stopped_over_memory_limit = proto.stopped_over_memory_limit_bytes();
++  if (proto.has_memory_limit_stop()) {
++    params.memory_limit_stop =
++        MemoryLimitStopFromProto(proto.memory_limit_stop());
 +  }
    params.enable_debug_info_manager =
        params.debug_options.xla_gpu_executable_embed_debug_info();
    const std::string& binary = proto.binary();
 diff --git a/xla/backends/gpu/runtime/gpu_executable.h b/xla/backends/gpu/runtime/gpu_executable.h
-index 9a91921b..eb556573 100644
+index 9a91921b..87c048cf 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.h
 +++ b/xla/backends/gpu/runtime/gpu_executable.h
-@@ -147,6 +147,11 @@ class GpuExecutable : public HloModuleExecutable {
+@@ -147,11 +147,18 @@ class GpuExecutable : public HloModuleExecutable {
      // that build it lazily. This matches when the buffer assignment used to be
      // available through `Executable::hlo_proto()`.
      bool expose_buffer_assignment_proto = false;
-+    // The device bytes its allocations hold where its compile stopped after
-+    // buffer assignment, over xla_gpu_memory_limit_early_exit_bytes
-+    // (CompileModuleResults::stopped_over_memory_limit): it emitted no code
++    // Where its compile stopped at its device memory limit: it holds no code
 +    // and refuses to execute.
-+    std::optional<int64_t> stopped_over_memory_limit;
++    std::optional<MemoryLimitStop> memory_limit_stop;
    };
  
    static absl::StatusOr<std::unique_ptr<GpuExecutable>> Create(Params params);
-@@ -241,6 +246,12 @@ class GpuExecutable : public HloModuleExecutable {
+   ~GpuExecutable() override;
+ 
++  std::optional<MemoryLimitStop> memory_limit_stop() const override {
++    return memory_limit_stop_;
++  }
++
+   int64_t SizeOfGeneratedCodeInBytes() const override;
+ 
+   absl::string_view name() const override { return module_name_; }
+@@ -241,6 +248,11 @@ class GpuExecutable : public HloModuleExecutable {
        std::optional<absl::Span<const BufferAllocation::Index>>
            persistent_alloc_indices = std::nullopt);
  
 +  // OK where the executable runs; FailedPrecondition where its compile stopped
-+  // after buffer assignment over its memory limit
-+  // (xla_gpu_memory_limit_early_exit_bytes). Every execution asks it before
-+  // allocating any of its buffers, a PjRt client's too.
++  // at its memory limit (memory_limit_stop). Every execution asks it before
++  // allocating any of its buffers.
 +  absl::Status Runnable() const;
 +
    using BufferAllocToDeviceMemoryMap =
        GpuModuleGlobals::BufferAllocToDeviceMemoryMap;
  
-@@ -360,6 +371,7 @@ class GpuExecutable : public HloModuleExecutable {
+@@ -360,6 +372,7 @@ class GpuExecutable : public HloModuleExecutable {
        std::string buffer_allocations_debug_summary,
        bool collective_use_minimal_resource,
        std::optional<GpuTopology> gpu_topology,
-+      std::optional<int64_t> stopped_over_memory_limit,
++      std::optional<MemoryLimitStop> memory_limit_stop,
        ModuleConfigMetadata module_config_metadata);
  
    // GpuExecutable check with either AMD's ISA version, or Nvidia's major minor
-@@ -532,11 +544,35 @@ class GpuExecutable : public HloModuleExecutable {
+@@ -532,11 +545,39 @@ class GpuExecutable : public HloModuleExecutable {
  
    // The GPU topology the executable was compiled for, if known.
    std::optional<GpuTopology> gpu_topology_;
 +
 +  // The device bytes its allocations hold where its compile stopped after
 +  // buffer assignment over its memory limit (Params): executing it fails.
-+  const std::optional<int64_t> stopped_over_memory_limit_;
++  const std::optional<MemoryLimitStop> memory_limit_stop_;
  };
  
  absl::StatusOr<absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>>
@@ -705,8 +800,9 @@ index 9a91921b..eb556573 100644
 +std::optional<int64_t> DeviceBytesOverMemoryLimit(
 +    absl::Span<const BufferAllocation> allocations, int64_t limit);
 +
-+// The device bytes each entry argument of `module` holds at least, where their
-+// sum exceeds `limit` (DebugOptions::xla_gpu_memory_limit_early_exit_bytes):
++// The device bytes the entry arguments of `module` hold at least on each device
++// (a partitioned module's, each argument's largest tile under its sharding),
++// where they exceed `limit` (DebugOptions::xla_gpu_memory_limit_early_exit_bytes):
 +// a compile that cannot fit before it is optimized. Each array is sized as
 +// its elements' storage bits, packed (an s4's half byte, a pred's byte), a
 +// host-memory one not at all, so the sum is never more than its buffer
@@ -715,17 +811,20 @@ index 9a91921b..eb556573 100644
 +// partitioned (its arguments are each device's shards only once SPMD
 +// partitioning has run) or where any entry layout is unset (its memory
 +// spaces unknown, and its executable's layouts not yet stated).
-+std::optional<std::vector<int64_t>> EntryArgumentsOverMemoryLimit(
++std::optional<int64_t> EntryArgumentsOverMemoryLimit(
 +    const HloModule& module, int64_t limit);
++
++// The stop `proto` states (GpuExecutableProto::memory_limit_stop).
++MemoryLimitStop MemoryLimitStopFromProto(const MemoryLimitStopProto& proto);
 +
  }  // namespace gpu
  }  // namespace xla
  
 diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
-index 3dfe8bbd..8a9df48a 100644
+index 1d605239..51e5973d 100644
 --- a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
 +++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
-@@ -3535,6 +3535,22 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+@@ -3397,6 +3397,23 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
    DumpHloModuleIfEnabled(*hlo_module, *results.buffer_assignment,
                           GetDumpName(device_desc));
  
@@ -741,7 +840,8 @@ index 3dfe8bbd..8a9df48a 100644
 +               "emitted";
 +    results.executable =
 +        std::make_unique<SequentialThunk>(Thunk::ThunkInfo{}, ThunkSequence{});
-+    results.stopped_over_memory_limit = over;
++    results.memory_limit_stop =
++        MemoryLimitStop{MemoryLimitStop::Stage::kBufferAssignment, *over};
 +    return results;
 +  }
 +
@@ -749,17 +849,16 @@ index 3dfe8bbd..8a9df48a 100644
            << ": " << hlo_module->GetFingerprint128();
  
 diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.h b/xla/backends/gpu/thunk_emitter/thunk_emitter.h
-index 64aa503e..57fa9c12 100644
+index 3dad4a15..8060d40d 100644
 --- a/xla/backends/gpu/thunk_emitter/thunk_emitter.h
 +++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.h
-@@ -455,6 +455,10 @@ struct CompileModuleResults {
+@@ -426,6 +426,9 @@ struct CompileModuleResults {
    absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo> output_info;
    Shape output_shape;
    std::string module_name;
-+  // The device bytes its buffer assignment holds where they exceed its
-+  // compile's xla_gpu_memory_limit_early_exit_bytes: the compile stopped after
-+  // buffer assignment and `executable` is empty.
-+  std::optional<int64_t> stopped_over_memory_limit;
++  // Where its compile stopped after buffer assignment at its device memory
++  // limit: `executable` is empty.
++  std::optional<MemoryLimitStop> memory_limit_stop;
  };
  
  absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
@@ -791,26 +890,155 @@ index c6dcebe4..ed91f014 100644
      flag_list->push_back(
          tsl::Flag("xla_gpu_enable_pdl",
                    bool_setter_for(&DebugOptions::set_xla_gpu_enable_pdl),
-diff --git a/xla/pjrt/gpu/se_gpu_pjrt_client.cc b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
-index 94a47f0d..4bc6f8a1 100644
---- a/xla/pjrt/gpu/se_gpu_pjrt_client.cc
-+++ b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
-@@ -2731,6 +2731,7 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
-         param_no};
-   };
- 
-+  ABSL_RETURN_IF_ERROR(gpu_exec->Runnable());
-   ABSL_ASSIGN_OR_RETURN(
-       std::unique_ptr<gpu::GpuExecutableBufferAllocator::ExecutionScope>
-           allocation_scope,
-diff --git a/xla/pjrt/pjrt_executable.cc b/xla/pjrt/pjrt_executable.cc
-index 231e7039..e3f2ac4c 100644
---- a/xla/pjrt/pjrt_executable.cc
-+++ b/xla/pjrt/pjrt_executable.cc
-@@ -164,35 +164,31 @@ absl::StatusOr<CompileOptions> CompileOptions::FromProto(
+diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.cc b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
+index d571a95b..7d9c7093 100644
+--- a/xla/pjrt/c_api_client/pjrt_c_api_client.cc
++++ b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
+@@ -2604,6 +2604,12 @@ absl::StatusOr<CompiledMemoryStats> PjRtCApiExecutable::GetCompiledMemoryStats()
+   }
+   stats.serialized_buffer_assignment =
+       metadata.compiled_memory_stats().serialized_buffer_assignment();
++  // The plugin's stop verdict, where it states one: the C API's own stats have
++  // no such field, and an unstated one stays unknown.
++  if (metadata.compiled_memory_stats().has_stopped_at_memory_limit()) {
++    stats.stopped_at_memory_limit =
++        metadata.compiled_memory_stats().stopped_at_memory_limit();
++  }
+   return stats;
  }
  
- bool IsEarlyExitCompilation(const xla::CompileOptions& compile_options) {
+diff --git a/xla/pjrt/common_pjrt_client.cc b/xla/pjrt/common_pjrt_client.cc
+index 2d65d8ab..b6b65fa8 100644
+--- a/xla/pjrt/common_pjrt_client.cc
++++ b/xla/pjrt/common_pjrt_client.cc
+@@ -3897,6 +3897,23 @@ RecvCallback WrapRecvCallbackForMajorToMinorLayout(
+ 
+ }  // namespace
+ 
++absl::Status CommonPjRtLoadedExecutable::Admitted() const {
++  if (!executable_.IsConcrete()) {
++    return absl::OkStatus();
++  }
++  absl::call_once(admitted_once_, [this] {
++    absl::StatusOr<CompiledMemoryStats> stats =
++        executable_->GetCompiledMemoryStats();
++    if (stats.ok() && stats->stopped_at_memory_limit.value_or(false)) {
++      admitted_ = absl::FailedPreconditionError(absl::StrCat(
++          "Executable ", executable_->name(),
++          " was compiled under xla_gpu_memory_limit_early_exit_bytes, past "
++          "which its compile stopped and emitted no code: it does not run"));
++    }
++  });
++  return admitted_;
++}
++
+ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
+     ExecuteLaunchArgs& launch_args,
+     absl::Span<PjRtBuffer* const> argument_handles, xla::RunId run_id,
+@@ -3935,6 +3952,8 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
+   launch_args.extra_deps.reserve(argument_handles.size());
+   launch_args.control_deps.reserve(argument_handles.size());
+ 
++  ABSL_RETURN_IF_ERROR(Admitted());
++
+   bool is_error = false;
+   ABSL_RETURN_IF_ERROR(CommonPjRtClient::PrepareArguments(
+       options, argument_handles, ParametersThatMayBeDonated(),
+diff --git a/xla/pjrt/common_pjrt_client.h b/xla/pjrt/common_pjrt_client.h
+index 32c7cbb8..521eb053 100644
+--- a/xla/pjrt/common_pjrt_client.h
++++ b/xla/pjrt/common_pjrt_client.h
+@@ -29,6 +29,7 @@ limitations under the License.
+ #include <vector>
+ 
+ #include "absl/base/attributes.h"
++#include "absl/base/call_once.h"
+ #include "absl/base/nullability.h"
+ #include "absl/base/thread_annotations.h"
+ #include "absl/container/flat_hash_map.h"
+@@ -1028,6 +1029,13 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
+ 
+   ~CommonPjRtLoadedExecutable() override { Delete(); }
+ 
++  // OK where this executable runs; FailedPrecondition where its compile stopped
++  // at its device memory limit (CompiledMemoryStats::stopped_at_memory_limit,
++  // xla_gpu_memory_limit_early_exit_bytes) and emitted no code. Asked at
++  // admission, before any output buffer is allocated, so such an executable is
++  // refused as stopped rather than failing an allocation it never needed.
++  absl::Status Admitted() const;
++
+   CommonPjRtClient* client() const override { return client_; }
+ 
+   absl::Span<PjRtDevice* const> addressable_devices() const override {
+@@ -1344,6 +1352,9 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
+   bool dump_hlo_snapshots_ = false;
+ 
+   tsl::AsyncValueRef<PjRtExecutable> executable_;
++  // `Admitted`'s verdict, read from the executable's memory stats once.
++  mutable absl::once_flag admitted_once_;
++  mutable absl::Status admitted_;
+   PjRtExecutableLoadStateRef load_state_;
+ };
+ 
+diff --git a/xla/pjrt/compiled_memory_stats.h b/xla/pjrt/compiled_memory_stats.h
+index fb1f76ff..25848834 100644
+--- a/xla/pjrt/compiled_memory_stats.h
++++ b/xla/pjrt/compiled_memory_stats.h
+@@ -17,6 +17,7 @@ limitations under the License.
+ #define XLA_PJRT_COMPILED_MEMORY_STATS_H_
+ 
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ 
+ #include "absl/base/nullability.h"
+@@ -54,6 +55,12 @@ struct CompiledMemoryStats {
+ 
+   std::string serialized_buffer_assignment;
+ 
++  // Whether the compile stopped at its device memory limit
++  // (DebugOptions::xla_gpu_memory_limit_early_exit_bytes): its executable
++  // states its memory and refuses to run. nullopt where the executable cannot
++  // say (a plugin that states no such field): unknown, never finished.
++  std::optional<bool> stopped_at_memory_limit;
++
+   std::string DebugString() const;
+ 
+   CompiledMemoryStatsProto ToProto() const;
+diff --git a/xla/pjrt/pjrt_client.cc b/xla/pjrt/pjrt_client.cc
+index 819d7e21..64af5a81 100644
+--- a/xla/pjrt/pjrt_client.cc
++++ b/xla/pjrt/pjrt_client.cc
+@@ -299,7 +299,10 @@ std::string CompiledMemoryStats::DebugString() const {
+       output_size_in_bytes, alias_size_in_bytes, temp_size_in_bytes,
+       host_generated_code_size_in_bytes, host_argument_size_in_bytes,
+       host_output_size_in_bytes, host_alias_size_in_bytes,
+-      host_temp_size_in_bytes);
++      host_temp_size_in_bytes) +
++         (stopped_at_memory_limit.value_or(false)
++              ? " stopped at its memory limit"
++              : "");
+ }
+ 
+ // Defining the first virtual non-pure method, which is usually the virtual
+diff --git a/xla/pjrt/pjrt_executable.cc b/xla/pjrt/pjrt_executable.cc
+index 231e7039..de8e9cdf 100644
+--- a/xla/pjrt/pjrt_executable.cc
++++ b/xla/pjrt/pjrt_executable.cc
+@@ -28,6 +28,8 @@ limitations under the License.
+ #include "absl/container/flat_hash_map.h"
+ #include "absl/log/check.h"
+ #include "absl/log/log.h"
++#include "absl/strings/strip.h"
++#include "absl/strings/ascii.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
+@@ -163,36 +165,56 @@ absl::StatusOr<CompileOptions> CompileOptions::FromProto(
+   return output;
+ }
+ 
+-bool IsEarlyExitCompilation(const xla::CompileOptions& compile_options) {
 -  bool early_exit_with_layouts =
 -      compile_options.executable_build_options.has_debug_options() &&
 -      compile_options.executable_build_options.debug_options()
@@ -835,37 +1063,97 @@ index 231e7039..e3f2ac4c 100644
 -          early_exit_point = override_point;
 -        }
 -      }
-+  // The options as a compile applies them: its debug options with its early
-+  // exit's overrides applied by `CompileOptions::ApplyOption`, XLA's own
-+  // parser (a bool or its string, an enum's name, its number or its numeral),
-+  // since some callers never call ApplyAllOptionOverrides. An override the
-+  // parser refuses leaves the option as it was.
++namespace {
++
++// `compile_options`' debug options as a compile applies them, with the
++// overrides of `keys` applied by `CompileOptions::ApplyOption`, XLA's own
++// parser (a bool or its string, an enum's name, its number or its numeral),
++// since some callers never call ApplyAllOptionOverrides; an override named
++// with leading dashes is the option's too. An override the parser refuses
++// leaves the option as it was. nullopt where there are no debug options and no
++// such override.
++std::optional<DebugOptions> AppliedDebugOptions(
++    const xla::CompileOptions& compile_options,
++    absl::Span<const absl::string_view> keys) {
 +  xla::CompileOptions applied;
 +  if (compile_options.executable_build_options.has_debug_options()) {
 +    *applied.executable_build_options.mutable_debug_options() =
 +        compile_options.executable_build_options.debug_options();
 +  }
 +  for (const auto& [key, value] : compile_options.env_option_overrides) {
-+    if (key == "xla_early_exit_with_layouts" ||
-+        key == "xla_gpu_experimental_early_exit") {
-+      applied.ApplyOption(key, value).IgnoreError();
++    absl::string_view name = absl::StripLeadingAsciiWhitespace(key);
++    while (absl::ConsumePrefix(&name, "-")) {
++    }
++    if (std::find(keys.begin(), keys.end(), name) != keys.end()) {
++      applied.ApplyOption(std::string(name), value).IgnoreError();
      }
    }
--
++  if (!applied.executable_build_options.has_debug_options()) {
++    return std::nullopt;
++  }
++  return applied.executable_build_options.debug_options();
++}
++
++}  // namespace
++
++bool IsEarlyExitCompilation(const xla::CompileOptions& compile_options) {
++  std::optional<DebugOptions> debug_options = AppliedDebugOptions(
++      compile_options,
++      {"xla_early_exit_with_layouts", "xla_gpu_experimental_early_exit"});
++  return debug_options.has_value() &&
++         (debug_options->xla_early_exit_with_layouts() ||
++          debug_options->xla_gpu_experimental_early_exit() !=
++              DebugOptions::EARLY_EXIT_POINT_UNSET);
++}
+ 
 -  return early_exit_with_layouts ||
 -         early_exit_point != DebugOptions::EARLY_EXIT_POINT_UNSET;
-+  // No debug options, and no override of these: no early exit.
-+  if (!applied.executable_build_options.has_debug_options()) {
-+    return false;
-+  }
-+  const xla::DebugOptions& debug_options =
-+      applied.executable_build_options.debug_options();
-+  return debug_options.xla_early_exit_with_layouts() ||
-+         debug_options.xla_gpu_experimental_early_exit() !=
-+             DebugOptions::EARLY_EXIT_POINT_UNSET;
++int64_t MemoryLimitEarlyExitBytes(const xla::CompileOptions& compile_options) {
++  std::optional<DebugOptions> debug_options = AppliedDebugOptions(
++      compile_options, {"xla_gpu_memory_limit_early_exit_bytes"});
++  return debug_options.has_value()
++             ? std::max<int64_t>(
++                   debug_options->xla_gpu_memory_limit_early_exit_bytes(), 0)
++             : 0;
  }
  
  MultiSliceConfig::~MultiSliceConfig() = default;
+@@ -300,6 +322,9 @@ CompiledMemoryStatsProto CompiledMemoryStats::ToProto() const {
+   proto.set_total_allocation_bytes(total_allocation_bytes);
+   proto.set_indefinite_allocations(indefinite_allocations);
+   proto.set_peak_unpadded_heap_bytes(peak_unpadded_heap_bytes);
++  if (stopped_at_memory_limit.has_value()) {
++    proto.set_stopped_at_memory_limit(*stopped_at_memory_limit);
++  }
+   return proto;
+ }
+ 
+@@ -323,6 +348,9 @@ CompiledMemoryStats CompiledMemoryStats::FromProto(
+   stats.total_allocation_bytes = proto.total_allocation_bytes();
+   stats.indefinite_allocations = proto.indefinite_allocations();
+   stats.peak_unpadded_heap_bytes = proto.peak_unpadded_heap_bytes();
++  if (proto.has_stopped_at_memory_limit()) {
++    stats.stopped_at_memory_limit = proto.stopped_at_memory_limit();
++  }
+   return stats;
+ }
+ 
+diff --git a/xla/pjrt/pjrt_executable.h b/xla/pjrt/pjrt_executable.h
+index 414d1cad..7de8dc22 100644
+--- a/xla/pjrt/pjrt_executable.h
++++ b/xla/pjrt/pjrt_executable.h
+@@ -176,6 +176,11 @@ struct CompileOptions {
+ // Returns true if the compilation is an early exit compilation.
+ bool IsEarlyExitCompilation(const xla::CompileOptions& compile_options);
+ 
++// The xla_gpu_memory_limit_early_exit_bytes a compile under `compile_options`
++// takes, as the compile applies its options (its last override, else its debug
++// option): 0 where none, or none positive, is given.
++int64_t MemoryLimitEarlyExitBytes(const xla::CompileOptions& compile_options);
++
+ struct LoadOptions {
+   // Origin of the subslice of the target topology to run computation on.
+   std::optional<xla::PjRtDeviceDimensions> computation_origin;
 diff --git a/xla/pjrt/pjrt_executable_test.cc b/xla/pjrt/pjrt_executable_test.cc
 index 7e2e02d6..a9a567ad 100644
 --- a/xla/pjrt/pjrt_executable_test.cc
@@ -893,18 +1181,218 @@ index 7e2e02d6..a9a567ad 100644
  TEST(IsEarlyExitCompilationTest, CombinedEnvOptionOverrides) {
    CompileOptions options;
    options.env_option_overrides = {
+diff --git a/xla/pjrt/proto/executable_metadata.proto b/xla/pjrt/proto/executable_metadata.proto
+index 3429008d..8a5c6b9e 100644
+--- a/xla/pjrt/proto/executable_metadata.proto
++++ b/xla/pjrt/proto/executable_metadata.proto
+@@ -42,6 +42,12 @@ message CompiledMemoryStatsProto {
+ 
+   bytes serialized_buffer_assignment = 13;
+ 
++  // Whether the compile stopped at its device memory limit
++  // (DebugOptions.xla_gpu_memory_limit_early_exit_bytes); absent where the
++  // executable cannot say. Numbered apart from upstream's next ids, which a
++  // fork's field would meet.
++  optional bool stopped_at_memory_limit = 100001;
++
+   reserved 6, 12;
+ 
+   // Next ID: 16
+diff --git a/xla/pjrt/se/stream_executor_executable.cc b/xla/pjrt/se/stream_executor_executable.cc
+index 8e3fdf93..a5572d7d 100644
+--- a/xla/pjrt/se/stream_executor_executable.cc
++++ b/xla/pjrt/se/stream_executor_executable.cc
+@@ -69,6 +69,21 @@ namespace xla {
+ namespace {
+ constexpr absl::string_view kPjRtStreamExecutorClientName =
+     "PjRtStreamExecutorClient";
++
++// `options` as a finished compile serializes them: with no
++// xla_gpu_memory_limit_early_exit_bytes, as an override or a debug option, so
++// its bytes are the same under any limit it fits, as its persistent cache key
++// is. A compile stopped at its limit keeps it.
++CompileOptionsProto WithoutMemoryLimit(CompileOptionsProto options) {
++  options.mutable_executable_build_options()
++      ->mutable_debug_options()
++      ->clear_xla_gpu_memory_limit_early_exit_bytes();
++  for (absl::string_view name : {"xla_gpu_memory_limit_early_exit_bytes",
++                                 "--xla_gpu_memory_limit_early_exit_bytes"}) {
++    options.mutable_env_option_overrides()->erase(std::string(name));
++  }
++  return options;
++}
+ }  // namespace
+ 
+ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+@@ -85,6 +100,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+     return result;
+   }
+   std::string serialized;
++  bool stopped = false;
+   if (std::holds_alternative<std::unique_ptr<CompiledModule>>(executables_)) {
+     const auto& aot_executable =
+         std::get<std::unique_ptr<CompiledModule>>(executables_);
+@@ -92,6 +108,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+       return absl::InternalError("No local executable");
+     }
+     ABSL_ASSIGN_OR_RETURN(serialized, aot_executable->SerializeAsString());
++    stopped = aot_executable->memory_limit_stop().has_value();
+   } else {
+     const auto& local_executable =
+         std::get<std::shared_ptr<LocalExecutable>>(executables_);
+@@ -99,6 +116,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+       return absl::InternalError("No local executable");
+     }
+     Executable* built_executable = local_executable->executable();
++    stopped = built_executable->memory_limit_stop().has_value();
+     CHECK(local_client_ != nullptr);
+     ABSL_ASSIGN_OR_RETURN(
+         std::unique_ptr<CompiledModule> aot_result,
+@@ -113,8 +131,10 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+   }
+   ExecutableAndOptionsProto proto;
+   *proto.mutable_serialized_executable() = std::move(serialized);
+-  ABSL_ASSIGN_OR_RETURN(*proto.mutable_compile_options(),
++  ABSL_ASSIGN_OR_RETURN(CompileOptionsProto options,
+                         compile_options_.ToProto());
++  *proto.mutable_compile_options() =
++      stopped ? std::move(options) : WithoutMemoryLimit(std::move(options));
+   *proto.mutable_pjrt_client_name() = kPjRtStreamExecutorClientName;
+   std::string result;
+   ABSL_RETURN_IF_ERROR(WriteSplitExecutableAndOptions(
+@@ -233,6 +253,8 @@ StreamExecutorExecutable::GetCompiledMemoryStats() const {
+       local_exec->executable()->GetAllocations(), /*assignment=*/nullptr);
+   memory_stats.generated_code_size_in_bytes =
+       SizeOfGeneratedCodeInBytesLocked();
++  StateMemoryLimitStop(local_exec->executable()->memory_limit_stop(),
++                       memory_stats);
+   return memory_stats;
+ }
+ 
+diff --git a/xla/service/compiled_module.h b/xla/service/compiled_module.h
+index 0780e3af..4fd28a11 100644
+--- a/xla/service/compiled_module.h
++++ b/xla/service/compiled_module.h
+@@ -17,6 +17,7 @@ limitations under the License.
+ #define XLA_SERVICE_COMPILED_MODULE_H_
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ #include "absl/status/status.h"
+@@ -37,6 +38,18 @@ namespace xla {
+ 
+ class Executable;
+ 
++// States `stop` in `stats`, an executable's memory stats: whether its compile
++// stopped, and, where it stopped at its entry arguments, those, the one fact
++// it reached (no buffer assignment states them).
++inline void StateMemoryLimitStop(const std::optional<MemoryLimitStop>& stop,
++                                 CompiledMemoryStats& stats) {
++  stats.stopped_at_memory_limit = stop.has_value();
++  if (stop.has_value() &&
++      stop->stage == MemoryLimitStop::Stage::kEntryArguments) {
++    stats.argument_size_in_bytes = stop->device_bytes;
++  }
++}
++
+ // Abstract superclass describing the result of an ahead-of-time compilation.
+ class CompiledModule {
+  public:
+@@ -55,6 +68,13 @@ class CompiledModule {
+     return absl::UnimplementedError("GetCompiledMemoryStats is not supported.");
+   }
+ 
++  // Where its compile stopped at its device memory limit (MemoryLimitStop):
++  // it holds no code and does not run. nullopt for one that finished, and for
++  // a backend with no such limit.
++  virtual std::optional<MemoryLimitStop> memory_limit_stop() const {
++    return std::nullopt;
++  }
++
+   // Returns the optimized HLO module if one was computed and the implementation
+   // supports it.
+   virtual const HloModule* optimized_module() const = 0;
+diff --git a/xla/service/executable.h b/xla/service/executable.h
+index ea914fbc..a07a45da 100644
+--- a/xla/service/executable.h
++++ b/xla/service/executable.h
+@@ -18,6 +18,7 @@ limitations under the License.
+ 
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -264,6 +265,21 @@ class ExecutionOutput {
+ //
+ // Executables that keep the HloModule they were compiled from, and answer the
+ // metadata queries from it, should derive from `HloModuleExecutable`.
++// Where a compile under its device memory limit
++// (DebugOptions::xla_gpu_memory_limit_early_exit_bytes) stopped, and the device
++// bytes it reached there: its executable emits no code and does not run.
++struct MemoryLimitStop {
++  enum class Stage {
++    // Before optimizing: its entry arguments alone, `device_bytes`, are over.
++    kEntryArguments,
++    // After buffer assignment: its argument + output - alias + temp bytes,
++    // `device_bytes`, are over; its buffer assignment is whole.
++    kBufferAssignment,
++  };
++  Stage stage;
++  int64_t device_bytes;
++};
++
+ class Executable {
+  public:
+   virtual ~Executable() = default;
+@@ -369,6 +385,13 @@ class Executable {
+   // Does not include the size of used libraries (e.g. cuDNN, Eigen, etc.).
+   virtual int64_t SizeOfGeneratedCodeInBytes() const;
+ 
++  // Where its compile stopped at its device memory limit (MemoryLimitStop):
++  // such an executable holds no code and does not run. nullopt for one that
++  // finished, and for a backend with no such limit.
++  virtual std::optional<MemoryLimitStop> memory_limit_stop() const {
++    return std::nullopt;
++  }
++
+   // Dumping helpers.
+   void set_hlo_proto(std::unique_ptr<xla::HloProto> hlo_proto) {
+     // Despite the mutex lock, this function is NOT thread-safe.
 diff --git a/xla/service/gpu/gpu_executable.proto b/xla/service/gpu/gpu_executable.proto
-index 5b1c40b7..c14c515c 100644
+index 5b1c40b7..66787783 100644
 --- a/xla/service/gpu/gpu_executable.proto
 +++ b/xla/service/gpu/gpu_executable.proto
-@@ -127,5 +127,10 @@ message GpuExecutableProto {
+@@ -28,6 +28,17 @@ import "xla/stream_executor/device_description.proto";
+ import "xla/xla.proto";
+ import "xla/xla_data.proto";
+ 
++// xla::MemoryLimitStop: where a compile under its device memory limit stopped,
++// and the device bytes it reached there.
++message MemoryLimitStopProto {
++  enum Stage {
++    ENTRY_ARGUMENTS = 0;
++    BUFFER_ASSIGNMENT = 1;
++  }
++  Stage stage = 1;
++  int64 device_bytes = 2;
++}
++
+ // Serialized representation of a GPU executable, used for AOT compilation.
+ //
+ // There's a legacy and a new version of this proto, see
+@@ -127,5 +138,11 @@ message GpuExecutableProto {
    // serialized before this field was introduced (cl/989587532).
    optional xla.GpuTopologyProto gpu_topology = 17;
  
-+  // The device bytes its allocations hold where its compile stopped after
-+  // buffer assignment, over xla_gpu_memory_limit_early_exit_bytes: it emitted
-+  // no code and executing it fails. 0 for an executable that finished.
-+  int64 stopped_over_memory_limit_bytes = 18;
++  // Where its compile stopped at its device memory limit
++  // (xla_gpu_memory_limit_early_exit_bytes): it holds no code and does not
++  // run. Unset for an executable that finished. Numbered apart from upstream's
++  // next ids, which a fork's field would meet.
++  optional MemoryLimitStopProto memory_limit_stop = 100001;
 +
    reserved 7;
  }

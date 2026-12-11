@@ -1,21 +1,35 @@
+diff --git a/xla/hlo/transforms/collectives/BUILD b/xla/hlo/transforms/collectives/BUILD
+index 3b694339..ed588c2e 100644
+--- a/xla/hlo/transforms/collectives/BUILD
++++ b/xla/hlo/transforms/collectives/BUILD
+@@ -660,6 +660,7 @@ cc_library(
+         "//xla/hlo/ir:hlo",
+         "//xla/hlo/pass:hlo_pass",
+         "//xla/hlo/transforms:change_op_data_type",
++        "//xla/hlo/utils:reduction_kind_utils",
+         "@com_google_absl//absl/container:flat_hash_set",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings",
 diff --git a/xla/hlo/transforms/collectives/all_reduce_promotion.cc b/xla/hlo/transforms/collectives/all_reduce_promotion.cc
-index 51013634..f788a891 100644
+index 51013634..d14c52ff 100644
 --- a/xla/hlo/transforms/collectives/all_reduce_promotion.cc
 +++ b/xla/hlo/transforms/collectives/all_reduce_promotion.cc
-@@ -60,9 +60,14 @@ std::unique_ptr<HloInstruction> CloneAllReduce(
-         /*parameter_number=*/0, ShapeUtil::MakeShape(type, {}), "x"));
+@@ -28,6 +28,7 @@ limitations under the License.
+ #include "xla/hlo/ir/hlo_instruction.h"
+ #include "xla/hlo/ir/hlo_module.h"
+ #include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/utils/reduction_kind_utils.h"
+ #include "xla/shape.h"
+ #include "xla/shape_util.h"
+ #include "xla/xla_data.pb.h"
+@@ -61,8 +62,8 @@ std::unique_ptr<HloInstruction> CloneAllReduce(
      auto y = promoted.AddInstruction(HloInstruction::CreateParameter(
          /*parameter_number=*/1, ShapeUtil::MakeShape(type, {}), "y"));
-+    // A reducer whose root copies its reduction (a sharding exported onto a
-+    // region's root is a copy that holds it) reduces by the copied operation.
-+    const HloInstruction* reduction = to_apply->root_instruction();
-+    while (reduction->opcode() == HloOpcode::kCopy) {
-+      reduction = reduction->operand(0);
-+    }
      promoted.AddInstruction(HloInstruction::CreateBinary(
 -        ShapeUtil::MakeShape(type, {}), to_apply->root_instruction()->opcode(),
 -        x, y));
-+        ShapeUtil::MakeShape(type, {}), reduction->opcode(), x, y));
++        ShapeUtil::MakeShape(type, {}), ReductionRoot(to_apply)->opcode(), x,
++        y));
      return inst->GetModule()->AddEmbeddedComputation(promoted.Build());
    }();
    new_inst->set_to_apply(to_apply_promoted);
@@ -73,18 +87,41 @@ index 140165e7..225e2660 100644
    absl::string_view hlo_text = R"(
    HloModule test
 diff --git a/xla/hlo/utils/reduction_kind_utils.cc b/xla/hlo/utils/reduction_kind_utils.cc
-index ff6de5c3..5a261cb9 100644
+index ff6de5c3..6ead9907 100644
 --- a/xla/hlo/utils/reduction_kind_utils.cc
 +++ b/xla/hlo/utils/reduction_kind_utils.cc
-@@ -66,6 +66,11 @@ std::optional<ReductionKind> MatchReductionComputation(
-     const HloComputation* computation) {
-   namespace m = match;
-   const HloInstruction* root = computation->root_instruction();
-+  // A root that copies the reduction (a sharding exported onto a region's root
-+  // is a copy that holds it) is that reduction.
+@@ -62,10 +62,18 @@ std::optional<ReductionKind> MatchReductionInstruction(
+   return OpcodeToReductionKind(hlo->opcode(), type);
+ }
+ 
++const HloInstruction* ReductionRoot(const HloComputation* computation) {
++  const HloInstruction* root = computation->root_instruction();
 +  while (root->opcode() == HloOpcode::kCopy) {
 +    root = root->operand(0);
 +  }
++  return root;
++}
++
+ std::optional<ReductionKind> MatchReductionComputation(
+     const HloComputation* computation) {
+   namespace m = match;
+-  const HloInstruction* root = computation->root_instruction();
++  const HloInstruction* root = ReductionRoot(computation);
    auto kind = MatchReductionInstruction(root);
    if (kind && !Match(root, m::Op()
                                 .WithBinaryOperandsAnyOrder(m::Parameter(0),
+diff --git a/xla/hlo/utils/reduction_kind_utils.h b/xla/hlo/utils/reduction_kind_utils.h
+index 70dffce2..b5d01660 100644
+--- a/xla/hlo/utils/reduction_kind_utils.h
++++ b/xla/hlo/utils/reduction_kind_utils.h
+@@ -39,6 +39,10 @@ std::optional<ReductionKind> OpcodeToReductionKind(HloOpcode hlo_opcode,
+ std::optional<ReductionKind> MatchReductionInstruction(
+     const HloInstruction* hlo);
+ 
++// The instruction a reducer `computation` reduces by: its root, past the
++// copies that hold a sharding exported onto a region's root.
++const HloInstruction* ReductionRoot(const HloComputation* computation);
++
+ // Attempts to match computation to one of the possible cases in ReductionKind.
+ std::optional<ReductionKind> MatchReductionComputation(
+     const HloComputation* computation);

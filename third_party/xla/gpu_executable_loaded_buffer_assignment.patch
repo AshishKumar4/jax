@@ -1,26 +1,19 @@
 diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
-index 568a74cf..7475272c 100644
+index e32157a0..942a6af6 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable.cc
-@@ -2142,7 +2142,17 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+@@ -2186,6 +2186,11 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
        params.executable_abi_version,
        se::ExecutableAbiVersion::FromProto(proto.executable_abi_version()));
  
--  return CreateImpl(std::move(params), std::move(module_config_metadata));
-+  ABSL_ASSIGN_OR_RETURN(
-+      std::unique_ptr<GpuExecutable> executable,
-+      CreateImpl(std::move(params), std::move(module_config_metadata)));
 +  // An executable compiled with its debug info exposes its buffer assignment
 +  // (`GpuCompiler::RunBackend`), which a client's CompiledMemoryStats read;
 +  // one loaded from its proto exposes the assignment it was serialized with
 +  // alike, its module beside it.
-+  if (executable->has_module()) {
-+    executable->expose_buffer_assignment_proto_ = true;
-+  }
-+  return executable;
++  params.expose_buffer_assignment_proto = params.debug_module != nullptr;
+   return CreateImpl(std::move(params), std::move(module_config_metadata));
  }
  
- static absl::StatusOr<ExecutableBuildOptionsProto>
 diff --git a/xla/backends/gpu/runtime/gpu_executable_test.cc b/xla/backends/gpu/runtime/gpu_executable_test.cc
 index 06309ae3..0ffddaa5 100644
 --- a/xla/backends/gpu/runtime/gpu_executable_test.cc

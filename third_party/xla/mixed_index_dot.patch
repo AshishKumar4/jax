@@ -1,24 +1,132 @@
 diff --git a/xla/backends/gpu/hlo/transforms/scatter_determinism_expander.cc b/xla/backends/gpu/hlo/transforms/scatter_determinism_expander.cc
-index 0348effa..fe3febbe 100644
+index 0348effa..93c4b490 100644
 --- a/xla/backends/gpu/hlo/transforms/scatter_determinism_expander.cc
 +++ b/xla/backends/gpu/hlo/transforms/scatter_determinism_expander.cc
-@@ -161,8 +161,12 @@ HloInstruction* FlattenIndices(
+@@ -16,6 +16,7 @@ limitations under the License.
+ #include "xla/backends/gpu/hlo/transforms/scatter_determinism_expander.h"
+ 
+ #include <cstdint>
++#include <limits>
+ #include <optional>
+ #include <vector>
+ 
+@@ -130,9 +131,23 @@ absl::StatusOr<HloInstruction*> CreateBoundTensor(
+                             PrimitiveType_Name(type));
+ }
+ 
++// The type of the key a scatter's index tuples are linearized to, sorted and
++// grouped by (FlattenIndices): the indices' own, where every linear address
++// of the operand and the out-of-bounds value past them (the operand's size)
++// fit it, else S64. One index column is its own key.
++PrimitiveType LinearKeyType(const Shape& indices,
++                            absl::Span<const int64_t> operand_dims) {
++  if (indices.dimensions(1) == 1 || indices.element_type() == S64 ||
++      Product(operand_dims) <= std::numeric_limits<int32_t>::max()) {
++    return indices.element_type();
++  }
++  return S64;
++}
++
+ // indices shape: (num_indices, num_dims)
+ // updates shape: (num_indices,)
+ // scatter_dims_to_operand_dims: maps each index column to its operand dimension
++// Returns each index tuple's linear key, in LinearKeyType.
+ HloInstruction* FlattenIndices(
+     HloComputation* parent, HloInstruction* indices,
+     absl::Span<const int64_t> operand_dims,
+@@ -161,12 +176,25 @@ HloInstruction* FlattenIndices(
      int64_t operand_dim = scatter_dims_to_operand_dims[i];
      strides(i, 0) = operand_strides[operand_dim];
    }
 -  auto strides_tensor = parent->AddInstruction(HloInstruction::CreateConstant(
 -      LiteralUtil::CreateR2FromArray2D<int64_t>(strides)));
-+  // The strides in the indices' type, so the dot multiplies one type.
-+  auto strides_tensor = parent->AddInstruction(HloInstruction::CreateConvert(
-+      ShapeUtil::MakeShape(indices->shape().element_type(),
-+                           {num_index_cols, 1}),
++  // The indices and strides in the key's type, so the dot multiplies and sums
++  // in one type that holds every address.
++  const PrimitiveType key_type =
++      LinearKeyType(indices->shape(), operand_dims);
++  if (indices->shape().element_type() != key_type) {
++    indices = parent->AddInstruction(HloInstruction::CreateConvert(
++        ShapeUtil::ChangeElementType(indices->shape(), key_type), indices));
++  }
++  HloInstruction* strides_tensor =
 +      parent->AddInstruction(HloInstruction::CreateConstant(
-+          LiteralUtil::CreateR2FromArray2D<int64_t>(strides)))));
++          LiteralUtil::CreateR2FromArray2D<int64_t>(strides)));
++  if (key_type != S64) {
++    strides_tensor = parent->AddInstruction(HloInstruction::CreateConvert(
++        ShapeUtil::MakeShape(key_type, {num_index_cols, 1}), strides_tensor));
++  }
  
    // Calculate the flattened indices via dot product
-   auto dot_shape = ShapeUtil::MakeShape(indices->shape().element_type(),
+-  auto dot_shape = ShapeUtil::MakeShape(indices->shape().element_type(),
+-                                        {indices->shape().dimensions(0), 1});
++  auto dot_shape =
++      ShapeUtil::MakeShape(key_type, {indices->shape().dimensions(0), 1});
+   DotDimensionNumbers dim_numbers;
+   dim_numbers.add_lhs_contracting_dimensions(1);
+   dim_numbers.add_rhs_contracting_dimensions(0);
+@@ -181,11 +209,13 @@ HloInstruction* FlattenIndices(
+ 
+ // Computation for sorting the scalar scatter indices and updates together
+ static HloComputation* SortingComparison(HloModule* module,
++                                         const PrimitiveType key_type,
+                                          const PrimitiveType indices_type,
+                                          const PrimitiveType updates_type,
+                                          int64_t num_updates,
+                                          bool has_scalar_indices) {
+-  Shape key_shape = ShapeUtil::MakeShape(indices_type, {});
++  Shape key_shape = ShapeUtil::MakeShape(key_type, {});
++  Shape permutation_shape = ShapeUtil::MakeShape(indices_type, {});
+   Shape update_shape = ShapeUtil::MakeShape(updates_type, {});
+   HloComputation::Builder builder("sorting_computation");
+   auto param0 = builder.AddInstruction(
+@@ -202,9 +232,9 @@ static HloComputation* SortingComparison(HloModule* module,
+   }
+   if (!has_scalar_indices) {
+     builder.AddInstruction(HloInstruction::CreateParameter(
+-        param_count, key_shape, "lhs_permutation"));
++        param_count, permutation_shape, "lhs_permutation"));
+     builder.AddInstruction(HloInstruction::CreateParameter(
+-        param_count + 1, key_shape, "rhs_permutation"));
++        param_count + 1, permutation_shape, "rhs_permutation"));
+   }
+   builder.AddInstruction(
+       HloInstruction::CreateCompare(ShapeUtil::MakeShape(PRED, {}), param0,
+@@ -239,11 +269,11 @@ static std::vector<HloInstruction*> SortIndicesAndUpdates(
+   const Shape update_shape = ShapeUtil::MakeShape(updates_shape.element_type(),
+                                                   single_update_dimensions);
+ 
+-  const Shape& scalar_index_shape =
+-      ShapeUtil::MakeShape(indices_shape.element_type(), {num_indices});
++  const Shape& scalar_index_shape = scalar_indices->shape();
+   auto* comparison = SortingComparison(
+-      scatter->GetModule(), indices_shape.element_type(),
+-      updates_shape.element_type(), scatter_updates.size(), has_scalar_indices);
++      scatter->GetModule(), scalar_index_shape.element_type(),
++      indices_shape.element_type(), updates_shape.element_type(),
++      scatter_updates.size(), has_scalar_indices);
+ 
+   // The sorting operation contains the scalar indices and the updates, and if
+   // the scatter indices were not scalar, the sorting operation will also
+@@ -424,14 +454,14 @@ static HloInstruction* FindLastOccurrenceIndices(
+     HloInstruction* scatter, HloComputation* parent, int64_t num_indices,
+     HloInstruction* out_of_bound_tensor) {
+   int64_t indices_len = sorted_indices->shape().dimensions(0);
+-  const PrimitiveType& indices_type = sorted_indices->shape().element_type();
++  const PrimitiveType key_type = sorted_scalar_indices->shape().element_type();
+   auto* sorted_indices_preceding_part =
+       parent->AddInstruction(HloInstruction::CreateSlice(
+-          ShapeUtil::MakeShape(indices_type, {indices_len - 1}),
++          ShapeUtil::MakeShape(key_type, {indices_len - 1}),
+           sorted_scalar_indices, {0}, {indices_len - 1}, {1}));
+   auto* sorted_indices_following_part =
+       parent->AddInstruction(HloInstruction::CreateSlice(
+-          ShapeUtil::MakeShape(indices_type, {indices_len - 1}),
++          ShapeUtil::MakeShape(key_type, {indices_len - 1}),
+           sorted_scalar_indices, {1}, {indices_len}, {1}));
+   auto* indices_mask_without_padding =
+       parent->AddInstruction(HloInstruction::CreateCompare(
 diff --git a/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc b/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc
-index 1660697d..88dd85b3 100644
+index 1660697d..9a4277be 100644
 --- a/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc
 @@ -27,6 +27,7 @@ limitations under the License.
@@ -29,16 +137,25 @@ index 1660697d..88dd85b3 100644
  #include "xla/hlo/testlib/test.h"
  #include "xla/literal.h"
  #include "xla/primitive_util.h"
-@@ -333,6 +334,52 @@ TEST_P(ScatterDeterminismExpanderTest,
+@@ -306,7 +307,7 @@ TEST_P(ScatterDeterminismExpanderTest,
+       operand = f32[3, 3] constant({{0, 0, 0}, {0, 0, 0}, {0, 0, 0}})
+       indices = $0[3, 2] constant({{0, 0}, {1, 1}, {2,2}})
+       updates = f32[3] constant({2, 1, 3})
+-      ROOT scatter.48 = f32[3,3] scatter(operand, indices, updates),
++      ROOT scatter.48 = f32[] scatter(operand, indices, updates),
+         update_window_dims={}, inserted_window_dims={0, 1},
+         scatter_dims_to_operand_dims={0, 1}, index_vector_dim=1,
+         to_apply=scatter_computation
+@@ -333,6 +334,59 @@ TEST_P(ScatterDeterminismExpanderTest,
    EXPECT_EQ(actual_result, expected_result);
  }
  
 +TEST_P(ScatterDeterminismExpanderTest,
-+       FlattenedIndicesAreComputedInTheIndicesType) {
-+  // Two index columns are flattened by a dot with their strides, which takes
-+  // the indices' type: a mixed s32 x s64 dot left an elemental emitter
-+  // multiplying an i32 by an i64.
-+  auto index_type = GetParam();
++       FlattenedIndicesAreComputedInTheKeysType) {
++  // Two index columns are flattened by a dot with their strides, in one type
++  // (a mixed s32 x s64 dot left an elemental emitter multiplying an i32 by an
++  // i64): the indices' own, or s64 where the operand's addresses outgrow it
++  // (an s32 linear key past 2^31 sorted and grouped tuples wrongly).
 +  const char* const kModuleTemplate = R"(
 +    HloModule scatter_determinism_expander
 +
@@ -49,34 +166,41 @@ index 1660697d..88dd85b3 100644
 +    }
 +
 +    ENTRY scatter_add_computation {
-+      operand = f32[3, 3] parameter(0)
++      operand = f32[$1] parameter(0)
 +      indices = $0[3, 2] parameter(1)
 +      updates = f32[3] parameter(2)
-+      ROOT scatter.48 = f32[3,3] scatter(operand, indices, updates),
++      ROOT scatter.48 = f32[$1] scatter(operand, indices, updates),
 +        update_window_dims={}, inserted_window_dims={0, 1},
 +        scatter_dims_to_operand_dims={0, 1}, index_vector_dim=1,
 +        to_apply=scatter_computation
 +    })";
 +
-+  const std::string hlo = absl::Substitute(
-+      kModuleTemplate, primitive_util::LowercasePrimitiveTypeName(index_type));
-+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
-+  ASSERT_OK_AND_ASSIGN(bool result,
-+                       RunScatterDeterminismExpander(module.get()));
-+  ASSERT_TRUE(result);
++  auto index_type = GetParam();
++  for (const auto& [operand_dims, key_type] :
++       {std::pair<std::string, PrimitiveType>{"3,3", index_type},
++        {"65536,65536", S64}}) {
++    const std::string hlo = absl::Substitute(
++        kModuleTemplate,
++        primitive_util::LowercasePrimitiveTypeName(index_type), operand_dims);
++    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
++    ASSERT_OK_AND_ASSIGN(bool result,
++                         RunScatterDeterminismExpander(module.get()));
++    ASSERT_TRUE(result);
 +
-+  int dots = 0;
-+  for (HloComputation* computation : module->computations()) {
-+    for (HloInstruction* instruction : computation->instructions()) {
-+      if (instruction->opcode() != HloOpcode::kDot) {
-+        continue;
++    int dots = 0;
++    for (HloComputation* computation : module->computations()) {
++      for (HloInstruction* instruction : computation->instructions()) {
++        if (instruction->opcode() == HloOpcode::kDot) {
++          ++dots;
++          EXPECT_EQ(instruction->operand(0)->shape().element_type(), key_type);
++          EXPECT_EQ(instruction->operand(1)->shape().element_type(), key_type);
++        } else if (instruction->opcode() == HloOpcode::kSort) {
++          EXPECT_EQ(instruction->operand(0)->shape().element_type(), key_type);
++        }
 +      }
-+      ++dots;
-+      EXPECT_EQ(instruction->operand(0)->shape().element_type(), index_type);
-+      EXPECT_EQ(instruction->operand(1)->shape().element_type(), index_type);
 +    }
++    EXPECT_EQ(dots, 1);
 +  }
-+  EXPECT_EQ(dots, 1);
 +}
 +
  TEST_P(ScatterDeterminismExpanderTest,

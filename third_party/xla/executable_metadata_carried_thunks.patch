@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
-index 71529069..e531fde3 100644
+index 7fa807e5..ccd8eb9b 100644
 --- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
 +++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
-@@ -25,6 +25,7 @@ limitations under the License.
+@@ -26,6 +26,7 @@ limitations under the License.
  #include "absl/status/status.h"
  #include "absl/status/statusor.h"
  #include "google/protobuf/arena.h"
@@ -10,9 +10,9 @@ index 71529069..e531fde3 100644
  #include "riegeli/bytes/reader.h"
  #include "xla/hlo/ir/hlo_module.h"
  #include "xla/pjrt/compiled_memory_stats.h"
-@@ -94,6 +95,13 @@ class GpuAotCompilationResult : public CompiledModule {
+@@ -95,6 +96,13 @@ class GpuAotCompilationResult : public CompiledModule {
    absl::StatusOr<CompiledMemoryStats> GetCompiledMemoryStats() const final;
-   bool StoppedAtMemoryLimit() const final;
+   std::optional<MemoryLimitStop> memory_limit_stop() const final;
  
 +  // The protos of the thunks it runs, top level: each read apart (a PJRT
 +  // plugin's carried thunks) needs none of its code or constants, which its
@@ -25,10 +25,10 @@ index 71529069..e531fde3 100644
    const GpuExecutableProto& GetExecutableProto() const;
  
 diff --git a/xla/backends/gpu/runtime/gpu_executable.h b/xla/backends/gpu/runtime/gpu_executable.h
-index ce665628..4e77aac2 100644
+index 87c048cf..fbfc2c36 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.h
 +++ b/xla/backends/gpu/runtime/gpu_executable.h
-@@ -228,6 +228,13 @@ class GpuExecutable : public HloModuleExecutable {
+@@ -226,6 +226,13 @@ class GpuExecutable : public HloModuleExecutable {
  
    const ThunkExecutor& thunk_executor() const { return *thunk_executor_; }
  
@@ -43,7 +43,7 @@ index ce665628..4e77aac2 100644
      return definition_plan_;
    }
 diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
-index 1239a8a4..370172ec 100644
+index 1239a8a4..d8278d26 100644
 --- a/xla/pjrt/c/BUILD
 +++ b/xla/pjrt/c/BUILD
 @@ -687,6 +687,10 @@ cc_library(
@@ -57,7 +57,19 @@ index 1239a8a4..370172ec 100644
          ":pjrt_c_api_abi_version_extension_hdrs",
          ":pjrt_c_api_custom_partitioner_extension_hdrs",
          ":pjrt_c_api_ffi_extension_hdrs",
-@@ -842,7 +846,9 @@ xla_test(
+@@ -744,9 +748,11 @@ cc_library(
+         "//xla/tsl/platform:statusor",
+         "@com_google_absl//absl/algorithm:container",
+         "@com_google_absl//absl/container:flat_hash_map",
++        "@com_google_absl//absl/functional:function_ref",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:str_format",
+         "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/time",
+@@ -842,7 +848,9 @@ xla_test(
          "config-cuda-only",
      ]),
      deps = [
@@ -68,11 +80,20 @@ index 1239a8a4..370172ec 100644
          ":pjrt_c_api_helpers",
          ":pjrt_c_api_test_base",
 diff --git a/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc b/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc
-index 9d30514e..c3c7e0ef 100644
+index 9d30514e..9af7b664 100644
 --- a/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc
 +++ b/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc
-@@ -18,9 +18,11 @@ limitations under the License.
+@@ -14,13 +14,20 @@ limitations under the License.
+ ==============================================================================*/
+ 
+ #include <memory>
++#include <string>
++#include <utility>
++#include <vector>
+ 
  #include <gtest/gtest.h>
++#include "absl/status/status.h"
++#include "absl/strings/string_view.h"
  #include "xla/pjrt/c/pjrt_c_api.h"
  #include "xla/pjrt/c/pjrt_c_api_gpu.h"
 +#include "xla/pjrt/c/pjrt_c_api_gpu_internal.h"
@@ -83,7 +104,7 @@ index 9d30514e..c3c7e0ef 100644
  #include "xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h"
  #include "xla/pjrt/proto/executable_metadata.pb.h"
  #include "xla/service/hlo.pb.h"
-@@ -73,5 +75,59 @@ TEST_F(PjrtCApiGpuExecutableMetadataTest,
+@@ -73,5 +80,64 @@ TEST_F(PjrtCApiGpuExecutableMetadataTest,
    EXPECT_GT(assignment.logical_buffers_size(), 0);
  }
  
@@ -95,28 +116,28 @@ index 9d30514e..c3c7e0ef 100644
 +          api_, PJRT_Extension_Type::PJRT_Extension_Type_ExecutableMetadata);
 +  ASSERT_NE(extension, nullptr);
 +  ASSERT_NE(extension->get_carried_thunks, nullptr);
++  std::vector<std::pair<std::string, std::string>> carried;
 +  PJRT_ExecutableMetadata_GetCarriedThunks_Args args;
 +  args.executable = executable.get();
-+  args.thunks = nullptr;
++  args.sink = [](const PJRT_ExecutableMetadata_CarriedThunk_Args* thunk) {
++    static_cast<std::vector<std::pair<std::string, std::string>>*>(
++        thunk->user_data)
++        ->emplace_back(std::string(thunk->kernel_name, thunk->kernel_name_size),
++                       std::string(thunk->thunk, thunk->thunk_size));
++  };
++  args.user_data = &carried;
 +  ASSERT_EQ(extension->get_carried_thunks(&args), nullptr);
-+  ASSERT_NE(args.thunks, nullptr);
-+  xla::CarriedThunksProto carried;
-+  ASSERT_TRUE(carried.ParseFromArray(args.thunks->serialized_metadata,
-+                                     args.thunks->serialized_metadata_size));
-+  PJRT_ExecutableMetadata_DestroySerializedMetadata_Args free_args;
-+  free_args.metadata = args.thunks;
-+  extension->destroy_serialized_metadata(&free_args);
 +
 +  // The test's program launches its computation as a kernel: each carried
 +  // thunk is a thunk of its own, none a sequence, the kernel's named.
-+  ASSERT_GT(carried.thunks_size(), 0);
++  ASSERT_FALSE(carried.empty());
 +  bool launches_a_kernel = false;
-+  for (const xla::CarriedThunkProto& entry : carried.thunks()) {
++  for (const auto& [kernel_name, serialized] : carried) {
 +    xla::gpu::ThunkProto thunk;
-+    ASSERT_TRUE(thunk.ParseFromString(entry.thunk()));
++    ASSERT_TRUE(thunk.ParseFromString(serialized));
 +    EXPECT_FALSE(thunk.has_sequential_thunk());
 +    if (thunk.has_kernel_thunk()) {
-+      EXPECT_EQ(entry.kernel_name(), thunk.kernel_thunk().kernel_name());
++      EXPECT_EQ(kernel_name, thunk.kernel_thunk().kernel_name());
 +      launches_a_kernel = true;
 +    }
 +  }
@@ -132,23 +153,49 @@ index 9d30514e..c3c7e0ef 100644
 +      ->add_thunks()
 +      ->mutable_kernel_thunk()
 +      ->set_kernel_name("embedded");
-+  xla::CarriedThunksProto carried;
-+  ASSERT_TRUE(gpu_plugin::AddCarriedThunk(thunk, carried).ok());
-+  ASSERT_EQ(carried.thunks_size(), 1);
-+  EXPECT_EQ(carried.thunks(0).kernel_name(), "embedded");
-+  xla::gpu::ThunkProto read;
-+  ASSERT_TRUE(read.ParseFromString(carried.thunks(0).thunk()));
-+  EXPECT_EQ(read.kernel_thunk().kernel_name(), "embedded");
++  std::vector<std::string> names;
++  ASSERT_TRUE(gpu_plugin::ForEachCarriedThunk(
++                  thunk,
++                  [&](absl::string_view kernel_name,
++                      const xla::gpu::ThunkProto& carried) {
++                    EXPECT_EQ(carried.kernel_thunk().kernel_name(),
++                              kernel_name);
++                    names.emplace_back(kernel_name);
++                    return absl::OkStatus();
++                  })
++                  .ok());
++  EXPECT_EQ(names, std::vector<std::string>{"embedded"});
 +}
 +
  }  // namespace
  }  // namespace pjrt
 diff --git a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
-index a8702cd7..9559aa92 100644
+index 8cb7285c..a2dda2c2 100644
 --- a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
 +++ b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
-@@ -32,6 +32,9 @@ limitations under the License.
+@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
+ limitations under the License.
+ ==============================================================================*/
+ 
++#include "xla/pjrt/c/pjrt_c_api_gpu_internal.h"
++
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -24,14 +26,21 @@ limitations under the License.
+ 
+ #include "absl/algorithm/container.h"
+ #include "absl/container/flat_hash_map.h"
++#include "absl/functional/function_ref.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
+ #include "absl/strings/string_view.h"
  #include "absl/time/time.h"
++#include "google/protobuf/descriptor.h"
++#include "google/protobuf/message.h"
  #include "google/protobuf/text_format.h"
  #include "xla/backends/cpu/target_machine_options.h"
 +#include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
@@ -157,7 +204,7 @@ index a8702cd7..9559aa92 100644
  #include "xla/backends/profiler/plugin/plugin_tracer_impl.h"
  #include "xla/backends/profiler/plugin/profiler_c_api.h"
  #include "xla/backends/profiler/plugin/profiler_error.h"
-@@ -71,6 +74,7 @@ limitations under the License.
+@@ -71,6 +80,7 @@ limitations under the License.
  #include "xla/pjrt/pjrt_device_description.h"
  #include "xla/pjrt/pjrt_executable.h"
  #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
@@ -165,65 +212,121 @@ index a8702cd7..9559aa92 100644
  #include "xla/pjrt/proto/executable_metadata.pb.h"
  #include "xla/python/custom_call_batch_partitioner.h"
  #include "xla/python/custom_partition_callback.h"
-@@ -555,6 +559,110 @@ PJRT_Error* PJRT_Executable_GetExecutableMetadata(
+@@ -331,7 +341,7 @@ absl::StatusOr<TargetConfigAndDevices> GetTargetConfigFromOptions(
+       target_config_it != options.end()) {
+     std::string target_config_proto_string =
+         std::get<std::string>(target_config_it->second);
+-    if (!tsl::protobuf::TextFormat::ParseFromString(
++    if (!google::protobuf::TextFormat::ParseFromString(
+             target_config_proto_string, &target_config_proto.emplace())) {
+       return absl::FailedPreconditionError(
+           "Failed to parse GpuTargetConfigProto "
+@@ -346,7 +356,7 @@ absl::StatusOr<TargetConfigAndDevices> GetTargetConfigFromOptions(
+       host_target_machine_options_it != options.end()) {
+     std::string host_target_machine_options_proto_string =
+         std::get<std::string>(host_target_machine_options_it->second);
+-    if (!tsl::protobuf::TextFormat::ParseFromString(
++    if (!google::protobuf::TextFormat::ParseFromString(
+             host_target_machine_options_proto_string,
+             &host_target_machine_options.emplace())) {
+       return absl::FailedPreconditionError(
+@@ -454,13 +464,13 @@ PJRT_Error* PJRT_GpuDeviceTopology_Create(
+       std::move(gpu_target_config), std::move(host_target_machine_options));
+ 
+   std::string target_config_attr;
+-  if (!tsl::protobuf::TextFormat::PrintToString(target_config_proto,
++  if (!google::protobuf::TextFormat::PrintToString(target_config_proto,
+                                                 &target_config_attr)) {
+     return StatusToPjRtError(
+         absl::FailedPreconditionError("Cannot serialize target_config_proto"));
+   }
+   std::string host_target_machine_options_attr;
+-  if (!tsl::protobuf::TextFormat::PrintToString(
++  if (!google::protobuf::TextFormat::PrintToString(
+           target_config_and_devices.host_target_machine_options,
+           &host_target_machine_options_attr)) {
+     return StatusToPjRtError(absl::FailedPreconditionError(
+@@ -555,6 +565,134 @@ PJRT_Error* PJRT_Executable_GetExecutableMetadata(
    return nullptr;
  }
  
-+// Adds `thunk` to `carried`, a thunk sequence it nests (a sequential, while,
-+// conditional, async, collective group or dynamic slice fusion thunk's)
-+// flattened in the order it runs, each other thunk serialized apart with the
-+// kernel it launches, named as thunky names a thunk it carries opaquely.
-+absl::Status AddCarriedThunk(const xla::gpu::ThunkProto& thunk,
-+                             xla::CarriedThunksProto& carried) {
-+  auto add_all = [&](const auto& thunks) -> absl::Status {
-+    for (const xla::gpu::ThunkProto& nested : thunks) {
-+      ABSL_RETURN_IF_ERROR(AddCarriedThunk(nested, carried));
++namespace {
++
++// Calls `carried` with each thunk `message`, a part of a thunk, nests (any
++// field of ThunkProto type, at any depth of its messages: a sequence's, a
++// loop's, a branch's, an async or fused thunk's), in field order, and notes
++// in `nests` whether it nests one.
++absl::Status ForEachNestedThunk(
++    const google::protobuf::Message& message, bool& nests,
++    absl::FunctionRef<absl::Status(absl::string_view kernel_name,
++                                   const xla::gpu::ThunkProto& thunk)>
++        carried) {
++  const google::protobuf::Reflection* reflection = message.GetReflection();
++  std::vector<const google::protobuf::FieldDescriptor*> fields;
++  reflection->ListFields(message, &fields);
++  auto visit = [&](const google::protobuf::Message& part) -> absl::Status {
++    if (part.GetDescriptor() == xla::gpu::ThunkProto::descriptor()) {
++      nests = true;
++      return ForEachCarriedThunk(
++          static_cast<const xla::gpu::ThunkProto&>(part), carried);
 +    }
-+    return absl::OkStatus();
++    return ForEachNestedThunk(part, nests, carried);
 +  };
-+  if (thunk.has_sequential_thunk()) {
-+    return add_all(thunk.sequential_thunk().thunks());
-+  }
-+  if (thunk.has_while_thunk()) {
-+    ABSL_RETURN_IF_ERROR(
-+        add_all(thunk.while_thunk().condition_thunk_sequence().thunks()));
-+    return add_all(thunk.while_thunk().body_thunk_sequence().thunks());
-+  }
-+  if (thunk.has_conditional_thunk()) {
-+    for (const xla::gpu::ThunkSequenceProto& branch :
-+         thunk.conditional_thunk().branch_thunks()) {
-+      ABSL_RETURN_IF_ERROR(add_all(branch.thunks()));
++  for (const google::protobuf::FieldDescriptor* field : fields) {
++    if (field->cpp_type() !=
++        google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
++      continue;
 +    }
-+    return absl::OkStatus();
-+  }
-+  if (thunk.has_async_start_thunk()) {
-+    return add_all(thunk.async_start_thunk().thunks().thunks());
-+  }
-+  if (thunk.has_collective_group_thunk()) {
-+    return add_all(thunk.collective_group_thunk().thunks());
-+  }
-+  if (thunk.has_dynamic_slice_fusion_thunk()) {
-+    return add_all(
-+        thunk.dynamic_slice_fusion_thunk().embedded_thunks().thunks());
-+  }
-+  xla::CarriedThunkProto* entry = carried.add_thunks();
-+  if (thunk.has_kernel_thunk()) {
-+    entry->set_kernel_name(thunk.kernel_thunk().kernel_name());
-+  } else if (thunk.has_custom_kernel_thunk()) {
-+    entry->set_kernel_name(thunk.custom_kernel_thunk().custom_kernel().name());
-+  } else {
-+    entry->set_kernel_name("thunk");
-+  }
-+  if (!thunk.SerializeToString(entry->mutable_thunk())) {
-+    return absl::InternalError("Could not serialize a thunk's proto.");
++    if (!field->is_repeated()) {
++      ABSL_RETURN_IF_ERROR(visit(reflection->GetMessage(message, field)));
++      continue;
++    }
++    for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
++      ABSL_RETURN_IF_ERROR(
++          visit(reflection->GetRepeatedMessage(message, field, i)));
++    }
 +  }
 +  return absl::OkStatus();
 +}
 +
-+// Each thunk an executable runs (AddCarriedThunk), read from the module it
-+// holds compiled ahead or the executable it holds loaded, never through the
-+// executable's serialized form: that holds its code and constants too, which
-+// protobuf cannot serialize past 2 GiB.
++}  // namespace
++
++absl::Status ForEachCarriedThunk(
++    const xla::gpu::ThunkProto& thunk,
++    absl::FunctionRef<absl::Status(absl::string_view kernel_name,
++                                   const xla::gpu::ThunkProto& thunk)>
++        carried) {
++  // A thunk nesting thunks is carried as them, flattened in order.
++  bool nests = false;
++  ABSL_RETURN_IF_ERROR(ForEachNestedThunk(thunk, nests, carried));
++  if (nests) {
++    return absl::OkStatus();
++  }
++  if (thunk.has_kernel_thunk()) {
++    return carried(thunk.kernel_thunk().kernel_name(), thunk);
++  }
++  if (thunk.has_custom_kernel_thunk()) {
++    // A custom kernel's name is its loader spec's (CustomKernelProto.name is
++    // deprecated and no longer written).
++    return carried(
++        thunk.custom_kernel_thunk().custom_kernel().kernel_spec().kernel_name(),
++        thunk);
++  }
++  if (thunk.has_custom_call_thunk()) {
++    // A custom call launching its own kernel (Mosaic GPU's, its record among
++    // its attributes), by its target.
++    return carried(thunk.custom_call_thunk().target_name(), thunk);
++  }
++  // A thunk launching no kernel of its own (a copy, a library call, a
++  // collective) carries no kernel payload: it is not carried.
++  return absl::OkStatus();
++}
++
++// Passes the extension's sink each thunk an executable runs
++// (ForEachCarriedThunk), read from the module it holds compiled ahead or the
++// executable it holds loaded, one serialized at a time: never through the
++// executable's serialized form, which holds its code and constants too and
++// which protobuf cannot serialize past 2 GiB.
 +PJRT_Error* PJRT_Executable_GetCarriedThunks(
 +    PJRT_ExecutableMetadata_GetCarriedThunks_Args* args) {
 +  const auto* executable = dynamic_cast<const xla::StreamExecutorExecutable*>(
@@ -232,7 +335,26 @@ index a8702cd7..9559aa92 100644
 +    return ::pjrt::StatusToPjRtError(absl::UnimplementedError(
 +        "Only a stream executor executable carries readable thunks."));
 +  }
-+  xla::CarriedThunksProto carried;
++  std::string serialized;
++  auto sink = [&](absl::string_view kernel_name,
++                  const xla::gpu::ThunkProto& thunk) -> absl::Status {
++    serialized.clear();
++    if (!thunk.SerializeToString(&serialized)) {
++      return absl::ResourceExhaustedError(absl::StrCat(
++          "A thunk of kernel ", kernel_name, " is past protobuf's 2 GiB."));
++    }
++    PJRT_ExecutableMetadata_CarriedThunk_Args carried{
++        args->user_data,   kernel_name.data(), kernel_name.size(),
++        serialized.data(), serialized.size()};
++    args->sink(&carried);
++    return absl::OkStatus();
++  };
++  auto each = [&](const auto& thunks) -> absl::Status {
++    for (const xla::gpu::ThunkProto& thunk : thunks) {
++      ABSL_RETURN_IF_ERROR(ForEachCarriedThunk(thunk, sink));
++    }
++    return absl::OkStatus();
++  };
 +  PJRT_RETURN_IF_ERROR(executable->VisitExecutable(
 +      [&](const xla::CompiledModule& compiled) -> absl::Status {
 +        const auto* aot =
@@ -241,10 +363,7 @@ index a8702cd7..9559aa92 100644
 +          return absl::UnimplementedError(
 +              "A module compiled ahead for no GPU carries no GPU thunks.");
 +        }
-+        for (const xla::gpu::ThunkProto& thunk : aot->thunk_protos()) {
-+          ABSL_RETURN_IF_ERROR(AddCarriedThunk(thunk, carried));
-+        }
-+        return absl::OkStatus();
++        return each(aot->thunk_protos());
 +      },
 +      [&](const xla::LocalExecutable& loaded) -> absl::Status {
 +        const auto* gpu_executable =
@@ -254,29 +373,15 @@ index a8702cd7..9559aa92 100644
 +              "An executable loaded for no GPU carries no GPU thunks.");
 +        }
 +        ABSL_RETURN_IF_ERROR(gpu_executable->thunk_protos().status());
-+        for (const xla::gpu::ThunkProto& thunk :
-+             *gpu_executable->thunk_protos()) {
-+          ABSL_RETURN_IF_ERROR(AddCarriedThunk(thunk, carried));
-+        }
-+        return absl::OkStatus();
++        return each(*gpu_executable->thunk_protos());
 +      }));
-+  std::string serialized;
-+  if (!carried.SerializeToString(&serialized)) {
-+    return ::pjrt::StatusToPjRtError(absl::ResourceExhaustedError(
-+        "An executable's thunks, apart from its code and constants, are past "
-+        "2 GiB."));
-+  }
-+  char* bytes = new char[serialized.size()];
-+  std::memcpy(bytes, serialized.data(), serialized.size());
-+  // Released by the extension's destroy_serialized_metadata.
-+  args->thunks = new PJRT_ExecutableMetadata{bytes, serialized.size()};
 +  return nullptr;
 +}
 +
  PJRT_Profiler_Extension profiler_extension{
      PJRT_Extension_Base{
          /*struct_size=*/PJRT_Profiler_Extension_STRUCT_SIZE,
-@@ -722,7 +830,8 @@ const PJRT_Api* GetGpuPjrtApi() {
+@@ -722,7 +860,8 @@ const PJRT_Api* GetGpuPjrtApi() {
    static PJRT_ExecutableMetadata_Extension executable_metadata_extension =
        pjrt::CreateExecutableMetadataExtension(
            &raw_buffer_extension.base,
@@ -287,42 +392,61 @@ index a8702cd7..9559aa92 100644
    static PJRT_AbiVersion_Extension abi_version_extension =
        pjrt::CreateGpuAbiVersionExtension(&executable_metadata_extension.base);
 diff --git a/xla/pjrt/c/pjrt_c_api_gpu_internal.h b/xla/pjrt/c/pjrt_c_api_gpu_internal.h
-index 04c26e5b..14f76cd6 100644
+index 04c26e5b..581300e1 100644
 --- a/xla/pjrt/c/pjrt_c_api_gpu_internal.h
 +++ b/xla/pjrt/c/pjrt_c_api_gpu_internal.h
-@@ -16,13 +16,21 @@ limitations under the License.
+@@ -16,6 +16,10 @@ limitations under the License.
  #ifndef XLA_PJRT_C_PJRT_C_API_GPU_INTERNAL_H_
  #define XLA_PJRT_C_PJRT_C_API_GPU_INTERNAL_H_
  
++#include "absl/functional/function_ref.h"
 +#include "absl/status/status.h"
++#include "absl/strings/string_view.h"
 +#include "xla/backends/gpu/runtime/thunk.pb.h"
  #include "xla/pjrt/c/pjrt_c_api.h"
-+#include "xla/pjrt/proto/executable_metadata.pb.h"
  
  namespace pjrt {
- namespace gpu_plugin {
+@@ -23,6 +27,15 @@ namespace gpu_plugin {
  
  const PJRT_Api* GetGpuPjrtApi();
  
-+// Adds `thunk` to `carried`: each thunk it runs, the sequences it nests
-+// flattened (`PJRT_ExecutableMetadata_GetCarriedThunks`).
-+absl::Status AddCarriedThunk(const xla::gpu::ThunkProto& thunk,
-+                             xla::CarriedThunksProto& carried);
++// Calls `carried` with each thunk `thunk` runs that launches a kernel of its
++// own (a kernel, a custom kernel, a custom call, by the kernel's name or the
++// call's target), the thunks it nests flattened in the order it runs.
++absl::Status ForEachCarriedThunk(
++    const xla::gpu::ThunkProto& thunk,
++    absl::FunctionRef<absl::Status(absl::string_view kernel_name,
++                                   const xla::gpu::ThunkProto& thunk)>
++        carried);
 +
  }  // namespace gpu_plugin
  }  // namespace pjrt
  
+diff --git a/xla/pjrt/c_api_client/BUILD b/xla/pjrt/c_api_client/BUILD
+index 95596aea..a5892153 100644
+--- a/xla/pjrt/c_api_client/BUILD
++++ b/xla/pjrt/c_api_client/BUILD
+@@ -129,6 +129,7 @@ cc_library(
+         "@com_google_absl//absl/container:flat_hash_map",
+         "@com_google_absl//absl/container:inlined_vector",
+         "@com_google_absl//absl/functional:any_invocable",
++        "@com_google_absl//absl/functional:function_ref",
+         "@com_google_absl//absl/functional:overload",
+         "@com_google_absl//absl/log",
+         "@com_google_absl//absl/log:check",
 diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.cc b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
-index b8ed850e..2eb3b76b 100644
+index 761918c4..ae9b3cf1 100644
 --- a/xla/pjrt/c_api_client/pjrt_c_api_client.cc
 +++ b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
-@@ -2648,6 +2648,39 @@ PjRtCApiExecutable::GetSerializedExecutableMetadata() const {
+@@ -2648,6 +2648,34 @@ PjRtCApiExecutable::GetSerializedExecutableMetadata() const {
                       args.metadata->serialized_metadata_size);
  }
  
 +ABSL_ATTRIBUTE_NO_SANITIZE_CFI
-+absl::StatusOr<std::string> PjRtCApiExecutable::GetSerializedCarriedThunks()
-+    const {
++absl::Status PjRtCApiExecutable::ForEachCarriedThunk(
++    absl::FunctionRef<void(absl::string_view kernel_name,
++                           absl::string_view thunk)>
++        carried) const {
 +  auto executable_metadata_extension =
 +      pjrt::FindExtension<PJRT_ExecutableMetadata_Extension>(
 +          c_api_, PJRT_Extension_Type::PJRT_Extension_Type_ExecutableMetadata);
@@ -335,40 +459,44 @@ index b8ed850e..2eb3b76b 100644
 +  }
 +  PJRT_ExecutableMetadata_GetCarriedThunks_Args args;
 +  args.executable = c_executable();
-+  args.thunks = nullptr;
++  args.sink = [](const PJRT_ExecutableMetadata_CarriedThunk_Args* thunk) {
++    (*static_cast<decltype(carried)*>(thunk->user_data))(
++        absl::string_view(thunk->kernel_name, thunk->kernel_name_size),
++        absl::string_view(thunk->thunk, thunk->thunk_size));
++  };
++  args.user_data = &carried;
 +  RETURN_STATUS_IF_PJRT_ERROR(
 +      executable_metadata_extension->get_carried_thunks(&args), c_api_);
-+  absl::Cleanup cleanup = [&args, &executable_metadata_extension] {
-+    if (args.thunks != nullptr) {
-+      PJRT_ExecutableMetadata_DestroySerializedMetadata_Args free_args;
-+      free_args.metadata = args.thunks;
-+      DestroySerializedMetadata(executable_metadata_extension, &free_args);
-+    }
-+  };
-+  if (args.thunks == nullptr) {
-+    return absl::InternalError(
-+        "PJRT_ExecutableMetadata_Extension did not return carried thunks.");
-+  }
-+  return std::string(args.thunks->serialized_metadata,
-+                     args.thunks->serialized_metadata_size);
++  return absl::OkStatus();
 +}
 +
  ABSL_ATTRIBUTE_NO_SANITIZE_CFI
  absl::StatusOr<std::vector<std::vector<DimensionVector>>>
  PjRtCApiExecutable::GetOutputDimensions() const {
 diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.h b/xla/pjrt/c_api_client/pjrt_c_api_client.h
-index acdabc2e..3cbabf18 100644
+index e49b7c5d..7442810e 100644
 --- a/xla/pjrt/c_api_client/pjrt_c_api_client.h
 +++ b/xla/pjrt/c_api_client/pjrt_c_api_client.h
-@@ -817,6 +817,12 @@ class PjRtCApiExecutable : public PjRtExecutable {
+@@ -30,6 +30,7 @@ limitations under the License.
+ #include "absl/base/call_once.h"
+ #include "absl/base/thread_annotations.h"
+ #include "absl/container/flat_hash_map.h"
++#include "absl/functional/function_ref.h"
+ #include "absl/container/inlined_vector.h"
+ #include "absl/functional/any_invocable.h"
+ #include "absl/log/check.h"
+@@ -817,6 +818,15 @@ class PjRtCApiExecutable : public PjRtExecutable {
    // TODO(b/438000615): Move this to PjRtLoadedExecutable.
    absl::StatusOr<std::string> GetSerializedExecutableMetadata() const;
  
-+  // Each thunk the executable runs, serialized apart, as a serialized
-+  // CarriedThunksProto (PJRT_ExecutableMetadata_Extension's
-+  // get_carried_thunks): its kernels read without its serialized form, which
-+  // protobuf cannot hold past 2 GiB.
-+  absl::StatusOr<std::string> GetSerializedCarriedThunks() const;
++  // Calls `carried` with each thunk the executable runs, by the kernel it
++  // launches, with its serialized thunk proto, one at a time
++  // (PJRT_ExecutableMetadata_Extension's get_carried_thunks): its kernels read
++  // without its serialized form, which protobuf cannot hold past 2 GiB.
++  absl::Status ForEachCarriedThunk(
++      absl::FunctionRef<void(absl::string_view kernel_name,
++                             absl::string_view thunk)>
++          carried) const;
 +
    absl::StatusOr<CompileOptions> GetCompileOptions() const override;
  
@@ -398,7 +526,7 @@ index a13075bf..d1460b42 100644
  
  }  // namespace pjrt
 diff --git a/xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h b/xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h
-index 613c5100..f887df82 100644
+index 613c5100..4d5667c5 100644
 --- a/xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h
 +++ b/xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h
 @@ -29,7 +29,7 @@ extern "C" {
@@ -410,29 +538,47 @@ index 613c5100..f887df82 100644
  
  typedef struct PJRT_ExecutableMetadata {
    const char* serialized_metadata;
-@@ -60,6 +60,21 @@ PJRT_DEFINE_STRUCT_TRAITS(
+@@ -60,6 +60,39 @@ PJRT_DEFINE_STRUCT_TRAITS(
  typedef void (*PJRT_ExecutableMetadata_DestroySerializedMetadata)(
      PJRT_ExecutableMetadata_DestroySerializedMetadata_Args* args);
  
++// One thunk an executable runs that launches a kernel of its own: the kernel by
++// name (a custom call's by its target) and its platform's thunk proto
++// (xla.gpu.ThunkProto on GPU), serialized; both borrowed for the call.
++struct PJRT_ExecutableMetadata_CarriedThunk_Args {
++  void* user_data;
++  const char* kernel_name;
++  size_t kernel_name_size;
++  const char* thunk;
++  size_t thunk_size;
++};
++PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableMetadata_CarriedThunk_Args,
++                          thunk_size);
++
++typedef void (*PJRT_ExecutableMetadata_CarriedThunkSink)(
++    const PJRT_ExecutableMetadata_CarriedThunk_Args* args);
++
 +struct PJRT_ExecutableMetadata_GetCarriedThunks_Args {
 +  PJRT_Executable* executable;
-+  PJRT_ExecutableMetadata* thunks;  // out
++  PJRT_ExecutableMetadata_CarriedThunkSink sink;
++  void* user_data;
 +};
 +PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableMetadata_GetCarriedThunks_Args,
-+                          thunks);
++                          user_data);
 +
-+// Returns each thunk the executable runs, serialized apart, as a serialized
-+// CarriedThunksProto, released by destroy_serialized_metadata. Unlike the
-+// executable's serialized form it holds no code or constants, so it reads an
-+// executable whose serialized form protobuf cannot hold. Null where the plugin
-+// has no such thunks (since version 2).
++// Passes `sink` each thunk the executable runs that launches a kernel of its
++// own (a kernel, a custom kernel, a custom call), one at a time in the order
++// they run, the sequences they nest flattened: unlike the executable's
++// serialized form, no record holds its code or constants or another thunk, so
++// it reads an executable whose serialized form protobuf cannot hold. Null
++// where the plugin carries no such thunks (since version 2).
 +typedef PJRT_Error* (*PJRT_ExecutableMetadata_GetCarriedThunks)(
 +    PJRT_ExecutableMetadata_GetCarriedThunks_Args* args);
 +
  // --------------------------- Extension entrypoint ----------------------------
  
  typedef struct PJRT_ExecutableMetadata_Extension {
-@@ -67,9 +82,10 @@ typedef struct PJRT_ExecutableMetadata_Extension {
+@@ -67,9 +100,10 @@ typedef struct PJRT_ExecutableMetadata_Extension {
    PJRT_NO_DISCARD PJRT_ExecutableMetadata_GetExecutableMetadata
        get_executable_metadata;
    PJRT_ExecutableMetadata_DestroySerializedMetadata destroy_serialized_metadata;
@@ -444,7 +590,7 @@ index 613c5100..f887df82 100644
  
  #ifdef __cplusplus
  }
-@@ -78,7 +94,8 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableMetadata_Extension,
+@@ -78,7 +112,8 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableMetadata_Extension,
  namespace pjrt {
  PJRT_ExecutableMetadata_Extension CreateExecutableMetadataExtension(
      PJRT_Extension_Base* next,
@@ -455,29 +601,14 @@ index 613c5100..f887df82 100644
  
  #endif  // XLA_PJRT_EXTENSIONS_EXECUTABLE_METADATA_EXECUTABLE_METADATA_EXTENSION_H_
 diff --git a/xla/pjrt/proto/executable_metadata.proto b/xla/pjrt/proto/executable_metadata.proto
-index 2831591b..fedb33d1 100644
+index 8a5c6b9e..8e4ba6d4 100644
 --- a/xla/pjrt/proto/executable_metadata.proto
 +++ b/xla/pjrt/proto/executable_metadata.proto
-@@ -56,3 +56,19 @@ message PjRtExecutableMetadata {
+@@ -57,3 +57,4 @@ message PjRtExecutableMetadata {
    optional CompiledMemoryStatsProto compiled_memory_stats = 1;
    optional google.protobuf.Any platform_specific_metadata = 2;
  }
 +
-+// A thunk an executable runs, serialized apart from the executable: its
-+// kernels read without the executable's own proto, which holds its code and
-+// constants too and which protobuf cannot serialize past 2 GiB.
-+message CarriedThunkProto {
-+  // The kernel the thunk launches, "thunk" where it launches none by name.
-+  string kernel_name = 1;
-+  // Its platform's thunk proto (xla.gpu.ThunkProto on GPU), serialized.
-+  bytes thunk = 2;
-+}
-+
-+// Each thunk an executable runs, nested thunk sequences flattened in the order
-+// they run (PJRT_ExecutableMetadata_Extension's get_carried_thunks).
-+message CarriedThunksProto {
-+  repeated CarriedThunkProto thunks = 1;
-+}
 diff --git a/xla/pjrt/se/BUILD b/xla/pjrt/se/BUILD
 index 115d0f06..edf9da16 100644
 --- a/xla/pjrt/se/BUILD
@@ -491,7 +622,7 @@ index 115d0f06..edf9da16 100644
          "@com_google_absl//absl/status",
          "@com_google_absl//absl/status:status_macros",
 diff --git a/xla/pjrt/se/stream_executor_executable.cc b/xla/pjrt/se/stream_executor_executable.cc
-index 0547aa6f..95caa580 100644
+index a5572d7d..86e00fbe 100644
 --- a/xla/pjrt/se/stream_executor_executable.cc
 +++ b/xla/pjrt/se/stream_executor_executable.cc
 @@ -24,6 +24,7 @@ limitations under the License.

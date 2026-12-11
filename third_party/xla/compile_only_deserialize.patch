@@ -76,7 +76,7 @@ index 31b3d79d..95596aea 100644
  )
  
 diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.cc b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
-index d571a95b..15ed4e37 100644
+index 7d9c7093..761918c4 100644
 --- a/xla/pjrt/c_api_client/pjrt_c_api_client.cc
 +++ b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
 @@ -13,6 +13,9 @@ See the License for the specific language governing permissions and
@@ -97,12 +97,11 @@ index d571a95b..15ed4e37 100644
  #include "xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h"
  #include "xla/pjrt/extensions/host_memory_allocator/host_memory_allocator_extension.h"
  #include "xla/pjrt/extensions/host_memory_allocator/host_memory_allocator_interface_impl.h"
-@@ -5389,6 +5393,48 @@ const PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() const {
+@@ -5395,6 +5399,46 @@ const PjRtPhaseCompiler* PjRtCApiCompiler::AsPhaseCompiler() const {
    return GetOrCreatePhaseCompiler();
  }
  
-+absl::StatusOr<std::unique_ptr<PjRtExecutable>>
-+PjRtCApiCompiler::DeserializeExecutable(
++absl::StatusOr<PjRtExecutableRef> PjRtCApiCompiler::DeserializeExecutable(
 +    const PjRtTopologyDescription& topology,
 +    riegeli::Any<riegeli::Reader*> reader,
 +    std::optional<CompileOptions>&& options,
@@ -138,16 +137,15 @@ index d571a95b..15ed4e37 100644
 +  args.overridden_serialized_compile_options_size = options_str.size();
 +  args.executable = nullptr;
 +  RETURN_STATUS_IF_PJRT_ERROR(extension->deserialize(&args), c_api_);
-+  std::unique_ptr<PjRtExecutable> executable =
-+      std::make_unique<PjRtCApiExecutable>(c_api_, args.executable);
-+  return executable;
++  return PjRtExecutableRef(
++      std::make_unique<PjRtCApiExecutable>(c_api_, args.executable));
 +}
 +
  // -------------------------------- API access ---------------------------------
  
  absl::StatusOr<std::unique_ptr<PjRtClient>> GetCApiClient(
 diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.h b/xla/pjrt/c_api_client/pjrt_c_api_client.h
-index 0b26bce4..acdabc2e 100644
+index 0b26bce4..e49b7c5d 100644
 --- a/xla/pjrt/c_api_client/pjrt_c_api_client.h
 +++ b/xla/pjrt/c_api_client/pjrt_c_api_client.h
 @@ -246,6 +246,14 @@ class PjRtCApiCompiler : public PjRtCompiler {
@@ -156,7 +154,7 @@ index 0b26bce4..acdabc2e 100644
  
 +  // Through the plugin's PJRT_ExecutableDeserialize_Extension: Unimplemented
 +  // for a plugin without it.
-+  absl::StatusOr<std::unique_ptr<PjRtExecutable>> DeserializeExecutable(
++  absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
 +      const PjRtTopologyDescription& topology,
 +      riegeli::Any<riegeli::Reader*> reader,
 +      std::optional<CompileOptions>&& options,

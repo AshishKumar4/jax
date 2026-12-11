@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/collectives/BUILD b/xla/backends/gpu/collectives/BUILD
-index 4aee6f57..c87568a6 100644
+index 4aee6f57..45deec33 100644
 --- a/xla/backends/gpu/collectives/BUILD
 +++ b/xla/backends/gpu/collectives/BUILD
-@@ -164,13 +164,16 @@ cc_library(
+@@ -164,13 +164,17 @@ cc_library(
      hdrs = ["gpu_clique_rendezvous.h"],
      deps = [
          ":gpu_clique_key",
@@ -14,12 +14,13 @@ index 4aee6f57..c87568a6 100644
          "@com_google_absl//absl/container:btree",
          "@com_google_absl//absl/log",
 +        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
          "@com_google_absl//absl/status:statusor",
 +        "@com_google_absl//absl/time",
          "@com_google_absl//absl/strings",
          "@com_google_absl//absl/strings:str_format",
          "@com_google_absl//absl/types:span",
-@@ -188,6 +191,8 @@ xla_cc_test(
+@@ -188,6 +192,8 @@ xla_cc_test(
          "//xla/tsl/platform:env",
          "//xla/tsl/platform:test",
          "//xla/tsl/platform:test_main",
@@ -29,14 +30,19 @@ index 4aee6f57..c87568a6 100644
  )
  
 diff --git a/xla/backends/gpu/collectives/gpu_clique_rendezvous.cc b/xla/backends/gpu/collectives/gpu_clique_rendezvous.cc
-index c49790dd..11daf427 100644
+index c49790dd..2c5bd596 100644
 --- a/xla/backends/gpu/collectives/gpu_clique_rendezvous.cc
 +++ b/xla/backends/gpu/collectives/gpu_clique_rendezvous.cc
-@@ -26,9 +26,12 @@ limitations under the License.
+@@ -22,13 +22,17 @@ limitations under the License.
+ 
+ #include "absl/container/btree_map.h"
+ #include "absl/log/log.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
  #include "absl/strings/str_cat.h"
  #include "absl/strings/str_format.h"
  #include "absl/strings/str_join.h"
-+#include "absl/status/status.h"
 +#include "absl/time/time.h"
  #include "absl/types/span.h"
  #include "xla/backends/gpu/collectives/gpu_clique_key.h"
@@ -45,7 +51,7 @@ index c49790dd..11daf427 100644
  #include "xla/service/rendezvous.h"
  #include "xla/tsl/util/unique_any.h"
  #include "xla/util.h"
-@@ -36,6 +39,21 @@ limitations under the License.
+@@ -36,6 +40,21 @@ limitations under the License.
  namespace xla::gpu {
  namespace {
  
@@ -67,7 +73,7 @@ index c49790dd..11daf427 100644
  // Wrap GpuCliqueKey into a unique struct to guarantee we do not accidentally
  // try to run multiple unrelated rendezvous for a same key.
  struct GpuCliqueRendezvousKey {
-@@ -98,9 +116,42 @@ absl::StatusOr<std::shared_ptr<GpuCliqueRendezvous>> GpuCliqueRendezvous::Join(
+@@ -98,9 +117,29 @@ absl::StatusOr<std::shared_ptr<GpuCliqueRendezvous>> GpuCliqueRendezvous::Join(
    // We expect that all local participants will collectively allocate the
    // multicast memory.
    int64_t num_participants = clique_key.num_local_participants();
@@ -79,45 +85,32 @@ index c49790dd..11daf427 100644
 +      callback, WarnStuckTimeout(), TerminateTimeout());
 +}
 +
-+absl::Status GpuCliqueRendezvous::JoinFailed(const GpuCliqueKey& clique_key,
-+                                             RankId rank,
-+                                             absl::Status failure) {
-+  // A failure that is no error still names one: a peer reads it as failed.
-+  absl::Status carried =
-+      failure.ok() ? Internal("rank %d failed with no status", rank.value())
-+                   : failure;
-+  absl::StatusOr<std::shared_ptr<GpuCliqueRendezvous>> joined =
-+      Join(clique_key, rank, RankFailure{carried});
-+  if (!joined.ok()) {
-+    return absl::Status(carried.code(),
-+                        absl::StrCat(carried.message(), "; and its peers were "
-+                                                        "not told: ",
-+                                     joined.status().message()));
-+  }
-+  return carried;
-+}
-+
-+absl::Status GpuCliqueRendezvous::PeersReady() const {
-+  for (const auto& [rank, value] : values_) {
-+    if (const auto* failed = tsl::any_cast<RankFailure>(&value)) {
-+      return Failed(rank, *failed);
++absl::Status GpuCliqueRendezvous::Commit(const GpuCliqueKey& clique_key,
++                                         RankId rank, absl::Status prepared) {
++  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<GpuCliqueRendezvous> committed,
++                        Join(clique_key, rank, prepared));
++  for (const auto& [peer, value] : committed->values_) {
++    const auto* outcome = tsl::any_cast<absl::Status>(&value);
++    if (outcome == nullptr) {
++      return Internal("Rank %d committed no preparation outcome",
++                      peer.value());
++    }
++    if (!outcome->ok()) {
++      return peer == rank ? *outcome
++                          : FailedPrecondition(
++                                "Rank %d of the clique failed to prepare: %s",
++                                peer.value(), outcome->ToString());
 +    }
 +  }
 +  return absl::OkStatus();
-+}
-+
-+absl::Status GpuCliqueRendezvous::Failed(RankId rank,
-+                                         const RankFailure& failure) {
-+  return FailedPrecondition("Rank %d of the clique failed before it: %s",
-+                            rank.value(), failure.status.ToString());
  }
  
  }  // namespace xla::gpu
 diff --git a/xla/backends/gpu/collectives/gpu_clique_rendezvous.h b/xla/backends/gpu/collectives/gpu_clique_rendezvous.h
-index 4d963ac9..f77b2079 100644
+index 4d963ac9..ff977090 100644
 --- a/xla/backends/gpu/collectives/gpu_clique_rendezvous.h
 +++ b/xla/backends/gpu/collectives/gpu_clique_rendezvous.h
-@@ -23,14 +23,25 @@ limitations under the License.
+@@ -23,6 +23,7 @@ limitations under the License.
  #include "absl/status/statusor.h"
  #include "xla/backends/gpu/collectives/gpu_clique_key.h"
  #include "xla/core/collectives/rank_id.h"
@@ -125,15 +118,8 @@ index 4d963ac9..f77b2079 100644
  #include "xla/tsl/util/unique_any.h"
  #include "xla/util.h"
  
- namespace xla::gpu {
+@@ -30,7 +31,10 @@ namespace xla::gpu {
  
-+// A rank's failure before the rendezvous its peers wait in (`JoinFailed`): the
-+// value it joins with in place of its data, which every peer's read of it
-+// (`at`, `PeersReady`) returns as an error.
-+struct RankFailure {
-+  absl::Status status;
-+};
-+
  // A result of a rendezvous for a given clique key, where each participant is
  // expected to join the rendezvous together with a local data that it wants to
 -// share with other participants. Supported only for local cliques.
@@ -144,55 +130,26 @@ index 4d963ac9..f77b2079 100644
  class GpuCliqueRendezvous {
   public:
    // Joins a rendezvous for the given clique key and return the associated data.
-@@ -42,6 +53,16 @@ class GpuCliqueRendezvous {
+@@ -42,6 +46,17 @@ class GpuCliqueRendezvous {
    static absl::StatusOr<std::shared_ptr<GpuCliqueRendezvous>> Join(
        const GpuCliqueKey& clique_key, RankId rank, tsl::UniqueAny data);
  
-+  // Joins the rendezvous for `clique_key` in place of a rank that failed before
-+  // it with `failure`, so its peers return the failure rather than wait for a
-+  // rank that never joins, and returns `failure`.
-+  static absl::Status JoinFailed(const GpuCliqueKey& clique_key, RankId rank,
-+                                 absl::Status failure);
-+
-+  // OK where no rank of the rendezvous joined it failed (`JoinFailed`), else
-+  // the first failed rank's failure.
-+  absl::Status PeersReady() const;
++  // The commit of a local clique's preparation: every rank states the outcome
++  // of its fallible local work (`prepared`), and each returns OK only where
++  // every one prepared, else the failure of the first rank that did not. Its
++  // ranks commit before a collective step a failed rank would never join (a
++  // pointer exchange, a registration with the collectives library), so none
++  // waits there for a rank that failed. Supported only for local cliques: a
++  // clique spanning processes has no rendezvous to tell its other processes,
++  // whose ranks end at the collectives' termination timeout.
++  static absl::Status Commit(const GpuCliqueKey& clique_key, RankId rank,
++                             absl::Status prepared);
 +
    // Returns the clique key associated with this rendezvous object.
    const GpuCliqueKey& clique_key() const { return clique_key_; }
  
-@@ -54,6 +75,9 @@ class GpuCliqueRendezvous {
-       return NotFound("Data not found for rank %d", rank.value());
-     }
- 
-+    if (const auto* failed = tsl::any_cast<RankFailure>(&it->second)) {
-+      return Failed(rank, *failed);
-+    }
-     const T* ptr = tsl::any_cast<T>(&it->second);
-     if (ptr == nullptr) {
-       return InvalidArgument("Data type mismatch for rank %d", rank.value());
-@@ -70,6 +94,9 @@ class GpuCliqueRendezvous {
-       return NotFound("Data not found for rank %d", rank.value());
-     }
- 
-+    if (const auto* failed = tsl::any_cast<RankFailure>(&it->second)) {
-+      return Failed(rank, *failed);
-+    }
-     T* ptr = tsl::any_cast<T>(&it->second);
-     if (ptr == nullptr) {
-       return InvalidArgument("Data type mismatch for rank %d", rank.value());
-@@ -79,6 +106,9 @@ class GpuCliqueRendezvous {
-   }
- 
-  private:
-+  // A failed rank's failure as its peers return it.
-+  static absl::Status Failed(RankId rank, const RankFailure& failure);
-+
-   GpuCliqueRendezvous(GpuCliqueKey clique_key,
-                       absl::btree_map<RankId, tsl::UniqueAny> values);
- 
 diff --git a/xla/backends/gpu/collectives/gpu_clique_rendezvous_test.cc b/xla/backends/gpu/collectives/gpu_clique_rendezvous_test.cc
-index e12d81ae..a345ccab 100644
+index e12d81ae..7b662c9d 100644
 --- a/xla/backends/gpu/collectives/gpu_clique_rendezvous_test.cc
 +++ b/xla/backends/gpu/collectives/gpu_clique_rendezvous_test.cc
 @@ -16,10 +16,14 @@ limitations under the License.
@@ -237,62 +194,55 @@ index e12d81ae..a345ccab 100644
  
        GpuCliqueRendezvous& data = **rendezvous;
        ASSERT_EQ(data.at<std::string>(RankId(0))->get(), "a");
-@@ -107,6 +111,88 @@ TEST(GpuCliqueRendezvousTest, ThreeParticipants) {
+@@ -107,6 +111,81 @@ TEST(GpuCliqueRendezvousTest, ThreeParticipants) {
    thread_pool.Schedule(task(2));
  }
  
-+TEST(GpuCliqueRendezvousTest, AFailedRanksPeersReturnItsFailure) {
-+  // Rank 1 fails before the rendezvous (its scratch past the device's memory)
-+  // and joins in place of its data: rank 0's read of it, and its check of its
-+  // peers, return the failure rather than wait for a rank that never joins.
++TEST(GpuCliqueRendezvousTest, ACommitReturnsTheFailureOfARankThatDidNotPrepare) {
++  // Rank 1 fails its preparation (its scratch past the device's memory) and
++  // commits it: it returns its own failure, and rank 0 the failure of its
++  // peer, rather than wait in a step rank 1 would never join.
 +  GlobalDeviceId id0 = GlobalDeviceId(0);
 +  GlobalDeviceId id1 = GlobalDeviceId(1);
 +  GpuCliqueKey key({id0, id1}, /*num_local_participants=*/2);
 +
-+  absl::Status read, ready, failed;
++  absl::Status committed[2];
 +  {
 +    auto thread_pool = CreateThreadPool(2);
 +    thread_pool.Schedule([&] {
-+      absl::StatusOr<std::shared_ptr<GpuCliqueRendezvous>> rendezvous =
-+          GpuCliqueRendezvous::Join(key, RankId(0), int32_t{0});
-+      ASSERT_TRUE(rendezvous.ok()) << rendezvous.status();
-+      read = (*rendezvous)->at<int32_t>(RankId(1)).status();
-+      ready = (*rendezvous)->PeersReady();
++      committed[0] =
++          GpuCliqueRendezvous::Commit(key, RankId(0), absl::OkStatus());
 +    });
 +    thread_pool.Schedule([&] {
-+      failed = GpuCliqueRendezvous::JoinFailed(
++      committed[1] = GpuCliqueRendezvous::Commit(
 +          key, RankId(1),
 +          absl::ResourceExhaustedError("Failed to allocate Scratch 1"));
 +    });
 +  }
-+  EXPECT_EQ(failed.code(), absl::StatusCode::kResourceExhausted);
-+  for (const absl::Status& status : {read, ready}) {
-+    EXPECT_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
-+    EXPECT_THAT(status.message(), ::testing::HasSubstr("Rank 1"));
-+    EXPECT_THAT(status.message(),
-+                ::testing::HasSubstr("Failed to allocate Scratch 1"));
-+  }
++  EXPECT_EQ(committed[1].code(), absl::StatusCode::kResourceExhausted);
++  EXPECT_EQ(committed[0].code(), absl::StatusCode::kFailedPrecondition);
++  EXPECT_THAT(committed[0].message(), ::testing::HasSubstr("Rank 1"));
++  EXPECT_THAT(committed[0].message(),
++              ::testing::HasSubstr("Failed to allocate Scratch 1"));
 +}
 +
-+TEST(GpuCliqueRendezvousTest, ReadyPeersAreReady) {
++TEST(GpuCliqueRendezvousTest, ACommitOfPreparedRanksIsOk) {
 +  GlobalDeviceId id0 = GlobalDeviceId(0);
 +  GlobalDeviceId id1 = GlobalDeviceId(1);
 +  GpuCliqueKey key({id0, id1}, /*num_local_participants=*/2);
 +
-+  absl::Status ready[2];
++  absl::Status committed[2];
 +  {
 +    auto thread_pool = CreateThreadPool(2);
 +    for (int32_t id : {0, 1}) {
 +      thread_pool.Schedule([&, id] {
-+        absl::StatusOr<std::shared_ptr<GpuCliqueRendezvous>> rendezvous =
-+            GpuCliqueRendezvous::Join(key, RankId(id), int32_t{id});
-+        ASSERT_TRUE(rendezvous.ok()) << rendezvous.status();
-+        ready[id] = (*rendezvous)->PeersReady();
++        committed[id] =
++            GpuCliqueRendezvous::Commit(key, RankId(id), absl::OkStatus());
 +      });
 +    }
 +  }
-+  EXPECT_TRUE(ready[0].ok()) << ready[0];
-+  EXPECT_TRUE(ready[1].ok()) << ready[1];
++  EXPECT_TRUE(committed[0].ok()) << committed[0];
++  EXPECT_TRUE(committed[1].ok()) << committed[1];
 +}
 +
 +TEST(GpuCliqueRendezvousDeathTest, AMissingRankEndsAtTheTerminationTimeout) {
@@ -327,23 +277,22 @@ index e12d81ae..a345ccab 100644
    GlobalDeviceId id0 = GlobalDeviceId(0);
    GlobalDeviceId id1 = GlobalDeviceId(1);
 diff --git a/xla/backends/gpu/runtime/collective_kernel_thunk.cc b/xla/backends/gpu/runtime/collective_kernel_thunk.cc
-index 93bd244c..f795d315 100644
+index 93bd244c..098a9328 100644
 --- a/xla/backends/gpu/runtime/collective_kernel_thunk.cc
 +++ b/xla/backends/gpu/runtime/collective_kernel_thunk.cc
-@@ -768,71 +768,110 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+@@ -768,72 +768,102 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
        num_devices, num_parameters, layout.AnyMultimem(),
        uses_io_tables ? buffers_.size() : 0);
  
 -  ABSL_RETURN_IF_ERROR(per_device_state_.GetOrCreateAndInitialize(
-+  // A rank whose state fails before a rendezvous of its local clique (its
-+  // scratch past the device's memory, its kernel, its pointers' copy) joins it
-+  // all the same, carrying its failure (`GpuCliqueRendezvous::JoinFailed`): its
-+  // peers return the failure rather than wait for it (Dew row 12131: a 2xH100
-+  // step hung on GPU 1 after GPU 0 failed to allocate its scratch). Those
-+  // rendezvous are the parameters' (`CollectParamToPeersWithRendezvous`) where
-+  // the layout exchanges any, and the one after every fallible step where it
-+  // registers symmetric memory with NCCL below, a collective call a failed rank
-+  // would never join; a clique spanning processes has none to tell.
++  // The state is built under the clique's prepare/commit protocol
++  // (`GpuCliqueRendezvous::Commit`): each rank's fallible local work (its
++  // scratch, its kernel, its metadata) is committed before the ranks exchange
++  // their parameters' pointers, and the copy of those pointers before they
++  // register symmetric memory with NCCL, so no rank waits in either for a peer
++  // that failed (one that could not allocate its scratch, say). A clique
++  // spanning processes commits nothing: its other processes' ranks end at the
++  // collectives' termination timeout.
 +  const bool exchanges = layout.Any(SymmetricMemoryType::kXlaRendezvous);
 +  const bool registers = layout.Any(SymmetricMemoryType::kLoadStoreAccessible);
 +  // The device's state, built once: later calls find it built, or its failure
@@ -407,6 +356,32 @@ index 93bd244c..f795d315 100644
 -              kernel, CreateKernel(kernel_name_, num_args, params.src.binary,
 -                                   params.executor, shmem_bytes_));
 -        } else {  // Use PTX.
+-          ABSL_ASSIGN_OR_RETURN(
+-              kernel, CreateKernel(kernel_name_, num_args, params.src.text,
+-                                   params.executor, shmem_bytes_));
+-        }
+-        kernel->set_use_pdl(use_pdl_);
+-        // Step2: Populate the stream state.
+-        *state = StreamState(params.executor->device_ordinal(), rank.value(),
+-                             std::move(kernel), std::move(scratch_allocation),
+-                             std::move(scratch_slices));
+-
+-        ABSL_ASSIGN_OR_RETURN(
+-            state->metadata,
+-            AllocateCollectiveMetadata(params.executor, params.stream,
+-                                       rank.value(), metadata_layout));
+-
+-        ABSL_ASSIGN_OR_RETURN(state->param_to_peers_ptrs,
+-                              CollectParamToPeersWithRendezvous(
+-                                  layout, clique_key, state->rank,
+-                                  GetSymmetricParameterAddresses(
+-                                      layout, *params.buffer_allocations,
+-                                      state->scratch_slices)));
+-
+-        return CopyParamToPeersPtrsToDevice(params.stream, metadata_layout,
+-                                            state->metadata,
+-                                            state->param_to_peers_ptrs);
+-      }));
 +          ABSL_RETURN_IF_ERROR(params.stream->BlockHostUntilDone());
 +          TF_RET_CHECK(!kernel_name_.empty())
 +              << "Kernel name must be set for collective kernel thunk.";
@@ -432,22 +407,21 @@ index 93bd244c..f795d315 100644
 +          *state = StreamState(params.executor->device_ordinal(), rank.value(),
 +                               std::move(kernel), std::move(scratch_allocation),
 +                               std::move(scratch_slices));
-+
-           ABSL_ASSIGN_OR_RETURN(
--              kernel, CreateKernel(kernel_name_, num_args, params.src.text,
--                                   params.executor, shmem_bytes_));
+ 
++          ABSL_ASSIGN_OR_RETURN(
 +              state->metadata,
 +              AllocateCollectiveMetadata(params.executor, params.stream,
 +                                         rank.value(), metadata_layout));
 +          return absl::OkStatus();
 +        }();
++        auto commit = [&](bool before, absl::Status outcome) {
++          return before && clique_key.is_local()
++                     ? GpuCliqueRendezvous::Commit(clique_key, *rank,
++                                                   std::move(outcome))
++                     : outcome;
++        };
++        ABSL_RETURN_IF_ERROR(commit(exchanges || registers, prepared));
 +        absl::Status copied = [&]() -> absl::Status {
-+          if (!prepared.ok()) {
-+            return clique_key.is_local() && exchanges
-+                       ? GpuCliqueRendezvous::JoinFailed(clique_key, *rank,
-+                                                         prepared)
-+                       : prepared;
-+          }
 +          ABSL_ASSIGN_OR_RETURN(state->param_to_peers_ptrs,
 +                                CollectParamToPeersWithRendezvous(
 +                                    layout, clique_key, state->rank,
@@ -458,53 +432,106 @@ index 93bd244c..f795d315 100644
 +                                              state->metadata,
 +                                              state->param_to_peers_ptrs);
 +        }();
-+        if (!registers || !clique_key.is_local()) {
-+          return copied;
-+        }
-+        // Every local rank's fallible work is done before any registers its
-+        // symmetric memory: the ranks meet here as they build their state,
-+        // one that failed anywhere above joining as failed, so no peer waits
-+        // for it in NCCL. The meeting's outcome is the state's, kept for every
-+        // later execution: a rank whose peer failed never registers alone.
-+        if (!copied.ok()) {
-+          return GpuCliqueRendezvous::JoinFailed(clique_key, *rank, copied);
-         }
--        kernel->set_use_pdl(use_pdl_);
--        // Step2: Populate the stream state.
--        *state = StreamState(params.executor->device_ordinal(), rank.value(),
--                             std::move(kernel), std::move(scratch_allocation),
--                             std::move(scratch_slices));
--
-         ABSL_ASSIGN_OR_RETURN(
--            state->metadata,
--            AllocateCollectiveMetadata(params.executor, params.stream,
--                                       rank.value(), metadata_layout));
--
--        ABSL_ASSIGN_OR_RETURN(state->param_to_peers_ptrs,
--                              CollectParamToPeersWithRendezvous(
--                                  layout, clique_key, state->rank,
--                                  GetSymmetricParameterAddresses(
--                                      layout, *params.buffer_allocations,
--                                      state->scratch_slices)));
--
--        return CopyParamToPeersPtrsToDevice(params.stream, metadata_layout,
--                                            state->metadata,
--                                            state->param_to_peers_ptrs);
--      }));
-+            std::shared_ptr<GpuCliqueRendezvous> ready,
-+            GpuCliqueRendezvous::Join(clique_key, *rank, int32_t{0}));
-+        return ready->PeersReady();
++        // The outcome is the state's, kept for every later execution: a rank
++        // whose peer failed never registers alone.
++        return commit(registers, std::move(copied));
 +      });
 +  ABSL_RETURN_IF_ERROR(built);
- 
++
++  // This initialization's local work after the state is built, whose outcome
++  // a rank registering its scratch with NCCL below commits first.
++  absl::Status io_tables = absl::OkStatus();
    if (uses_io_tables) {
      StreamState* state =
-@@ -859,7 +898,7 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+         per_device_state_.Find(params.executor->device_ordinal());
+@@ -853,14 +883,16 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+     }
+     if (state->last_io_table_ptrs != io_ptrs) {
+       se::DeviceAddressBase dst = metadata_layout.IoTables(state->metadata);
+-      ABSL_RETURN_IF_ERROR(params.stream->Memcpy(
+-          &dst, io_ptrs.data(), io_ptrs.size() * sizeof(void*)));
+-      state->last_io_table_ptrs = std::move(io_ptrs);
++      io_tables = params.stream->Memcpy(
++          &dst, io_ptrs.data(), io_ptrs.size() * sizeof(void*));
++      if (io_tables.ok()) {
++        state->last_io_table_ptrs = std::move(io_ptrs);
++      }
      }
    }
  
 -  if (!layout.Any(SymmetricMemoryType::kLoadStoreAccessible)) {
+-    return absl::OkStatus();
 +  if (!registers) {
-     return absl::OkStatus();
++    return io_tables;
    }
  
+   StreamState* state =
+@@ -884,25 +916,42 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+       !state->scratch_symmetric_memory.Expired();
+   if (layout.num_symmetric_io_params == 0 &&
+       is_scratch_symmetric_memory_valid) {
+-    return absl::OkStatus();
++    return io_tables;
+   }
+ 
+   // IO buffers may move between executions, so compare their symmetric memory
+   // against the handles cached from the last initialization.
+-  ABSL_ASSIGN_OR_RETURN(
+-      (auto [io_symmetric_memories, is_io_symmetric_memory_valid]),
+-      ResolveIoSymmetricMemories(layout, clique_key, *params.collective_memory,
+-                                 state->io_symmetric_memories));
+-  if (is_scratch_symmetric_memory_valid && is_io_symmetric_memory_valid) {
+-    return absl::OkStatus();
++  using Resolved =
++      absl::StatusOr<std::pair<std::vector<ResolvedSymmetricMemory>, bool>>;
++  Resolved resolved =
++      io_tables.ok()
++          ? ResolveIoSymmetricMemories(layout, clique_key,
++                                       *params.collective_memory,
++                                       state->io_symmetric_memories)
++          : Resolved(io_tables);
++  if (is_scratch_symmetric_memory_valid) {
++    ABSL_RETURN_IF_ERROR(resolved.status());
++    if (resolved->second) {
++      return absl::OkStatus();
++    }
+   }
+ 
+   if (!is_scratch_symmetric_memory_valid) {
+-    ABSL_ASSIGN_OR_RETURN(
+-        GpuCommunicator * comm,
+-        params.collective_cliques->GetComm(clique_key, *rank));
++    // Every local rank registers its scratch below, a collective step of the
++    // clique, as its scratch symmetric memory lapsed with the clique: each
++    // commits this initialization's local work first, so none waits there for
++    // a rank that failed it.
++    absl::StatusOr<GpuCommunicator*> comm =
++        resolved.ok()
++            ? params.collective_cliques->GetComm(clique_key, *rank)
++            : absl::StatusOr<GpuCommunicator*>(resolved.status());
++    if (clique_key.is_local()) {
++      ABSL_RETURN_IF_ERROR(
++          GpuCliqueRendezvous::Commit(clique_key, *rank, comm.status()));
++    }
++    ABSL_RETURN_IF_ERROR(comm.status());
+     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<SymmetricMemory> symmetric_memory,
+-                          comm->CreateSymmetricMemory(
++                          (*comm)->CreateSymmetricMemory(
+                               state->scratch_allocation.address(),
+                               params.collective_params->nccl_window_symmetric));
+     ABSL_ASSIGN_OR_RETURN(state->scratch_symmetric_memory,
+@@ -928,10 +977,10 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+     SymmetricMemory* symmetric_memory = nullptr;
+     int64_t offset = 0;
+     if (i < layout.num_symmetric_io_params) {
+-      state->io_symmetric_memories[i] = {io_symmetric_memories[i].memory,
+-                                         io_symmetric_memories[i].offset};
+-      symmetric_memory = io_symmetric_memories[i].memory.get();
+-      offset = io_symmetric_memories[i].offset;
++      const ResolvedSymmetricMemory& io = resolved->first[i];
++      state->io_symmetric_memories[i] = {io.memory, io.offset};
++      symmetric_memory = io.memory.get();
++      offset = io.offset;
+     } else {
+       symmetric_memory = scratch_symmetric_memory.get();
+       offset = layout.scratch_offsets[param.scratch_index];

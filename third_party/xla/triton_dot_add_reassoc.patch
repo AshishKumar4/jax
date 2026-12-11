@@ -1,0 +1,213 @@
+diff --git a/third_party/triton/common/combine_float_dot_add_reassoc.patch b/third_party/triton/common/combine_float_dot_add_reassoc.patch
+new file mode 100644
+index 00000000..05c64700
+--- /dev/null
++++ b/third_party/triton/common/combine_float_dot_add_reassoc.patch
+@@ -0,0 +1,85 @@
++diff --git a/lib/Dialect/Triton/Transforms/Combine.cpp b/lib/Dialect/Triton/Transforms/Combine.cpp
++--- a/lib/Dialect/Triton/Transforms/Combine.cpp
+++++ b/lib/Dialect/Triton/Transforms/Combine.cpp
++@@ -247,6 +247,16 @@
++     }
++     if (!isZero(dotOp.getC()))
++       return failure();
+++    if constexpr (std::is_same_v<AddOpType, arith::AddFOp>) {
+++      // Folded into the accumulator, the addend is summed first rather than
+++      // last: a reassociation of the float sum, which only an add that allows
+++      // it (its fastmath `reassoc`) licenses. An integer add is exact either
+++      // way.
+++      if (!arith::bitEnumContainsAll(addOp.getFastmath(),
+++                                     arith::FastMathFlags::reassoc)) {
+++        return failure();
+++      }
+++    }
++     if constexpr (std::is_same_v<DotOpType, DotOp> &&
++                   std::is_same_v<AddOpType, arith::AddFOp>) {
++       if (dotOp.getMaxNumImpreciseAcc() != 0) {
++@@ -263,9 +273,9 @@
++ };
++ 
++ // AddIOp(DotOp(a, b, c), d) and c==0 => DotOp(a, b, d)
++-// AddFOp(DotOp(a, b, c), d) and c==0 => DotOp(a, b, d)
+++// AddFOp(DotOp(a, b, c), d) and c==0 and reassoc => DotOp(a, b, d)
++ // AddIOp(d, DotOp(a, b, c)) and c==0 => DotOp(a, b, d)
++-// AddFOp(d, DotOp(a, b, c)) and c==0 => DotOp(a, b, d)
+++// AddFOp(d, DotOp(a, b, c)) and c==0 and reassoc => DotOp(a, b, d)
++ using CombineDotAddIPattern = CombineDotAddPattern<DotOp, arith::AddIOp>;
++ using CombineDotAddFPattern = CombineDotAddPattern<DotOp, arith::AddFOp>;
++ using CombineDotScaledAddFPattern =
++diff --git a/test/Triton/combine.mlir b/test/Triton/combine.mlir
++--- a/test/Triton/combine.mlir
+++++ b/test/Triton/combine.mlir
++@@ -37,7 +37,7 @@
++ 
++     // CHECK-NEXT: %[[res:.*]] = tt.dot %[[a]], %[[b]], %[[d]] : tensor<128x128xf32> * tensor<128x128xf32> -> tensor<128x128xf32>
++     // CHECK-NEXT: tt.return %[[res]] : tensor<128x128xf32>
++-    %res = arith.addf %dot_out, %d : tensor<128x128xf32>
+++    %res = arith.addf %dot_out, %d fastmath<reassoc> : tensor<128x128xf32>
++ 
++     tt.return %res : tensor<128x128xf32>
++ }
++@@ -62,7 +62,7 @@
++ 
++     // CHECK-NEXT: %[[res:.*]] = tt.dot_scaled %[[a]] scale %[[sa]], %[[b]] scale %[[sb]], %[[d]] lhs = e5m2 rhs = e5m2 {fastMath = false} : tensor<128x128xf8E5M2>, tensor<128x4xi8> * tensor<128x128xf8E5M2>, tensor<128x4xi8> -> tensor<128x128xf32>
++     // CHECK-NEXT: tt.return %[[res]] : tensor<128x128xf32>
++-    %res = arith.addf %dot_out, %d : tensor<128x128xf32>
+++    %res = arith.addf %dot_out, %d fastmath<reassoc> : tensor<128x128xf32>
++     tt.return %res : tensor<128x128xf32>
++ }
++ 
++@@ -81,7 +81,7 @@
++ 
++     // CHECK-NEXT: %[[res:.*]] = tt.dot %[[a]], %[[b]], %[[d]] : tensor<128x128xf32> * tensor<128x128xf32> -> tensor<128x128xf32>
++     // CHECK-NEXT: tt.return %[[res]] : tensor<128x128xf32>
++-    %res = arith.addf %d, %dot_out : tensor<128x128xf32>
+++    %res = arith.addf %d, %dot_out fastmath<reassoc> : tensor<128x128xf32>
++ 
++     tt.return %res : tensor<128x128xf32>
++ }
++@@ -534,6 +534,22 @@
++ 
++     // CHECK-NEXT: %[[RES:.*]] = tt.dot %[[A]], %[[B]], %[[D]] : tensor<128x128xf32> * tensor<128x128xf32> -> tensor<128x128xf32>
++     // CHECK-NEXT: tt.return %[[RES]] : tensor<128x128xf32>
+++    %res = arith.addf %dot_out, %d fastmath<reassoc> : tensor<128x128xf32>
+++    tt.return %res : tensor<128x128xf32>
+++}
+++
+++// CHECK-LABEL: @test_combine_dot_add_no_fold_without_reassoc
+++tt.func @test_combine_dot_add_no_fold_without_reassoc() -> (tensor<128x128xf32>) {
+++    // CHECK-DAG: %[[D:.*]] = arith.constant dense<3.000000e+00> : tensor<128x128xf32>
+++    %a    = arith.constant dense<1.0> : tensor<128x128xf32>
+++    %b    = arith.constant dense<2.0> : tensor<128x128xf32>
+++    %zero = arith.constant dense<0.0> : tensor<128x128xf32>
+++    %d    = arith.constant dense<3.0> : tensor<128x128xf32>
+++
+++    %dot_out = tt.dot %a, %b, %zero : tensor<128x128xf32> * tensor<128x128xf32> -> tensor<128x128xf32>
+++
+++    // CHECK: arith.addf %{{.*}}, %[[D]] : tensor<128x128xf32>
+++    // CHECK-NEXT: tt.return %{{.*}} : tensor<128x128xf32>
++     %res = arith.addf %dot_out, %d : tensor<128x128xf32>
++     tt.return %res : tensor<128x128xf32>
++ }
+diff --git a/third_party/triton/common/series b/third_party/triton/common/series
+index 15d8a288..1ce38049 100644
+--- a/third_party/triton/common/series
++++ b/third_party/triton/common/series
+@@ -46,3 +46,4 @@ llvm_cl1035071347.patch
+ layer_norm_tutorial_rtol.patch
+ llvm_cl1037836829.patch
+ pipeliner_multiuse_load.patch
++combine_float_dot_add_reassoc.patch
+diff --git a/xla/backends/gpu/codegen/triton/BUILD b/xla/backends/gpu/codegen/triton/BUILD
+index 5857f750..98b4d17d 100644
+--- a/xla/backends/gpu/codegen/triton/BUILD
++++ b/xla/backends/gpu/codegen/triton/BUILD
+@@ -244,10 +244,16 @@ xla_cc_test(
+         "//xla/stream_executor/cuda:cuda_compute_capability",
+         "//xla/stream_executor/sycl:oneapi_compute_capability",
+         "@com_google_absl//absl/strings",
++        "@com_google_absl//absl/strings:string_view",
+         "@com_google_googletest//:gtest_main",
+         "@llvm-project//llvm:Support",
++        "@llvm-project//mlir:ArithDialect",
+         "@llvm-project//mlir:IR",
+         "@llvm-project//mlir:Pass",
++        "@llvm-project//mlir:Parser",
++        "@llvm-project//mlir:Support",
++        "@triton//:TritonDialects",
++        "@triton//:TritonTransforms",
+     ],
+ )
+ 
+diff --git a/xla/backends/gpu/codegen/triton/compilation_pipeline_test.cc b/xla/backends/gpu/codegen/triton/compilation_pipeline_test.cc
+index 49105fa1..ed59645f 100644
+--- a/xla/backends/gpu/codegen/triton/compilation_pipeline_test.cc
++++ b/xla/backends/gpu/codegen/triton/compilation_pipeline_test.cc
+@@ -22,18 +22,29 @@ limitations under the License.
+ #include <vector>
+ 
+ #include "absl/strings/ascii.h"
++#include "absl/strings/string_view.h"
++#include "absl/strings/substitute.h"
+ #include "llvm/Support/raw_ostream.h"
++#include "mlir/Dialect/Arith/IR/Arith.h"
++#include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/MLIRContext.h"
++#include "mlir/IR/OwningOpRef.h"
+ #include "mlir/Pass/Pass.h"
+ #include "mlir/Pass/PassManager.h"
++#include "mlir/Parser/Parser.h"
++#include "mlir/Support/LLVM.h"
+ #include "xla/service/platform_util.h"
+ #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+ #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
++#include "triton/Dialect/Triton/IR/Dialect.h"
++#include "triton/Dialect/Triton/Transforms/Passes.h"
+ 
+ namespace xla {
+ namespace gpu {
+ 
+ using ::testing::Contains;
++using ::testing::HasSubstr;
++using ::testing::Not;
+ 
+ namespace {
+ 
+@@ -85,5 +96,57 @@ TEST(CompilationPipelineTest, OneApiPipelineDispatchesCorrectly) {
+   }
+ }
+ 
++// `module` after Triton's combine, printed.
++std::string Combined(absl::string_view module) {
++  mlir::MLIRContext ctx;
++  ctx.loadDialect<mlir::triton::TritonDialect, mlir::arith::ArithDialect>();
++  mlir::OwningOpRef<mlir::ModuleOp> parsed =
++      mlir::parseSourceString<mlir::ModuleOp>(module, &ctx);
++  EXPECT_TRUE(parsed);
++  mlir::PassManager pm(&ctx);
++  pm.addPass(mlir::triton::createTritonCombineOps());
++  EXPECT_TRUE(mlir::succeeded(pm.run(*parsed)));
++  std::string printed;
++  llvm::raw_string_ostream os(printed);
++  parsed->print(os);
++  return printed;
++}
++
++// A float add of a dot's result is the dot's accumulator only where the add
++// allows reassociation (its fastmath `reassoc`): the addend as the accumulator
++// is summed first, each product rounded at its magnitude, where the program
++// adds it once to the products' sum (a residual r + x @ w). XLA's emitter
++// states no such license, so its fusions keep the add; an integer add, exact
++// either way, is the accumulator.
++TEST(CompilationPipelineTest, CombineFoldsAFloatAddOfADotOnlyWhereItReassociates) {
++  constexpr absl::string_view kFloatResidual = R"(
++    tt.func @residual(%x: tensor<16x16xf32>, %w: tensor<16x16xf32>,
++                      %r: tensor<16x16xf32>) -> tensor<16x16xf32> {
++      %zero = arith.constant dense<0.0> : tensor<16x16xf32>
++      %dot = tt.dot %x, %w, %zero
++          : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
++      %sum = arith.addf %r, %dot$0 : tensor<16x16xf32>
++      tt.return %sum : tensor<16x16xf32>
++    })";
++  std::string kept = Combined(absl::Substitute(kFloatResidual, ""));
++  EXPECT_THAT(kept, HasSubstr("arith.addf"));
++  EXPECT_THAT(kept, Not(HasSubstr("tt.dot %arg0, %arg1, %arg2")));
++  std::string folded =
++      Combined(absl::Substitute(kFloatResidual, " fastmath<reassoc>"));
++  EXPECT_THAT(folded, HasSubstr("tt.dot %arg0, %arg1, %arg2"));
++  EXPECT_THAT(folded, Not(HasSubstr("arith.addf")));
++
++  std::string integers = Combined(R"(
++    tt.func @residual(%x: tensor<16x16xi8>, %w: tensor<16x16xi8>,
++                      %r: tensor<16x16xi32>) -> tensor<16x16xi32> {
++      %zero = arith.constant dense<0> : tensor<16x16xi32>
++      %dot = tt.dot %x, %w, %zero
++          : tensor<16x16xi8> * tensor<16x16xi8> -> tensor<16x16xi32>
++      %sum = arith.addi %r, %dot : tensor<16x16xi32>
++      tt.return %sum : tensor<16x16xi32>
++    })");
++  EXPECT_THAT(integers, HasSubstr("tt.dot %arg0, %arg1, %arg2"));
++  EXPECT_THAT(integers, Not(HasSubstr("arith.addi")));
++}
+ }  // namespace gpu
+ }  // namespace xla

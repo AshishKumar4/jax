@@ -101,21 +101,71 @@ index 3b955baa..ae96dc52 100644
  };
  
  // PJRT_Devices are owned by their corresponding PJRT_Client.
+diff --git a/xla/pjrt/gpu/se_gpu_pjrt_client.cc b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
+index 94a47f0d..c877dd17 100644
+--- a/xla/pjrt/gpu/se_gpu_pjrt_client.cc
++++ b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
+@@ -2284,27 +2284,34 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
+   std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
+   devices_copy.reserve(devices.size());
+   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
+-  const int basePinnedId = devices.size();
+-  const int baseUnpinnedId = 2 * devices.size();
+-  const int baseSwapId = 3 * devices.size();
++  // Each device's memory spaces as its topology states them
++  // (GpuMemorySpaceDescriptions), in their order, the first its default; then
++  // the swap space, which transfers alone use.
++  absl::Span<const PjRtMemorySpaceDescription* const> kinds =
++      GpuMemorySpaceDescriptions();
++  const int baseSwapId = kinds.size() * devices.size();
+   for (auto& device : devices) {
+     device->SetClient(result.get());
+     if (device->IsAddressable()) {
+       // Use the device id to construct a globally unique memory space id. We do
+       // not promise that memory space ids and device ids are the same.
+       const int id = device->global_device_id().value();
+-      auto memory_space =
+-          std::make_unique<StreamExecutorGpuHbmMemorySpace>(id, device.get());
+-      device->AttachMemorySpace(memory_space.get(), /*is_default=*/true);
+-      memory_spaces.push_back(std::move(memory_space));
+-      auto pinned = std::make_unique<PinnedHostMemorySpace>(basePinnedId + id,
+-                                                            device.get());
+-      device->AttachMemorySpace(pinned.get());
+-      memory_spaces.push_back(std::move(pinned));
+-      auto unpinned = std::make_unique<UnpinnedHostMemorySpace>(
+-          baseUnpinnedId + id, device.get());
+-      device->AttachMemorySpace(unpinned.get());
+-      memory_spaces.push_back(std::move(unpinned));
++      for (int kind = 0; kind < kinds.size(); ++kind) {
++        const int space_id = kind * devices.size() + id;
++        std::unique_ptr<PjRtMemorySpace> memory_space;
++        if (kinds[kind]->kind_id() == PinnedHostMemorySpace::kKindId) {
++          memory_space =
++              std::make_unique<PinnedHostMemorySpace>(space_id, device.get());
++        } else if (kinds[kind]->kind_id() == UnpinnedHostMemorySpace::kKindId) {
++          memory_space =
++              std::make_unique<UnpinnedHostMemorySpace>(space_id, device.get());
++        } else {
++          memory_space = std::make_unique<StreamExecutorGpuHbmMemorySpace>(
++              space_id, device.get());
++        }
++        device->AttachMemorySpace(memory_space.get(), /*is_default=*/kind == 0);
++        memory_spaces.push_back(std::move(memory_space));
++      }
+       if (enable_swap_memory_space) {
+         auto swap =
+             std::make_unique<SwapMemorySpace>(baseSwapId + id, device.get());
 diff --git a/xla/pjrt/gpu/se_gpu_topology_description.cc b/xla/pjrt/gpu/se_gpu_topology_description.cc
-index 771d71c4..0d0422b0 100644
+index 771d71c4..31069ac6 100644
 --- a/xla/pjrt/gpu/se_gpu_topology_description.cc
 +++ b/xla/pjrt/gpu/se_gpu_topology_description.cc
-@@ -54,6 +54,28 @@ limitations under the License.
+@@ -54,6 +54,23 @@ limitations under the License.
  
  namespace xla {
  
-+namespace {
-+// The memory spaces a StreamExecutor GPU client's device has (its HBM, the
-+// default, pinned host memory and unpinned host memory,
-+// StreamExecutorGpuClient's), each kind id the kind's fingerprint as the
-+// client's are: one table every device of a topology states, and the
-+// topology's kind ids (`GetMemorySpaceKindIds`) in its order.
-+absl::Span<const PjRtMemorySpaceDescription* const> GpuMemorySpaces() {
++absl::Span<const PjRtMemorySpaceDescription* const>
++GpuMemorySpaceDescriptions() {
++  // The HBM's kind is the client's StreamExecutorGpuHbmMemorySpace's.
 +  static const PjRtMemorySpaceDescription* const kDevice =
 +      new PjRtMemorySpaceDescription(
 +          "device", static_cast<int>(tsl::Fingerprint32("device")));
@@ -129,12 +179,11 @@ index 771d71c4..0d0422b0 100644
 +      kDevice, kPinnedHost, kUnpinnedHost};
 +  return kSpaces;
 +}
-+}  // namespace
 +
  REGISTER_PJRT_TOPOLOGY_DESERIALIZER(
      Cuda, xla::CudaId(), xla::CudaName(),
      [](const xla::PjRtTopologyDescriptionProto& proto) {
-@@ -153,6 +175,11 @@ StreamExecutorGpuTopologyDescription::CreateDeviceDescription(
+@@ -153,6 +170,11 @@ StreamExecutorGpuTopologyDescription::CreateDeviceDescription(
    auto description = std::make_unique<PjRtStreamExecutorDeviceDescription>(
        device_id, local_device_id, process_index, process_index_in_partition,
        partition_index, std::string(gpu_topology_->platform_version()));
@@ -142,11 +191,11 @@ index 771d71c4..0d0422b0 100644
 +  // host memory as one compiled on the device does, where a sharding naming
 +  // "pinned_host" was canonicalized to the default memory and its offload
 +  // dropped.
-+  description->SetMemorySpaces(GpuMemorySpaces());
++  description->SetMemorySpaces(GpuMemorySpaceDescriptions());
    if (target_config_.has_value()) {
      std::string compute_capability = "<unknown compute-capability>";
      std::string gpu_vendor = "<unknown gpu vendor>";
-@@ -334,11 +361,17 @@ StreamExecutorGpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
+@@ -334,11 +356,18 @@ StreamExecutorGpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
  
  absl::Span<const int>
  StreamExecutorGpuTopologyDescription::GetMemorySpaceKindIds() const {
@@ -159,7 +208,8 @@ index 771d71c4..0d0422b0 100644
 +  // (`enable_swap_memory_space`), which transfers alone use.
 +  static const std::vector<int>* const kGpuMemorySpaceKindIds = [] {
 +    auto* ids = new std::vector<int>();
-+    for (const PjRtMemorySpaceDescription* space : GpuMemorySpaces()) {
++    for (const PjRtMemorySpaceDescription* space :
++         GpuMemorySpaceDescriptions()) {
 +      ids->push_back(space->kind_id());
 +    }
 +    ids->push_back(SwapMemorySpace::kKindId);
@@ -169,6 +219,25 @@ index 771d71c4..0d0422b0 100644
  }
  
  bool StreamExecutorGpuTopologyDescription::IsMemorySpaceOnCpu(
+diff --git a/xla/pjrt/gpu/se_gpu_topology_description.h b/xla/pjrt/gpu/se_gpu_topology_description.h
+index f460fe49..16e2c79d 100644
+--- a/xla/pjrt/gpu/se_gpu_topology_description.h
++++ b/xla/pjrt/gpu/se_gpu_topology_description.h
+@@ -36,6 +36,14 @@ limitations under the License.
+ 
+ namespace xla {
+ 
++// The memory spaces each device of a StreamExecutor GPU client has, in the
++// order its client attaches them, the first its default: its HBM ("device"),
++// pinned host memory and unpinned host memory. The one definition of their
++// kinds, kind ids and order that a topology's devices state and a live client
++// attaches.
++absl::Span<const PjRtMemorySpaceDescription* const>
++GpuMemorySpaceDescriptions();
++
+ class StreamExecutorGpuTopologyDescription : public PjRtTopologyDescription {
+  public:
+   StreamExecutorGpuTopologyDescription(
 diff --git a/xla/pjrt/gpu/se_gpu_topology_description_test.cc b/xla/pjrt/gpu/se_gpu_topology_description_test.cc
 index 7f3b9ae5..f002d224 100644
 --- a/xla/pjrt/gpu/se_gpu_topology_description_test.cc

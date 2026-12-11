@@ -1,5 +1,5 @@
 diff --git a/third_party/xnnpack/BUILD b/third_party/xnnpack/BUILD
-index f68df4c1..a83678e7 100644
+index 335f2b80..a6cc027b 100644
 --- a/third_party/xnnpack/BUILD
 +++ b/third_party/xnnpack/BUILD
 @@ -2,5 +2,6 @@ licenses(["notice"])
@@ -7,19 +7,19 @@ index f68df4c1..a83678e7 100644
  exports_files([
      "cl_clang.patch",
 +    "ynn_strict_bf16_widening.patch",
-     "ynn_unary_strided.patch",
+     "ynn_unary_broadcast.patch",
  ])
 diff --git a/third_party/xnnpack/workspace.bzl b/third_party/xnnpack/workspace.bzl
-index 22dafd12..d2962995 100644
+index cec4ac21..ff24bde4 100644
 --- a/third_party/xnnpack/workspace.bzl
 +++ b/third_party/xnnpack/workspace.bzl
 @@ -21,7 +21,10 @@ def repo():
      # LINT.IfChange
      tf_http_archive(
          name = "XNNPACK",
--        patch_file = ["//third_party/xnnpack:ynn_unary_strided.patch"],
+-        patch_file = ["//third_party/xnnpack:ynn_unary_broadcast.patch"],
 +        patch_file = [
-+            "//third_party/xnnpack:ynn_unary_strided.patch",
++            "//third_party/xnnpack:ynn_unary_broadcast.patch",
 +            "//third_party/xnnpack:ynn_strict_bf16_widening.patch",
 +        ],
          sha256 = "bbb7db43cf58155881d17beac756c7f853fa10707fe1205ee2d41eff631c362e",

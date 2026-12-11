@@ -1,0 +1,351 @@
+diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
+index 41944c9b..d5857e1b 100644
+--- a/xla/backends/gpu/runtime/BUILD
++++ b/xla/backends/gpu/runtime/BUILD
+@@ -678,6 +678,7 @@ cc_library(
+         "//xla/tsl/platform:env",
+         "//xla/tsl/platform:logging",
+         "//xla/tsl/util:tied_ref",
++        "//xla/tsl/util:unique_any",
+         "@com_google_absl//absl/algorithm:container",
+         "@com_google_absl//absl/base:core_headers",
+         "@com_google_absl//absl/functional:function_ref",
+diff --git a/xla/backends/gpu/runtime/command_buffer_thunk.cc b/xla/backends/gpu/runtime/command_buffer_thunk.cc
+index 61cfbe7b..b8339832 100644
+--- a/xla/backends/gpu/runtime/command_buffer_thunk.cc
++++ b/xla/backends/gpu/runtime/command_buffer_thunk.cc
+@@ -16,6 +16,7 @@ limitations under the License.
+ #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
+ 
+ #include <cstddef>
++#include <atomic>
+ #include <cstdint>
+ #include <iterator>
+ #include <memory>
+@@ -54,6 +55,7 @@ limitations under the License.
+ #include "xla/stream_executor/stream_executor.h"
+ #include "xla/tsl/platform/env.h"
+ #include "xla/tsl/platform/logging.h"
++#include "xla/tsl/util/unique_any.h"
+ #include "xla/util.h"
+ 
+ namespace xla::gpu {
+@@ -114,6 +116,7 @@ CommandBufferThunk::CommandBufferThunk(CommandExecutor commands,
+       enable_command_buffers_during_profiling_(
+           options.enable_command_buffers_during_profiling),
+       enable_command_buffer_telemetry_(options.enable_command_buffer_telemetry),
++      prepared_id_(NextPreparedId()),
+       state_(std::make_shared<State>(devices_in_process)) {
+   if (VLOG_IS_ON(5)) {
+     absl::StatusOr<std::string> graph = commands_.RenderExecutionGraph();
+@@ -240,6 +243,13 @@ absl::Status CommandBufferThunk::Initialize(const InitializeParams& params) {
+       std::shared_ptr<ExecutorCommandBuffer> cmd_buffer,
+       GetOrCreateCommandBuffer(params.executor, params.collective_cliques,
+                                params.collective_memory));
++  // The command buffer this initialization prepares, warming or recorded, is
++  // the one its execution runs (or warms up), whatever a later initialization
++  // or an eviction does to the device's.
++  if (thunks_ != nullptr && params.execution_scoped_state != nullptr) {
++    (*params.execution_scoped_state)[prepared_id_] =
++        PreparedCommandBuffer{cmd_buffer};
++  }
+   absl::MutexLock lock(cmd_buffer->mutex);
+ 
+   // If there are no thunks, or command buffer does not require warmup,
+@@ -362,21 +372,57 @@ absl::Status CommandBufferThunk::ExecuteOnStream(const ExecuteParams& params) {
+   }
+ 
+   se::StreamExecutor* executor = params.stream->parent();
+-  ABSL_ASSIGN_OR_RETURN(
+-      std::shared_ptr<ExecutorCommandBuffer> cmd_buffer,
+-      GetOrCreateCommandBuffer(executor, params.collective_cliques,
+-                               params.collective_memory));
+ 
+-  absl::MutexLock lock(cmd_buffer->mutex);
++  // A graph that has thunks to run in its place is prepared only by
++  // `Initialize`, before an execution submits any work and before
++  // GpuExecutable's rendezvous after initialization: created, its executor's
++  // kernels loaded, recorded and instantiated while every device's prior
++  // launches are enqueued (the rendezvous after execution) and none has
++  // submitted this execution's. Within an execution none is: a driver call
++  // that waits on the device (cuModuleLoad, cuGraphInstantiate) there could
++  // hold the driver's lock while a peer's collective waits on this device and
++  // the peer's host on that lock. Until its graph is recorded (its warmup, the
++  // rest of the execution that warmed it up, a while loop's next iterations,
++  // an execution whose graph a new executable evicted) the thunks run, and the
++  // next execution's `Initialize` records it. A command sequence alone, with
++  // nothing to run in its place, is recorded where it is executed.
++  std::shared_ptr<ExecutorCommandBuffer> cmd_buffer;
++  if (thunks_ != nullptr) {
++    cmd_buffer = PreparedFor(params);
++  } else {
++    ABSL_ASSIGN_OR_RETURN(
++        cmd_buffer, GetOrCreateCommandBuffer(executor, params.collective_cliques,
++                                             params.collective_memory));
++  }
++  if (cmd_buffer == nullptr) {
++    XLA_VLOG_DEVICE(2, executor->device_ordinal())
++        << "Execute command buffer thunk as a regular thunk sequence until "
++           "its command buffer is recorded at initialization";
++    return thunks_->ExecuteOnStream(params);
++  }
+ 
+-  // warm up iteration, run through thunks if they are present.
+-  if (!cmd_buffer->warmup_done && thunks_) {
+-    VLOG(2) << "Executing warm up iteration of command buffer thunk";
+-    ABSL_RETURN_IF_ERROR(thunks_->ExecuteOnStream(params));
+-    cmd_buffer->warmup_done = true;
+-    return absl::OkStatus();
++  if (thunks_ != nullptr) {
++    bool recorded;
++    {
++      absl::MutexLock lock(cmd_buffer->mutex);
++      recorded = cmd_buffer->command_buffer->state() !=
++                 se::CommandBuffer::State::kCreate;
++    }
++    if (!recorded) {
++      // Its warmup: the thunks run, and once they have the next execution's
++      // `Initialize` records the graph.
++      XLA_VLOG_DEVICE(2, executor->device_ordinal())
++          << "Execute command buffer thunk as a regular thunk sequence until "
++             "its command buffer is recorded at initialization";
++      ABSL_RETURN_IF_ERROR(thunks_->ExecuteOnStream(params));
++      absl::MutexLock lock(cmd_buffer->mutex);
++      cmd_buffer->warmup_done = true;
++      return absl::OkStatus();
++    }
+   }
+ 
++  absl::MutexLock lock(cmd_buffer->mutex);
++
+   bool is_first_record =
+       cmd_buffer->command_buffer->state() == se::CommandBuffer::State::kCreate;
+ 
+@@ -546,6 +592,25 @@ CommandBufferThunk::GetOrCreateCommandBuffer(
+   return device_state->command_buffer;
+ }
+ 
++ThunkId CommandBufferThunk::NextPreparedId() {
++  // Above every id an emitter gives (its ThunkIdGenerator counts from 1): a
++  // command buffer the conversion pass makes has no id of its own.
++  static std::atomic<uint64_t> next{uint64_t{1} << 63};
++  return ThunkId(next.fetch_add(1, std::memory_order_relaxed));
++}
++
++std::shared_ptr<CommandBufferThunk::ExecutorCommandBuffer>
++CommandBufferThunk::PreparedFor(const ExecuteParams& params) const {
++  if (params.execution_scoped_state == nullptr) {
++    return nullptr;
++  }
++  auto it = params.execution_scoped_state->find(prepared_id_);
++  if (it == params.execution_scoped_state->end()) {
++    return nullptr;
++  }
++  return tsl::any_cast<PreparedCommandBuffer>(&it->second)->command_buffer;
++}
++
+ void CommandBufferThunk::SetRecordedSymmetricMemoryIds(
+     se::StreamExecutor* executor, const ExecutorCommandBuffer* cmd_buffer,
+     const CollectiveMemory* collective_memory) {
+diff --git a/xla/backends/gpu/runtime/command_buffer_thunk.h b/xla/backends/gpu/runtime/command_buffer_thunk.h
+index fffd07f7..fb1a210a 100644
+--- a/xla/backends/gpu/runtime/command_buffer_thunk.h
++++ b/xla/backends/gpu/runtime/command_buffer_thunk.h
+@@ -204,6 +204,12 @@ class CommandBufferThunk : public Thunk {
+         recorded_symmetric_memory_ids ABSL_GUARDED_BY(mutex);
+   };
+ 
++  // The command buffer an execution's `Initialize` prepared, held in its
++  // execution-scoped state until the execution ends.
++  struct PreparedCommandBuffer {
++    std::shared_ptr<ExecutorCommandBuffer> command_buffer;
++  };
++
+   // Command buffer thunk owns one command buffer for each executor it runs on.
+   struct State {
+     explicit State(int devices_in_process)
+@@ -220,6 +226,16 @@ class CommandBufferThunk : public Thunk {
+                            CollectiveCliques* collective_cliques = nullptr,
+                            const CollectiveMemory* collective_memory = nullptr);
+ 
++  // The command buffer this execution's `Initialize` prepared, kept in its
++  // execution-scoped state; null where it prepared none: an execution never
++  // makes one, nor reads another's.
++  std::shared_ptr<ExecutorCommandBuffer> PreparedFor(
++      const ExecuteParams& params) const;
++
++  // A process-unique key of a thunk's prepared command buffer in an
++  // execution-scoped state (`prepared_id_`).
++  static ThunkId NextPreparedId();
++
+   // Records `commands_` into `cmd_buffer` and remembers the symmetric memory
+   // IDs of `collective_memory` that were captured.
+   absl::Status RecordCommands(se::StreamExecutor* executor,
+@@ -278,6 +294,10 @@ class CommandBufferThunk : public Thunk {
+ 
+   // Command buffer thunk state allocated in heap to allow global (per-process)
+   // management of instantiated command buffers.
++  // Its key in an execution's scoped state, unique among the thunks of an
++  // execution: its prepared command buffer (`PreparedFor`).
++  const ThunkId prepared_id_;
++
+   std::shared_ptr<State> state_;
+ };
+ 
+diff --git a/xla/backends/gpu/runtime/command_buffer_thunk_test.cc b/xla/backends/gpu/runtime/command_buffer_thunk_test.cc
+index 7c7948e6..9671dc05 100644
+--- a/xla/backends/gpu/runtime/command_buffer_thunk_test.cc
++++ b/xla/backends/gpu/runtime/command_buffer_thunk_test.cc
+@@ -2044,7 +2044,8 @@ TEST(CommandBufferThunkTest, DynamicWarmupRequestInPrepare) {
+   std::vector<BufferAllocation::Index> persistent_alloc_indices = {0, 1};
+ 
+   // Step 1: Prepare requests warmup -> Initialize skips recording ->
+-  // ExecuteOnStream runs fallback thunk sequence.
++  // ExecuteOnStream runs fallback thunk sequence, and so does the rest of the
++  // execution (a while loop's next iteration): no execution records a graph.
+   {
+     TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+     thunk_params.WithCommandBufferTraceStream(stream.get())
+@@ -2053,18 +2054,22 @@ TEST(CommandBufferThunkTest, DynamicWarmupRequestInPrepare) {
+     ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+     EXPECT_EQ(record_count, 0);
+ 
++    ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+     ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
+     ASSERT_OK(stream->BlockHostUntilDone());
+-    EXPECT_EQ(exec_count, 1);
++    EXPECT_EQ(exec_count, 2);
+     EXPECT_EQ(record_count, 0);
+   }
+ 
+-  // Step 2: Now warmup_done is true -> Initialize records command buffer ->
+-  // ExecuteOnStream submits command buffer without calling fallback thunks.
++  // Step 2: Now warmup_done is true -> Initialize records command buffer and
++  // pins it to its execution -> ExecuteOnStream submits that command buffer
++  // without calling fallback thunks.
+   {
++    Thunk::ExecutionScopedState execution_state;
+     TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
+     thunk_params.WithCommandBufferTraceStream(stream.get())
+-        .WithPersistentAllocIndices(persistent_alloc_indices);
++        .WithPersistentAllocIndices(persistent_alloc_indices)
++        .WithExecutionScopedState(&execution_state);
+     ASSERT_OK(thunk.Prepare(thunk_params.PrepareParams()));
+     ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+     EXPECT_EQ(record_count, 1);
+@@ -2072,9 +2077,114 @@ TEST(CommandBufferThunkTest, DynamicWarmupRequestInPrepare) {
+     Thunk::ExecuteParams exec_params = thunk_params.ExecuteParams();
+     ASSERT_OK(thunk.ExecuteOnStream(exec_params));
+     ASSERT_OK(stream->BlockHostUntilDone());
+-    EXPECT_EQ(exec_count, 1);
++    EXPECT_EQ(exec_count, 2);
++    EXPECT_EQ(record_count, 1);
++
++    // Step 3: A new executable's thunk evicts the device's graph within an
++    // execution: the execution still runs the graph its Initialize pinned.
++    CommandBufferThunk evicting(CommandExecutor{}, Thunk::ThunkInfo(),
++                                /*devices_in_process=*/1);
++    ASSERT_OK(thunk.ExecuteOnStream(exec_params));
++    ASSERT_OK(stream->BlockHostUntilDone());
++    EXPECT_EQ(exec_count, 2);
+     EXPECT_EQ(record_count, 1);
+   }
++
++  // Step 4: The next execution's Initialize records the evicted graph anew.
++  {
++    Thunk::ExecutionScopedState execution_state;
++    TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
++    thunk_params.WithCommandBufferTraceStream(stream.get())
++        .WithPersistentAllocIndices(persistent_alloc_indices)
++        .WithExecutionScopedState(&execution_state);
++    ASSERT_OK(thunk.Prepare(thunk_params.PrepareParams()));
++    ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
++    EXPECT_EQ(record_count, 2);
++    ASSERT_OK(thunk.ExecuteOnStream(thunk_params.ExecuteParams()));
++    ASSERT_OK(stream->BlockHostUntilDone());
++    EXPECT_EQ(exec_count, 2);
++  }
+ }
+ 
++
++TEST(CommandBufferThunkTest, TwoRegionsOfAnExecutionEachRunTheirOwnGraph) {
++  // Two command buffers of one program (regions a non-capturable thunk parts),
++  // both made by the conversion pass with no thunk id of their own: each
++  // execution runs the graph its own Initialize prepared, not the other's.
++  se::StreamExecutor* stream_executor = GpuExecutor();
++  ASSERT_OK_AND_ASSIGN(auto stream, stream_executor->CreateStream());
++
++  constexpr int64_t kLength = 4;
++  constexpr int64_t kByteLength = sizeof(int32_t) * kLength;
++  Shape shape = ShapeUtil::MakeShape(S32, {kLength});
++
++  std::vector<se::DeviceAddress<int32_t>> buffers;
++  for (int i = 0; i < 4; ++i) {
++    buffers.push_back(stream_executor->AllocateArray<int32_t>(kLength, 0));
++    ASSERT_OK(stream->MemZero(&buffers.back(), kByteLength));
++  }
++  ASSERT_OK(stream->Memset32(&buffers[0], 7, kByteLength));
++  ASSERT_OK(stream->Memset32(&buffers[2], 9, kByteLength));
++
++  std::vector<BufferAllocation> allocations_list;
++  for (int i = 0; i < 4; ++i) {
++    allocations_list.emplace_back(/*index=*/i, kByteLength, /*color=*/0);
++  }
++  auto region = [&](int from, int to, int* record_count,
++                    int* exec_count) -> std::unique_ptr<CommandBufferThunk> {
++    auto copy = std::make_unique<DynamicWarmupCopyThunk>(
++        Thunk::ThunkInfo(),
++        ShapedSlice{BufferAllocation::Slice(&allocations_list[from], 0,
++                                            kByteLength),
++                    shape},
++        ShapedSlice{
++            BufferAllocation::Slice(&allocations_list[to], 0, kByteLength),
++            shape},
++        kByteLength, record_count, exec_count,
++        /*requires_warmup_in_prepare=*/false);
++    CommandSequence commands;
++    commands.Append(copy.get());
++    CommandExecutor executor =
++        CommandExecutor::Create(std::move(commands), serialize).value();
++    ThunkSequence fallback;
++    fallback.push_back(std::move(copy));
++    return std::make_unique<CommandBufferThunk>(
++        std::move(executor), Thunk::ThunkInfo(), /*devices_in_process=*/1,
++        std::make_unique<SequentialThunk>(Thunk::ThunkInfo(),
++                                          std::move(fallback)));
++  };
++  int records[2] = {0, 0}, execs[2] = {0, 0};
++  std::unique_ptr<CommandBufferThunk> first =
++      region(0, 1, &records[0], &execs[0]);
++  std::unique_ptr<CommandBufferThunk> second =
++      region(2, 3, &records[1], &execs[1]);
++
++  stream_executor::StreamExecutorAddressAllocator allocator(stream_executor);
++  BufferAllocations allocations(
++      {buffers[0], buffers[1], buffers[2], buffers[3]},
++      /*device_ordinal=*/0, &allocator);
++  std::vector<BufferAllocation::Index> persistent_alloc_indices = {0, 1, 2, 3};
++  Thunk::ExecutionScopedState execution_state;
++  TestThunkParams thunk_params(stream_executor, &allocations, stream.get());
++  thunk_params.WithCommandBufferTraceStream(stream.get())
++      .WithPersistentAllocIndices(persistent_alloc_indices)
++      .WithExecutionScopedState(&execution_state);
++  for (CommandBufferThunk* thunk : {first.get(), second.get()}) {
++    ASSERT_OK(thunk->Prepare(thunk_params.PrepareParams()));
++    ASSERT_OK(thunk->Initialize(thunk_params.InitializeParams()));
++  }
++  EXPECT_EQ(records[0], 1);
++  EXPECT_EQ(records[1], 1);
++  for (CommandBufferThunk* thunk : {first.get(), second.get()}) {
++    ASSERT_OK(thunk->ExecuteOnStream(thunk_params.ExecuteParams()));
++  }
++  ASSERT_OK(stream->BlockHostUntilDone());
++  EXPECT_EQ(execs[0], 0);
++  EXPECT_EQ(execs[1], 0);
++  std::vector<int32_t> copied(kLength);
++  ASSERT_OK(stream->Memcpy(copied.data(), buffers[1], kByteLength));
++  EXPECT_EQ(copied, std::vector<int32_t>(kLength, 7));
++  ASSERT_OK(stream->Memcpy(copied.data(), buffers[3], kByteLength));
++  EXPECT_EQ(copied, std::vector<int32_t>(kLength, 9));
++}
+ }  // namespace xla::gpu

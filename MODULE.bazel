@@ -56,12 +56,6 @@ archive_override(
         # Triton's pipeliner gives a load used twice, raw by a local_alloc a wgmma reads and in registers, one
         # async-copy buffer, which the next cp.async overwrites while the wgmma still reads it (Dew ledger 3521).
         "//third_party:xla/triton_pipeliner_multiuse_load.patch",
-        # A cuDNN convolution compiled with no algorithm (the autotuner's default, -1, which a compile with
-        # no device keeps) runs the first deterministic engine (no Winograd, no down-converted input) cuDNN's
-        # heuristics give it that needs no workspace, as none is allocated it, and is refused where none
-        # exists, never relaxing that policy to find one; engine -1 failed its first run with
-        # CUDNN_STATUS_BAD_PARAM (Dew's FS-DEVICELESS-AUTO-gh200).
-        "//third_party:xla/cudnn_conv_default_engine.patch",
         # A deviceless compile's cuDNN device description states the global memory bus width, which cuDNN
         # 9.27 requires of one ("!json_object.HasMember(key)" without it: every cuDNN graph compiled with no
         # device failed, Dew's FS-CUDNNPROPS-gh200).
@@ -80,38 +74,31 @@ archive_override(
         # The CUDA plugin serves its executables' metadata (PJRT_ExecutableMetadata_Extension), and the C API
         # client reads their buffer assignment from it into memory_analysis().
         "//third_party:xla/executable_metadata_gpu.patch",
-        # FFI handlers that instantiate concurrently (Mosaic GPU's) are instantiated together before thunk
-        # emission, a program's Mosaic kernels compiled in parallel: only the calls the generic emitter takes,
-        # as the emitter's own dispatch decides (SpecializedCustomCall). They run on a pool of their own, never
-        # the compile threads: a Mosaic GPU instantiation waits on the LLVM options lock with its own options
-        # while another compile holds it and waits for its kernels on those threads (Dew row 8602).
-        # CompileModuleToThunks also releases llvm_options_lock across future_thunks.Await() and
-        # future_constants_binary.Await(), since backend tasks on the shared compile pool acquire their own
-        # LLVMCommandLineOptionsLock and would otherwise deadlock when another compile uses distinct options.
+        # A typed FFI handler that may instantiate concurrently (XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY,
+        # Mosaic GPU's) builds its thunk from the call's one descriptor on a pool of its own while emission
+        # goes on, no LLVM options lock held, its sequence pending until then (Dew rows 8602, 16089);
+        # CompileModuleToThunks releases llvm_options_lock across its futures' waits, as backend tasks take
+        # their own. Delete when upstream instantiates FFI handlers concurrently.
         "//third_party:xla/instantiate_concurrently.patch",
-        # A compile over xla_gpu_memory_limit_early_exit_bytes stops after buffer assignment: one check there,
-        # whose bytes the executable carries (and serializes), states its memory and buffer assignment and
-        # refuses to run; within the limit it finishes. A start compiles its step once whether it fits or not.
-        # An early exit's overrides are read in every form XLA parses them (IsEarlyExitCompilation).
+        # A compile over xla_gpu_memory_limit_early_exit_bytes stops at its entry arguments (where they alone
+        # are over) or right after buffer assignment, before thunk emission and codegen: one typed outcome,
+        # MemoryLimitStop (its stage and bytes), which the executable, its AOT proto, the compiled module and the
+        # memory stats PJRT admission and JAX read all state; a stopped executable holds no code and refuses to
+        # run (Dew rows 16090, 16100, 16155). Delete when upstream stops a compile at a device memory limit.
         "//third_party:xla/memory_limit_early_exit.patch",
-        # YNNPACK's unary kernels read an input of any innermost stride as given, a broadcast's stride zero among
-        # them, gathering it into a buffer of the call's own: a bf16 convert of a broadcast scalar read past it
-        # (row 5495), where writing the stride on the shared input crashed (row 6829).
-        "//third_party:xla/ynn_unary_strided.patch",
+        # YNNPACK's unary dispatch reads a stride-zero (broadcast) input as one value a row: its result made once
+        # and repeated across the row; the contiguous path is unchanged, any other stride refused (Dew row
+        # 5495). Delete when YNNPACK's unary dispatch handles a broadcast input itself.
+        "//third_party:xla/ynn_unary_broadcast.patch",
         # YNNPACK keeps a bf16 rounding the program states when excess precision is off: its convert rewrite moved
         # a narrowing into its producer's output and, on its next pass, widened that producer back to f32, so a
         # SiLU-times-up product read its activation unrounded (Dew row 14606: 79.2479 where the rounded program is
         # 79.7788).
         "//third_party:xla/ynn_strict_bf16_widening.patch",
-        # XLA's deviceless CUB scratch-size tables for CUB 3.4.0, the CCCL XLA's Bzlmod pins: upstream's hold 3.1.2
-        # and 3.2.0 alone and the lookup keys on the exact version, so every deviceless sort estimate missed on
-        # every Dew GPU (Dew row 14461). One file per device, each from XLA's own generator built at ec93aab853
-        # and run on that device: A100-SXM4-40GB, H100 80GB HBM3, GH200 480GB.
-        "//third_party:xla/cub_scratch_tables_3_4_0.patch",
-        # Triton's combine keeps a float add of a dot's result apart from its accumulator: a residual r + x @ w
-        # fused into a nested GEMM took r as the accumulator's start and rounded 1.7 times as far from float64
-        # as the add kept apart (row 6759).
-        "//third_party:xla/triton_dot_add_kept.patch",
+        # Triton folds a float add of a dot's result into the dot's accumulator only where the add's fastmath
+        # allows reassociation; XLA's emitter states none, so a fusion's residual add keeps its order (Dew row
+        # 6759). Delete when Triton's combine pass reads the add's reassociation license.
+        "//third_party:xla/triton_dot_add_reassoc.patch",
         # HloEvaluator's float32 dot over an empty contraction is zeros, where its Eigen contraction divided by
         # the depth: XLA:CPU's constant folding died of SIGFPE on one with the algebraic simplifier off (row 6942).
         "//third_party:xla/evaluator_empty_contraction.patch",
@@ -121,14 +108,10 @@ archive_override(
         # error-free transforms' products contracted into fused multiply-adds, their compensations lost). Delete
         # when upstream XLA honours a no-contract mark on an op (an upstream issue, not yet filed).
         "//third_party:xla/no_contract_mark.patch",
-        # A small dot strength-reduces as its precision algorithm states, each multiplied and summed as it says
-        # (F16_F16_F32's, F16_F16_F16's, BF16_BF16_BF16's, F64_F64_F64's, the ANY_F8 ones'), where XLA:GPU
-        # refused every one with INVALID_ARGUMENT (an A100's ragged dot of half operands, row 8554). At this pin
-        # upstream keeps such a dot a dot (StrengthReduceAlgorithmSupports): delete when an A100 build without it
-        # compiles and computes lax_test's testSmallDotComputesAsItsAlgorithmStates and SmallF8 cases as stated.
-        "//third_party:xla/dot_algorithm_multiply.patch",
-        # DotStrengthReduction multiplies in the accumulator type when an implicit GEMV is reduced.
-        "//third_party:xla/gpu_dot_strength_wide.patch",
+        # A small dot strength-reduced to a multiply and reduce multiplies in its accumulator type and has a
+        # multiply for every algorithm it admits (F16_F16_F32, the F8 ones and others), where it refused them
+        # (Dew rows 8554, X17). Delete when upstream's strength reduction covers these algorithms.
+        "//third_party:xla/dot_algorithm_strength_reduction.patch",
         # A sliced parameter whose slice reads a buffer another of the hero's sliced parameters makes (a slice
         # of a dynamic slice) stays an operand of its dynamic-slice fusion: planned in, its slice was cloned
         # before that buffer's chain and CreateFusionBody threw std::out_of_range (Dew's 4B step on one GH200).
@@ -159,13 +142,11 @@ archive_override(
         # simplifier off, an accuracy check's reference as written (row 10741). Delete when upstream's
         # FlattenIndices converts its strides to the indices' type.
         "//third_party:xla/mixed_index_dot.patch",
-        # A rank whose collective kernel fails before a rendezvous of its local
-        # clique (its scratch past the device's memory, its kernel, its
-        # pointers' copy) joins it carrying the failure, which its peers return
-        # rather than wait for it: the parameters' exchange, and one after every
-        # fallible step where it registers symmetric memory, only as the state
-        # is built; and a local clique's rendezvous ends at the termination
-        # timeout.
+        # The collective kernel thunk builds its state under the local clique's prepare/commit protocol
+        # (GpuCliqueRendezvous::Commit): each rank's preparation is committed before the pointer exchange, and
+        # the pointer copy before NCCL registration, so no rank waits for a peer that failed; a clique spanning
+        # processes ends at the collectives' termination timeout (Dew rows 12131, 16097). Delete when upstream
+        # commits a clique's preparation before its collective steps.
         "//third_party:xla/collective_peer_failure.patch",
         # A CUDA executor loads the kernels its graphs' conditionals and
         # barriers launch as it makes its first command buffer and holds
@@ -173,16 +154,12 @@ archive_override(
         # the driver's lock never returned where another GPU's graph of the
         # process waited in a collective for this one.
         "//third_party:xla/command_buffer_kernels_held.patch",
-        # A command buffer's graph is instantiated only at thunk initialization:
-        # one instantiated as it executed never returned where another device's
-        # collective waited on it.
-        "//third_party:xla/command_buffer_first_record.patch",
-        # In a process driving more than one device, a command buffer's graph
-        # is instantiated with its device idle (the device's activity
-        # synchronized first, at creation alone, never at an update): an
-        # instantiation holding the driver's lock never returned where its
-        # device still ran a collective whose peer needed that lock.
-        "//third_party:xla/command_buffer_instantiate_idle.patch",
+        # One pre-submit protocol for a command buffer with thunks to run in its place: its graph is created,
+        # its kernels loaded, recorded and instantiated only by Initialize, between the rendezvous around an
+        # execution, never within one (its warmup's next iterations, an eviction run the thunks), so no driver
+        # call waits on a device while a peer's collective waits on it (Dew rows 16098, 16099, 16147). Delete
+        # when upstream prepares graphs before submission.
+        "//third_party:xla/command_buffer_presubmit.patch",
         # A compile-only client deserializes an unloaded executable (the GPU plugin's
         # PJRT_ExecutableDeserialize_Extension, PjRtCApiCompiler and IFRT's Compiler::DeserializeExecutable), so
         # jaxlib's CompileOnlyPyClient reads the persistent cache back (row 5403: two compile-only processes that
@@ -200,16 +177,6 @@ archive_override(
         # contraction over groups made 0 * inf NaN in every other group's rows (Dew row 13562). Delete when
         # upstream's rewriter selects each row's own group.
         "//third_party:xla/ragged_dot_own_group.patch",
-        # A finished GPU compile serializes no memory limit, and its memory stats
-        # and compiled module say whether it stopped at one (the executable's own
-        # bit), so its bytes are one under any limit it fits and jax writes no
-        # stopped compile to its cache.
-        "//third_party:xla/memory_limit_canonical.patch",
-        # An XLA:CPU compile parses a process's xla_backend_extra_options without the GPU targets' LLVM options
-        # (-nvptx-*), which LLVM registers only where the NVPTX target is initialized: a host compile met one as
-        # unknown and ended the process, every XLA:CPU compile of a process that set one for its GPU (Dew's fp32
-        # division). Delete when upstream's ExtractXlaBackendExtraOptions takes whom the options are for.
-        "//third_party:xla/cpu_drops_gpu_target_options.patch",
         # XLA:CPU's loop-fusion operand budget holds where its fusion pass may not duplicate (multi-output
         # fusion, which skips the code-duplication check the budget stands in for) and nowhere else unless the
         # run names one: applied in the default mode too, it split a sampler walk's long chains into 582 fusions
@@ -224,26 +191,36 @@ archive_override(
         # Executable's, which a PjRt client's CompiledMemoryStats read (Dew rows 14089-14091: a warm start's live
         # buffers read from no assignment). Delete when upstream's GpuExecutable::FromProto fills Executable's.
         "//third_party:xla/gpu_executable_loaded_buffer_assignment.patch",
-        # A no-op reduce-precision the algebraic simplifier removes gives its JAX checkpoint names to the value
-        # it passes on (Dew row 14195: remat reduces a residual to its own type before naming it, so every saved
-        # residual read unnamed on a GPU). Delete when upstream keeps a checkpoint name across the removal.
-        "//third_party:xla/reduce_precision_checkpoint_name.patch",
+        # A removed identity reduce-precision forwards its frontend attributes to its operand, none read for
+        # its meaning; where the operand holds a key with another value it stays (Dew rows 14195, 16102).
+        # Delete when upstream keeps an identity's attributes as it removes it.
+        "//third_party:xla/reduce_precision_attribute_forwarding.patch",
         # A compile option override sets a map<string, string> DebugOptions field from the flag's syntax, merging
         # its entries as the flag's occurrences do: a jit's compiler_options can name xla_backend_extra_options
         # (`-nvptx-prec-divf32=2`, fp32 division rounded to the nearest on a GPU) for its program alone, where the
         # override met the map as an unsupported message field (Dew row 15448). Delete when upstream's
         # CompileOptions::ApplyOption sets a map field.
         "//third_party:xla/compile_option_maps.patch",
-        # Stream profiler XSpace data across the C API plugin boundary and to Riegeli disk archives without
-        # hitting protobuf's 2 GiB single-message wire limit, keeping native whole-plane Riegeli compatibility
-        # for xprof and preserving per-plane identity, oversized events/stats, unknown fields, and atomic writes
-        # (Dew row 15978). Delete when upstream XLA/TSL streams XSpace past 2 GiB end to end.
+        # A profile over 2 GiB is bounded native XSpace records: a plugin passes its profile across the C API
+        # as records (collect_records), and a capture over one record is written as SaveXSpaceChunks' Riegeli
+        # records, which XProf's reader and LoadXSpace merge back with MergeXSpace (ForEachXSpaceRecord cuts
+        # them; Dew rows 15978, 16103). Delete when upstream XLA/TSL carries an XSpace past 2 GiB end to end.
         "//third_party:xla/xspace_no_2gb_limit.patch",
-        # Read a GPU executable's thunks one at a time (PJRT_ExecutableMetadata_Extension v2's
-        # get_carried_thunks, PjRtCApiExecutable::GetSerializedCarriedThunks), its kernels' binaries read
-        # without its serialized form, which protobuf cannot hold past 2 GiB (Dew row 16009). Delete when
-        # upstream PJRT reads an executable's thunks apart from its code and constants.
+        # An executable's thunks pass PJRT_ExecutableMetadata_Extension v2's get_carried_thunks sink one at a
+        # time, each serialized alone with its kernel's name: its kernels read without its serialized form,
+        # which protobuf cannot hold past 2 GiB (Dew rows 16009, 16104). Delete when upstream PJRT reads an
+        # executable's thunks apart from its code and constants.
         "//third_party:xla/executable_metadata_carried_thunks.patch",
+        # A cuDNN convolution's default config is resolved at compile with its workspace (cuDNN's first
+        # heuristic algorithm, as a cuDNN fusion's default is), and a compile without the GPU refuses it there:
+        # no algorithm -1 reaches the runtime (Dew rows 5818, 16088). Delete when upstream resolves a
+        # convolution's default at compile.
+        "//third_party:xla/cudnn_conv_resolved_at_compile.patch",
+        # A hero whose output is saved into a buffer by a dynamic-update-slice and also read elsewhere (a
+        # scanned layer's residual) writes the buffer's slice in place, its other readers reading the value back
+        # from the updated buffer: no copy into the stack (Dew row 14452). Delete when upstream's dynamic-slice
+        # fusion captures a saved result that is also read.
+        "//third_party:xla/dynamic_slice_fusion_read_back.patch",
     ],
 )
 

@@ -1,0 +1,205 @@
+diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
+index 213b6f04..d757443d 100644
+--- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
++++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
+@@ -95,6 +95,11 @@ struct SlicedResult {
+   // The DynamicUpdateSlice at the end of the chain. nullptr for passthrough
+   // results (tuple outputs that don't flow through a DUS).
+   HloInstruction* update_slice = nullptr;
++
++  // The other users of the chain's head (the hero's output, or its GTE), as
++  // a saved value is also read where it is made (a scanned layer's residual):
++  // rewritten to read it back from the updated buffer (`ReadBack`).
++  std::vector<HloInstruction*> others;
+ };
+ 
+ //===----------------------------------------------------------------------===//
+@@ -366,31 +371,39 @@ HloInstruction* FindGte(HloInstruction* hero, int64_t tuple_index) {
+ // Walks forward from `gte` to find a DUS chain. If found, returns a
+ // SlicedResult with the GTE prepended into noops.
+ std::optional<SlicedResult> ResolveLeafDus(HloInstruction* gte) {
+-  if (gte->user_count() != 1) {
+-    return std::nullopt;
+-  }
++  std::optional<SlicedResult> found;
++  std::vector<HloInstruction*> others;
+   for (HloInstruction* user : gte->users()) {
+-    if (auto sliced = ResolveSlicedResult(user)) {
++    std::optional<SlicedResult> sliced =
++        found.has_value() ? std::nullopt : ResolveSlicedResult(user);
++    if (sliced.has_value()) {
+       sliced->noops.insert(sliced->noops.begin(), gte);
+-      return sliced;
++      found = std::move(sliced);
++    } else {
++      others.push_back(user);
+     }
+   }
+-  return std::nullopt;
++  if (found.has_value()) {
++    found->others = std::move(others);
++  }
++  return found;
+ }
+ 
+ // Resolves the sliced result for a non-tuple hero.
+ std::vector<SlicedResult> ResolveNonTupleSlicedResult(
+     HloInstruction* hero, const CaptureUpdateSlice& capture_update_slice) {
+-  if (hero->user_count() != 1) {
+-    return {};
+-  }
+   for (HloInstruction* user : hero->users()) {
+-    if (auto sliced = ResolveSlicedResult(user)) {
+-      if (!capture_update_slice(hero, std::nullopt, sliced->update_slice)) {
+-        continue;
++    std::optional<SlicedResult> sliced = ResolveSlicedResult(user);
++    if (!sliced.has_value() ||
++        !capture_update_slice(hero, std::nullopt, sliced->update_slice)) {
++      continue;
++    }
++    for (HloInstruction* other : hero->users()) {
++      if (other != user) {
++        sliced->others.push_back(other);
+       }
+-      return std::vector<SlicedResult>{std::move(*sliced)};
+     }
++    return std::vector<SlicedResult>{std::move(*sliced)};
+   }
+   return {};
+ }
+@@ -1065,6 +1078,32 @@ absl::Status SetDynamicSliceFusionBackendConfig(HloInstruction* fusion) {
+ // Rewrite sync hero
+ //===----------------------------------------------------------------------===//
+ 
++// Rewrites `result`'s other readers (`SlicedResult::others`) of `head` (the
++// hero's output, or its GTE) to read the value back from the buffer its update
++// slice writes: a dynamic slice of the update at the same offsets, which clamp
++// alike, bitcast back to `head`'s shape. Made while the update slice and its
++// offsets live: replacing the update with the fusion's result then rewires the
++// slice to read it. A loop fusion reading it fuses the slice; a hero reading
++// it takes it as a sliced parameter.
++absl::Status ReadBack(const SlicedResult& result, HloInstruction* head) {
++  HloInstruction* update_slice = result.update_slice;
++  const Shape& update_shape = update_slice->operand(1)->shape();
++  std::vector<HloInstruction*> offsets(update_slice->operands().begin() + 2,
++                                       update_slice->operands().end());
++  HloComputation* parent = update_slice->parent();
++  HloInstruction* value =
++      parent->AddInstruction(HloInstruction::CreateDynamicSlice(
++          update_shape, update_slice, offsets, update_shape.dimensions()));
++  if (!ShapeUtil::Equal(value->shape(), head->shape())) {
++    value = parent->AddInstruction(
++        HloInstruction::CreateBitcast(head->shape(), value));
++  }
++  for (HloInstruction* other : result.others) {
++    ABSL_RETURN_IF_ERROR(head->ReplaceUseWith(other, value));
++  }
++  return absl::OkStatus();
++}
++
+ absl::StatusOr<bool> RewriteHero(
+     HloModule* module, HloInstruction* hero,
+     absl::Span<const SlicedParameter> sliced_params,
+@@ -1077,6 +1116,18 @@ absl::StatusOr<bool> RewriteHero(
+     if (replaced != nullptr && replaced->HasControlDependencies()) {
+       return false;
+     }
++    // An other reader is read back after the update: none may be what the
++    // update's buffer or offsets are made of.
++    if (result.update_slice != nullptr && !result.others.empty()) {
++      absl::flat_hash_set<const HloInstruction*> others(
++          result.others.begin(), result.others.end());
++      for (const HloInstruction* operand : result.update_slice->operands()) {
++        if (operand != result.update_slice->operand(1) &&
++            DependsOnAny(operand, others)) {
++          return false;
++        }
++      }
++    }
+   }
+ 
+   std::vector<HloInstruction*> original_operands(hero->operands().begin(),
+@@ -1114,6 +1165,12 @@ absl::StatusOr<bool> RewriteHero(
+   ABSL_RETURN_IF_ERROR(fusion->CopyAllControlDepsFrom(hero));
+   ABSL_RETURN_IF_ERROR(hero->DropAllControlDeps());
+ 
++  for (const SlicedResult& result : sliced_results) {
++    if (result.update_slice != nullptr && !result.others.empty()) {
++      ABSL_RETURN_IF_ERROR(ReadBack(
++          result, hero->shape().IsTuple() ? result.noops.front() : hero));
++    }
++  }
+   const bool hero_has_side_effect = hero->HasSideEffect();
+ 
+   if (sliced_results.size() > 1) {
+diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
+index a20fe05e..6644deaf 100644
+--- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
++++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
+@@ -2923,6 +2923,66 @@ TEST_F(DynamicSliceFusionRewriterV2Test, TupleOutputOneDUS) {
+   RunAndFilecheckHloRewrite(hlo, MakePipeline(), expected, fusion_checks);
+ }
+ 
++TEST_F(DynamicSliceFusionRewriterV2Test, SavedResultAlsoReadIsReadBack) {
++  // A scanned layer's residual: the hero's output is saved into its stack and
++  // also read where it is made. The hero writes the stack's slice in place,
++  // and the other reader reads the value back from the updated stack (a
++  // dynamic slice at the same offsets), with no copy of the hero's output
++  // into the stack.
++  const char* hlo = R"(
++    HloModule test
++
++    body {
++      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
++      ivar = s32[] get-tuple-element(p0), index=0
++      buf = f32[4,8,8] get-tuple-element(p0), index=1
++      c0 = s32[] constant(0)
++      hero = (f32[8,8], f32[8,8]) custom-call(),
++          custom_call_target="fake_target"
++      gte0 = f32[8,8] get-tuple-element(hero), index=0
++      gte1 = f32[8,8] get-tuple-element(hero), index=1
++      bc0 = f32[1,8,8] bitcast(gte0)
++      dus = f32[4,8,8] dynamic-update-slice(buf, bc0, ivar, c0, c0)
++      read = f32[8,8] add(gte0, gte1)
++      c1 = s32[] constant(1)
++      next_ivar = s32[] add(ivar, c1)
++      ROOT result = (s32[], f32[4,8,8], f32[8,8]) tuple(next_ivar, dus, read)
++    }
++
++    condition {
++      p0 = (s32[], f32[4,8,8], f32[8,8]) parameter(0)
++      ivar = s32[] get-tuple-element(p0), index=0
++      c4 = s32[] constant(4)
++      ROOT cmp = pred[] compare(ivar, c4), direction=LT
++    }
++
++    ENTRY main {
++      buf = f32[4,8,8] parameter(0)
++      prev = f32[8,8] parameter(1)
++      c0 = s32[] constant(0)
++      tuple = (s32[], f32[4,8,8], f32[8,8]) tuple(c0, buf, prev)
++      ROOT while = (s32[], f32[4,8,8], f32[8,8]) while(tuple),
++          condition=condition, body=body,
++          backend_config={"known_trip_count":{"n":"4"},
++                          "known_init_step":{"init":"0","step":"1"},
++                          "known_induction_variable":{"tuple_index":"0"}}
++    }
++  )";
++
++  const char* expected = R"(
++    ; CHECK:     body
++    ; CHECK:       [[FUSION:%[^ ]+]] = {{.*}} fusion(
++    ; CHECK-SAME:         kind=kCustom
++    ; CHECK:       [[STACK:%[^ ]+]] = {{.*}} get-tuple-element([[FUSION]]), index=0
++    ; CHECK:       [[BACK:%[^ ]+]] = f32[1,8,8]{{.*}} dynamic-slice([[STACK]],
++    ; CHECK:       {{.*}} bitcast([[BACK]])
++    ; CHECK-NOT:   custom-call(
++    ; CHECK:     }
++  )";
++
++  RunAndFilecheckHloRewrite(hlo, MakePipeline(), expected);
++}
++
+ TEST_F(DynamicSliceFusionRewriterV2Test, TupleOutputNoDUS) {
+   // Hero produces (f32[8,8], f32[8,8]). Neither output has DUS — both are
+   // passthrough. With a sliced input, the rewriter should still fuse.

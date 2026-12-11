@@ -26,7 +26,7 @@ index c8981165..045f2514 100644
    ASSERT_OK_AND_ASSIGN(bool matched, RunFileCheck(m->ToString(), kPattern));
    EXPECT_TRUE(matched);
 diff --git a/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.cc b/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.cc
-index 5a01ba92..205c1640 100644
+index 00b48c54..205c1640 100644
 --- a/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.cc
 +++ b/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.cc
 @@ -55,6 +55,9 @@ absl::StatusOr<HloInstruction*> Mult(HloInstruction* lhs, HloInstruction* rhs) {
@@ -51,7 +51,7 @@ index 5a01ba92..205c1640 100644
      partial_products.push_back(product);
    }
    return AccumulatePartialProducts(partial_products, SumToF32);
-@@ -408,17 +414,16 @@ DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32(HloInstruction* lhs,
+@@ -408,17 +414,49 @@ DotAlgorithmRewriter::MakeMultiplyForBF16BF16F32(HloInstruction* lhs,
    TF_RET_CHECK(rhs->shape().element_type() == PrimitiveType::F32 ||
                 rhs->shape().element_type() == PrimitiveType::BF16)
        << "Algorithm field set to BF16_BF16_F32, but the rhs isn't F32 or BF16.";
@@ -76,14 +76,77 @@ index 5a01ba92..205c1640 100644
 +  };
 +  return MakeBinaryHlo(HloOpcode::kMultiply, UpcastToF32(as_bf16(lhs)),
 +                       UpcastToF32(as_bf16(rhs)));
++}
++
++absl::StatusOr<HloInstruction*>
++DotAlgorithmRewriter::MakeMultiplyForF16F16F32(HloInstruction* lhs,
++                                               HloInstruction* rhs) {
++  TF_RET_CHECK(lhs->shape().element_type() == PrimitiveType::F32 ||
++               lhs->shape().element_type() == PrimitiveType::F16)
++      << "Algorithm field set to F16_F16_F32, but the lhs isn't F32 or F16.";
++  TF_RET_CHECK(rhs->shape().element_type() == PrimitiveType::F32 ||
++               rhs->shape().element_type() == PrimitiveType::F16)
++      << "Algorithm field set to F16_F16_F32, but the rhs isn't F32 or F16.";
++  // Each operand rounded to F16, as the algorithm reads it, and multiplied in
++  // F32, where the product of two halves (11 significant bits each) is exact,
++  // so the F32 accumulation sums the products the algorithm states.
++  auto as_f16 = [](HloInstruction* operand) {
++    if (operand->shape().element_type() == PrimitiveType::F16) {
++      return operand;
++    }
++    Shape shape = operand->shape();
++    shape.set_element_type(PrimitiveType::F16);
++    return operand->AddInstruction(
++        HloInstruction::CreateConvert(shape, operand));
++  };
++  return Mult(UpcastToF32(as_f16(lhs)), UpcastToF32(as_f16(rhs)));
++}
++
++absl::StatusOr<HloInstruction*>
++DotAlgorithmRewriter::MakeMultiplyForF8F8F32(HloInstruction* lhs,
++                                             HloInstruction* rhs) {
++  // Multiplied in F32, where the product of two F8 values is exact: each
++  // operand F8, or a wider float of one's value where a GPU of no F8 products
++  // had them converted (float normalization), taken as it is.
++  return Mult(UpcastToF32(lhs), UpcastToF32(rhs));
  }
  
  absl::StatusOr<HloInstruction*>
+diff --git a/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h b/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h
+index 4c5ee65b..76e79f29 100644
+--- a/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h
++++ b/xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h
+@@ -68,6 +68,10 @@ class DotAlgorithmRewriter : public HloModulePass {
+       HloInstruction* lhs, HloInstruction* rhs);
+   static absl::StatusOr<HloInstruction*> MakeMultiplyForTF32TF32F32X3(
+       HloInstruction* lhs, HloInstruction* rhs);
++  static absl::StatusOr<HloInstruction*> MakeMultiplyForF16F16F32(
++      HloInstruction* lhs, HloInstruction* rhs);
++  static absl::StatusOr<HloInstruction*> MakeMultiplyForF8F8F32(
++      HloInstruction* lhs, HloInstruction* rhs);
+ 
+  protected:
+   absl::StatusOr<bool> RunImpl(
 diff --git a/xla/backends/gpu/hlo/transforms/dot_strength_reduction.cc b/xla/backends/gpu/hlo/transforms/dot_strength_reduction.cc
-index 3705c539..cd5e1a56 100644
+index 44a5b9b5..cd5e1a56 100644
 --- a/xla/backends/gpu/hlo/transforms/dot_strength_reduction.cc
 +++ b/xla/backends/gpu/hlo/transforms/dot_strength_reduction.cc
-@@ -647,23 +647,28 @@ absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
+@@ -620,6 +620,14 @@ bool StrengthReduceAlgorithmSupports(PrecisionConfig::Algorithm algorithm) {
+     case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
+     case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6:
+     case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
++    // Each multiplied as it states (`MakeMultiplyForDotPrecisionAlgorithm`),
++    // where it had no multiply and refused the dot.
++    case PrecisionConfig::ALG_DOT_F16_F16_F32:
++    case PrecisionConfig::ALG_DOT_F16_F16_F16:
++    case PrecisionConfig::ALG_DOT_BF16_BF16_BF16:
++    case PrecisionConfig::ALG_DOT_F64_F64_F64:
++    case PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32:
++    case PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32_FAST_ACCUM:
+       return true;
+     default:
+       return false;
+@@ -639,14 +647,28 @@ absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
    }
    const OpMetadata* metadata = &dot->metadata();
    ABSL_ASSIGN_OR_RETURN(auto dot_dims, DotOperandDims::FromDot(dot));
@@ -104,25 +167,17 @@ index 3705c539..cd5e1a56 100644
  
    std::array<HloInstruction*, 2> operands = {dot->mutable_operand(0),
                                               dot->mutable_operand(1)};
--  // An F8 algorithm's operands are exact in F32, its accumulator type, which a
--  // narrower result type (an E4M3FN result of E5M2 operands) would round.
--  const PrecisionConfig::Algorithm algorithm =
--      dot->precision_config().algorithm();
--  const PrimitiveType operand_type =
--      algorithm == PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32 ||
--              algorithm == PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32_FAST_ACCUM
--          ? F32
--          : dot->shape().element_type();
    for (int i = 0; i < 2; ++i) {
      DotOperandDims& our_dims = dot_dims[i];
      DotOperandDims& other_dims = dot_dims[1 - i];
-     // Convert operands to the type they multiply in.
--    operands[i] = ConvertTo(operands[i], operand_type, metadata);
+-    // Convert operands to the dot resulting type.
+-    operands[i] = ConvertTo(operands[i], dot->shape().element_type(), metadata);
++    // Convert operands to the type they multiply in.
 +    operands[i] = ConvertTo(operands[i], multiply_type, metadata);
      // Ensure dimensions are in "batch, non-contracting, contracting" order.
      operands[i] = PermuteDotOperandDimensions(operands[i], &our_dims, metadata);
  
-@@ -686,17 +691,16 @@ absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
+@@ -669,17 +691,16 @@ absl::StatusOr<HloInstruction*> DotStrengthReduction::ExpandInstruction(
    ABSL_ASSIGN_OR_RETURN(
        HloInstruction * flow,
        MakeMultiplyForDotPrecisionAlgorithm(
@@ -144,7 +199,7 @@ index 3705c539..cd5e1a56 100644
  }
  
 diff --git a/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc b/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
-index 05f1f858..e1368edc 100644
+index 05f1f858..0c9179e0 100644
 --- a/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
 @@ -24,6 +24,7 @@ limitations under the License.
@@ -163,7 +218,7 @@ index 05f1f858..e1368edc 100644
  #include "xla/stream_executor/rocm/rocm_compute_capability.h"
  #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
  
-@@ -75,6 +77,72 @@ ENTRY test {
+@@ -75,6 +77,71 @@ ENTRY test {
    EXPECT_TRUE(filecheck_result);
  }
  
@@ -197,8 +252,7 @@ index 05f1f858..e1368edc 100644
 +
 +// A one-row bf16 dot under an explicit BF16_BF16_F32 algorithm: its products
 +// exact in f32 and summed there, whatever its output type, where each was
-+// rounded to bf16 before the sum (Dew rows 13666 and 13678: an opt-in decode
-+// region's bf16 dots 0.69 from float64 against 0.029 allowed).
++// rounded to bf16 before the sum, far from float64.
 +TEST_F(DotStrengthReductionTest, OneRowBf16DotUnderAnAlgorithmSumsExactProducts) {
 +  for (const char* output : {"bf16", "f32"}) {
 +    SCOPED_TRACE(output);
@@ -236,7 +290,7 @@ index 05f1f858..e1368edc 100644
  TEST_F(DotStrengthReductionTest, UpcastInReduction) {
    const char* hlo_text = R"(
  HloModule test
-@@ -95,8 +163,7 @@ ENTRY test {
+@@ -95,8 +162,7 @@ ENTRY test {
    CHECK_OK(module->Verify());
  
    const char* filecheck_pattern = R"(
@@ -246,7 +300,7 @@ index 05f1f858..e1368edc 100644
  // CHECK: f32[] constant(0)
  // CHECK: f32[256]{0} reduce
  // CHECK: bf16[256]{0} convert
-@@ -128,8 +195,7 @@ ENTRY test {
+@@ -128,8 +194,7 @@ ENTRY test {
    CHECK_OK(module->Verify());
  
    const char* filecheck_pattern = R"(
@@ -256,7 +310,7 @@ index 05f1f858..e1368edc 100644
  // CHECK: f32[256]{0} reduce{{.*}}, metadata={op_name="test"}
  // CHECK: bf16[256]{0} convert{{.*}}, metadata={op_name="test"}
  )";
-@@ -160,8 +226,7 @@ ENTRY test {
+@@ -160,8 +225,7 @@ ENTRY test {
    CHECK_OK(module->Verify());
  
    const char* filecheck_pattern = R"(
@@ -266,3 +320,26 @@ index 05f1f858..e1368edc 100644
  // CHECK: f32[] constant(0)
  // CHECK: f32[8,32]{1,0} reduce
  // CHECK: f8e4m3fn[8,32]{1,0} convert
+diff --git a/xla/service/gpu/matmul_utils.cc b/xla/service/gpu/matmul_utils.cc
+index 0131d346..ab92fd57 100644
+--- a/xla/service/gpu/matmul_utils.cc
++++ b/xla/service/gpu/matmul_utils.cc
+@@ -1250,6 +1250,18 @@ absl::StatusOr<HloInstruction*> MakeMultiplyForDotPrecisionAlgorithm(
+       return DotAlgorithmRewriter::MakeMultiplyForTF32TF32F32(lhs, rhs);
+     case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
+       return DotAlgorithmRewriter::MakeMultiplyForTF32TF32F32X3(lhs, rhs);
++    case PrecisionConfig::ALG_DOT_F16_F16_F32:
++      return DotAlgorithmRewriter::MakeMultiplyForF16F16F32(lhs, rhs);
++    case PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32:
++    // Fast accumulation is a license to sum less precisely: summed in F32, the
++    // products are summed as the plain algorithm sums them.
++    case PrecisionConfig::ALG_DOT_ANY_F8_ANY_F8_F32_FAST_ACCUM:
++      return DotAlgorithmRewriter::MakeMultiplyForF8F8F32(lhs, rhs);
++    // The product in the operands' own type, as the algorithm rounds it, and
++    // summed in that type (its accumulator type, `GetGemmAccumulatorType`).
++    case PrecisionConfig::ALG_DOT_F16_F16_F16:
++    case PrecisionConfig::ALG_DOT_BF16_BF16_BF16:
++    case PrecisionConfig::ALG_DOT_F64_F64_F64:
+     case PrecisionConfig::ALG_DOT_F32_F32_F32:
+     case PrecisionConfig::ALG_UNSET:
+       return lhs->parent()->AddInstruction(HloInstruction::CreateBinary(

@@ -1,0 +1,107 @@
+diff --git a/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc b/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
+index 1e4b341c..bdd608c6 100644
+--- a/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
++++ b/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
+@@ -534,6 +534,19 @@ bool HasNegativePadding(const PaddingConfig& config) {
+                         });
+ }
+ 
++// Whether `to` can take every frontend attribute `from` sets: each key it sets
++// `to` lacks or holds with the same value. None is read for its meaning.
++bool TakesFrontendAttributes(const HloInstruction* from,
++                             const HloInstruction* to) {
++  const auto& held = to->frontend_attributes().map();
++  return absl::c_all_of(from->frontend_attributes().map(),
++                        [&](const auto& attribute) {
++                          auto it = held.find(attribute.first);
++                          return it == held.end() ||
++                                 it->second == attribute.second;
++                        });
++}
++
+ }  // namespace
+ 
+ bool AlgebraicSimplifierVisitor::IsNonNegative(
+@@ -9642,6 +9655,19 @@ absl::Status AlgebraicSimplifierVisitor::HandleReducePrecision(
+           primitive_util::ExponentWidth(element_type) &&
+       reduce_precision->mantissa_bits() + 1 ==
+           primitive_util::SignificandWidth(element_type)) {
++    // The value it passes on is its operand's, which defines the buffer once
++    // it is gone: the frontend attributes it states of that value (a name a
++    // frontend gave it) go to its operand, none lost or rewritten. Where its
++    // operand holds one of its keys with another value, it stays, and the
++    // attributes' reader finds both.
++    HloInstruction* operand = reduce_precision->mutable_operand(0);
++    if (!TakesFrontendAttributes(reduce_precision, operand)) {
++      return absl::OkStatus();
++    }
++    for (const auto& [key, value] :
++         reduce_precision->frontend_attributes().map()) {
++      operand->set_frontend_attribute(key, value);
++    }
+     return ReplaceInstruction(
+         /*old_instruction=*/hlo,
+         /*new_instruction=*/reduce_precision->mutable_operand(0));
+diff --git a/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc b/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
+index 8aef3cb1..e032f08a 100644
+--- a/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
++++ b/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
+@@ -76,6 +76,17 @@ limitations under the License.
+ #include "xla/window_util.h"
+ #include "xla/xla_data.pb.h"
+ 
++// When JAX is the root module, XLA's googletest override is not active.
++#ifndef ASSERT_OK_AND_ASSIGN
++#define ASSERT_OK_AND_ASSIGN TF_ASSERT_OK_AND_ASSIGN
++#endif
++#ifndef ASSERT_OK
++#define ASSERT_OK TF_ASSERT_OK
++#endif
++#ifndef EXPECT_OK
++#define EXPECT_OK TF_EXPECT_OK
++#endif
++
+ namespace xla {
+ namespace {
+ 
+@@ -16525,6 +16536,40 @@ TEST_F(AlgebraicSimplifierTest,
+               GmockMatch(m::Parameter()));
+ }
+ 
++TEST_F(AlgebraicSimplifierTest,
++       RemovedNoOpReducePrecisionForwardsItsFrontendAttributes) {
++  // Its attributes state the value it passes on: they go to its operand where
++  // the operand lacks them or holds them alike, and where the operand holds a
++  // key with another value it stays, each value kept.
++  constexpr absl::string_view kHlo = R"(
++  HloModule test
++  ENTRY main {
++    p0 = bf16[64]{0} parameter(0)
++    t = bf16[64]{0} tanh(p0), frontend_attributes={kept="same"}
++    ROOT reduce-precision = bf16[64] reduce-precision(t), exponent_bits=8, mantissa_bits=7, frontend_attributes={kept="same",name="r"}
++  })";
++  default_options_.set_enable_remove_no_op_reduce_precision(true);
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> m,
++                       ParseAndReturnVerifiedModule(kHlo));
++  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
++              absl_testing::IsOkAndHolds(true));
++  const HloInstruction* root = m->entry_computation()->root_instruction();
++  EXPECT_THAT(root, GmockMatch(m::Tanh(m::Parameter())));
++  EXPECT_EQ(root->get_frontend_attribute("name"), "r");
++  EXPECT_EQ(root->get_frontend_attribute("kept"), "same");
++
++  constexpr absl::string_view kNamedTwice = R"(
++  HloModule test
++  ENTRY main {
++    p0 = bf16[64]{0} parameter(0)
++    t = bf16[64]{0} tanh(p0), frontend_attributes={name="first"}
++    ROOT reduce-precision = bf16[64] reduce-precision(t), exponent_bits=8, mantissa_bits=7, frontend_attributes={name="second"}
++  })";
++  ASSERT_OK_AND_ASSIGN(m, ParseAndReturnVerifiedModule(kNamedTwice));
++  ASSERT_THAT(AlgebraicSimplifier(default_options_).Run(m.get()),
++              absl_testing::IsOkAndHolds(false));
++}
++
+ TEST_F(AlgebraicSimplifierTest,
+        ReducePrecisionWithDifferentPrecisionFromOperandIsNotModifiedByDefault) {
+   constexpr absl::string_view hlo = R"(

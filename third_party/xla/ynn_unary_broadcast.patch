@@ -1,5 +1,5 @@
 diff --git a/third_party/xnnpack/BUILD b/third_party/xnnpack/BUILD
-index 0d978ffd..f68df4c1 100644
+index 0d978ffd..335f2b80 100644
 --- a/third_party/xnnpack/BUILD
 +++ b/third_party/xnnpack/BUILD
 @@ -1,3 +1,6 @@
@@ -8,40 +8,38 @@ index 0d978ffd..f68df4c1 100644
 -exports_files(["cl_clang.patch"])
 +exports_files([
 +    "cl_clang.patch",
-+    "ynn_unary_strided.patch",
++    "ynn_unary_broadcast.patch",
 +])
 diff --git a/third_party/xnnpack/workspace.bzl b/third_party/xnnpack/workspace.bzl
-index e7ae9b4f..22dafd12 100644
+index e7ae9b4f..cec4ac21 100644
 --- a/third_party/xnnpack/workspace.bzl
 +++ b/third_party/xnnpack/workspace.bzl
 @@ -21,6 +21,7 @@ def repo():
      # LINT.IfChange
      tf_http_archive(
          name = "XNNPACK",
-+        patch_file = ["//third_party/xnnpack:ynn_unary_strided.patch"],
++        patch_file = ["//third_party/xnnpack:ynn_unary_broadcast.patch"],
          sha256 = "bbb7db43cf58155881d17beac756c7f853fa10707fe1205ee2d41eff631c362e",
          strip_prefix = "XNNPACK-794835be6cf35c27a8c8a47266a1b6226aaf2be8",
          urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/794835be6cf35c27a8c8a47266a1b6226aaf2be8.zip"),
-diff --git a/third_party/xnnpack/ynn_unary_strided.patch b/third_party/xnnpack/ynn_unary_strided.patch
+diff --git a/third_party/xnnpack/ynn_unary_broadcast.patch b/third_party/xnnpack/ynn_unary_broadcast.patch
 new file mode 100644
-index 00000000..aa9f4bc7
+index 00000000..802b467a
 --- /dev/null
-+++ b/third_party/xnnpack/ynn_unary_strided.patch
-@@ -0,0 +1,63 @@
++++ b/third_party/xnnpack/ynn_unary_broadcast.patch
+@@ -0,0 +1,54 @@
 +diff --git a/ynnpack/subgraph/elementwise.cc b/ynnpack/subgraph/elementwise.cc
 +--- a/ynnpack/subgraph/elementwise.cc
 ++++ b/ynnpack/subgraph/elementwise.cc
-+@@ -7,7 +7,9 @@
++@@ -7,6 +7,7 @@
 + #include <cassert>
 + #include <cstddef>
 + #include <cstdint>
 ++#include <cstring>
 + #include <utility>
-++#include <vector>
 + 
 + #include "ynnpack/base/log.h"
-+ #include "ynnpack/base/to_string.h"
-+@@ -46,18 +48,43 @@
++@@ -46,18 +47,37 @@
 +       return 0;
 +     }
 + 
@@ -54,6 +52,7 @@ index 00000000..aa9f4bc7
 +     const slinky::index_t x_m_extent = x_dims[1].extent();
 +     const slinky::index_t x_m_stride = x_dims[1].stride();
 + 
+++    // The kernels read `a` contiguously in its innermost dimension.
 ++    if (is_contiguous(a_dims[0], a.elem_size)) {
 ++      slinky::for_each_element(
 ++          [=, &params](void* x, const void* a) {
@@ -63,31 +62,23 @@ index 00000000..aa9f4bc7
 ++          x, a);
 ++      return 0;
 ++    }
-++
-++    // The kernels read `a` contiguously in its innermost dimension. A
-++    // broadcast of `a` there (a stride of zero) or any other stride is
-++    // gathered into a buffer of this call's own, read as given and never
-++    // written.
-++    const slinky::index_t a_n_extent = a_dims[0].extent();
-++    const slinky::index_t a_n_stride = a_dims[0].stride();
-++    const std::size_t elem_size = a.elem_size;
-++    const slinky::index_t dense_m_stride = a_n_extent * elem_size;
-++    std::vector<char> dense(x_m_extent * dense_m_stride);
+++    // `a` broadcast there (a stride of zero, as a shared broadcast aliases
+++    // it) holds one value a row: its row of `x` is that value's result, made
+++    // once and repeated.
+++    if (a_dims[0].stride() != 0 || a_elem_count != 1 || x_elem_count != 1) {
+++      return 1;  // No unary kernel reads `a` with this stride.
+++    }
+++    const std::size_t x_elem_size = x.elem_size;
 +     slinky::for_each_element(
-+-        [=, &params](void* x, const void* a) {
++         [=, &params](void* x, const void* a) {
 +-          kernel(x_m_extent, x_n_extent, a_m_stride, a, x_m_stride, x, &params);
-++        [=, &params, &dense](void* x, const void* a) {
-++          const char* row = static_cast<const char*>(a);
-++          char* to = dense.data();
-++          for (slinky::index_t i = 0; i < x_m_extent; ++i, row += a_m_stride) {
-++            const char* from = row;
-++            for (slinky::index_t j = 0; j < a_n_extent;
-++                 ++j, from += a_n_stride, to += elem_size) {
-++              std::memcpy(to, from, elem_size);
+++          kernel(x_m_extent, 1, a_m_stride, a, x_m_stride, x, &params);
+++          char* row = static_cast<char*>(x);
+++          for (slinky::index_t i = 0; i < x_m_extent; ++i, row += x_m_stride) {
+++            for (slinky::index_t j = 1; j < x_n_extent; ++j) {
+++              std::memcpy(row + j * x_elem_size, row, x_elem_size);
 ++            }
 ++          }
-++          kernel(x_m_extent, x_n_extent, dense_m_stride, dense.data(),
-++                 x_m_stride, x, &params);
 +         },
 +         x, a);
 +     return 0;
