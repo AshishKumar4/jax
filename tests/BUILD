@@ -722,6 +722,17 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "cpu_ynn_strict_precision_test",
+    srcs = ["cpu_ynn_strict_precision_test.py"],
+    enable_backends = ["cpu"],
+    main = "cpu_ynn_strict_precision_test.py",
+    deps = py_deps([
+        "absl/testing",
+        "numpy",
+    ]),
+)
+
+jax_multiplatform_test(
     name = "jax_jit_test",
     srcs = ["jax_jit_test.py"],
     enable_backends = ["cpu"],
