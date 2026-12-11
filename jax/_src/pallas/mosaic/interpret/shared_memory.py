@@ -490,6 +490,11 @@ class GenericSharedMemory[
     pass
 
   def check_failed(self):
+    if self._failure is None:
+      # Read without the lock, which every access's callback took for this
+      # alone: a failure set meanwhile is seen at the next check, as one set
+      # just after a check under the lock is.
+      return
     with self.lock:
       if self._failure is not None:
         # __cause__ information is lost when an exception from a callback goes
