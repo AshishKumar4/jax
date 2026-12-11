@@ -2413,20 +2413,29 @@ class PallasCallTest(ptu.PallasTPUTest):
         r'scf\.if %(?P=cmp)',
     )
 
-  def test_a_product_beside_its_barriered_self_rounds_on_its_own(self):
-    # x * y - barrier(x * y): each product rounds on its own, so the difference
-    # is zero; contracted into an FMA it would be the product's rounding error.
-    def kernel(x_ref, y_ref, out_ref):
-      x, y = x_ref[...], y_ref[...]
-      (rounded,) = lax.optimization_barrier((x * y,))
-      out_ref[...] = x * y - rounded
+  def test_a_barrier_over_refs_alone_orders_them_and_a_value_is_refused(self):
+    # Mosaic has no fence for a value: a barrier over one is refused rather
+    # than passed through unfenced. One over Refs alone keeps their reads and
+    # writes in program order and returns nothing.
+    def ordered(x_ref, out_ref):
+      out_ref[...] = x_ref[...] + 1
+      lax.optimization_barrier((out_ref,))
+      out_ref[...] = out_ref[...] * 2
 
-    x = jax.random.normal(jax.random.key(0), (8, 128), dtype=jnp.float32)
-    y = jax.random.normal(jax.random.key(1), (8, 128), dtype=jnp.float32)
+    x = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
     out = self.pallas_call(
-        kernel, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32)
-    )(x, y)
-    self.assertArraysEqual(out, jnp.zeros_like(out))
+        ordered, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32)
+    )(x)
+    self.assertArraysEqual(out, (x + 1) * 2)
+
+    def fenced(x_ref, out_ref):
+      (value,) = lax.optimization_barrier((x_ref[...] * 2,))
+      out_ref[...] = value
+
+    with self.assertRaisesRegex(Exception, "takes Refs alone"):
+      self.pallas_call(
+          fenced, out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32)
+      )(x)
 
   def test_memory_space_like(self):
     x = jax.ShapeDtypeStruct((2, 3), jnp.float32)

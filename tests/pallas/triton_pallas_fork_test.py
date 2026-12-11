@@ -94,31 +94,21 @@ class TritonForkTest(PallasBaseTest):
     )(x, y)
     self.assertArraysEqual(out, jnp.zeros_like(out))
 
-  @parameterized.parameters(
-      (jnp.float32, 0), (jnp.float32, 1), (jnp.int32, 1), (jnp.bool_, 0)
-  )
-  def test_a_unit_slice_of_a_value_is_its_element(self, dtype, axis):
-    # One element along one axis, exactly: a NaN and a negative zero among a
-    # float's, a boolean's own value.
-    x = jax.random.normal(jax.random.key(0), (16, 16), jnp.float32)
-    x = x.at[3, 5].set(jnp.nan).at[5, 3].set(-0.0)
-    x = (x > 0) if dtype == jnp.bool_ else x.astype(dtype)
-    index = 5
-
+  def test_a_barrier_over_a_value_and_a_ref_returns_the_value_alone(self):
+    # A Ref passed beside a block and a scalar literal is pinned, not returned:
+    # the barrier gives back the block and the scalar, each in its own type,
+    # and the Ref's write before it is read after it.
     def kernel(x_ref, out_ref):
-      value = x_ref[...]
-      out_ref[...] = (
-          lax.slice_in_dim(value, index, index + 1, axis=axis)
-      )
+      out_ref[...] = x_ref[...] + 1
+      value, scale, _ = lax.optimization_barrier(
+          (x_ref[...] * 2, jnp.float32(1.0), out_ref))
+      out_ref[...] = out_ref[...] + value * scale
 
-    shape = (1, 16) if axis == 0 else (16, 1)
+    x = jnp.arange(64 * 64, dtype=jnp.float32).reshape(64, 64)
     out = self.pallas_call(
-        kernel, out_shape=jax.ShapeDtypeStruct(shape, dtype), grid=(1,)
+        kernel, out_shape=jax.ShapeDtypeStruct((64, 64), jnp.float32), grid=(1,)
     )(x)
-    expected = lax.slice_in_dim(x, index, index + 1, axis=axis)
-    np.testing.assert_array_equal(
-        np.asarray(out).view(np.uint8), np.asarray(expected).view(np.uint8)
-    )
+    self.assertArraysEqual(out, x * 3 + 1)
 
   def test_a_booleans_any_and_all_reduce(self):
     x = jax.random.normal(jax.random.key(0), (16, 16), jnp.float32) > 1.5

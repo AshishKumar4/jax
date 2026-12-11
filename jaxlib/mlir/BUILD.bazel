@@ -291,6 +291,15 @@ symlink_inputs(
     ],
 )
 
+py_library(
+    name = "triton_dialect",
+    srcs = ["dialects/tt.py"],
+    deps = [
+        ":core",
+        "//jaxlib/triton",
+    ],
+)
+
 symlink_files(
     name = "gpu_files",
     srcs = ["@llvm-project//mlir/python:GPUOpsPyFiles"],

@@ -3923,11 +3923,17 @@ def _stop_gradient_lowering_rule(_: LoweringRuleContext, x):
 
 
 @register_lowering_rule(lax.optimization_barrier_p)
-def _optimization_barrier_lowering_rule(_: LoweringRuleContext, *args):
-  # The operands as they are: Mosaic keeps a kernel's multiply and add apart,
-  # no fused multiply-add (a v5e's x * y + z, z the negated rounded product, is
-  # zero), so each operation keeps its own rounding.
-  return args
+def _optimization_barrier_lowering_rule(ctx: LoweringRuleContext, *args):
+  # A barrier over Refs alone orders their reads and writes, which Mosaic keeps
+  # in program order: it returns nothing. Mosaic has no fence keeping a value
+  # from being computed across it, CSE'd or moved, so a value operand is
+  # refused rather than passed through unfenced.
+  if any(not isinstance(aval, state.AbstractRef) for aval in ctx.avals_in):
+    raise NotImplementedError(
+        "optimization_barrier in a Mosaic TPU kernel takes Refs alone: Mosaic"
+        " has no fence for a value")
+  del args
+  return []
 
 @register_lowering_rule(
     lax.max_p, ensure_mlir_values=False, kernel_types=[*tpu_core.CoreType]

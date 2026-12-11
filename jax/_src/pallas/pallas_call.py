@@ -927,24 +927,20 @@ def _pallas_call_lowering(
   def gpu_lowering(
       ctx: mlir.LoweringRuleContext,
       *in_nodes: ir.Value | Sequence[ir.Value],
-      compiler_params: pallas_core.CompilerParams | None,
       **params,
   ):
-    """Shared GPU lowering implementation for CUDA and ROCm."""
-    try:
-      from jax._src.pallas.triton import pallas_call_registration  # pyrefly: ignore[missing-import]
-    except ImportError:
-      raise _unsupported_lowering_error("gpu") from None
-    else:
-      del pallas_call_registration
-
-    if compiler_params is None:
-      from jax._src.pallas.triton import core as triton_core  # pyrefly: ignore[missing-import]
-      compiler_params = triton_core.CompilerParams()
-
-    rule = pallas_core.get_lowering_rule(type(compiler_params), "gpu")
-    assert rule is not None
-    return rule(ctx, *in_nodes, compiler_params=compiler_params, **params)
+    # A GPU backend lowers a call stating its compiler parameters (Mosaic
+    # GPU's, or the carried Triton backend's, registered by
+    # jax.experimental.pallas.triton): none is the default.
+    compiler_params = params.get("compiler_params")
+    if compiler_params is not None:
+      rule = pallas_core.get_lowering_rule(type(compiler_params), "gpu")
+      if rule is not None:
+        return rule(ctx, *in_nodes, **params)
+    raise ValueError(
+        "Only interpret mode is supported on GPU backend. Use"
+        " jax.pallas.mosaic_gpu.kernel instead."
+    )
 
   return mlir.lower_per_platform(
       ctx,

@@ -422,6 +422,11 @@ def prepare_wheel(wheel_sources_path: pathlib.Path, *, cpu, wheel_sources):
       ]
   )
 
+  if not build_utils.is_windows():
+    copy_files(
+        dst_dir=jaxlib_dir / "mlir" / "dialects",
+        src_files=[f"{source_file_prefix}jaxlib/mlir/dialects/tt.py"],
+    )
   triton_dir = jaxlib_dir / "triton"
   copy_files(
       dst_dir=triton_dir,

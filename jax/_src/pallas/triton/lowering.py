@@ -2732,49 +2732,6 @@ triton_lowering_rules[lax.reduce_and_p] = functools.partial(
 )
 
 
-def _unit_slice(x, *, start_indices, limit_indices, strides):
-  # A Triton tensor is no memory to index: a slice of one element along one
-  # axis is the masked maximum of that axis, over the value's bits, so a float
-  # (a NaN, a negative zero) and a boolean come back exactly.
-  sliced = [
-      axis
-      for axis, (start, limit) in enumerate(zip(start_indices, limit_indices))
-      if limit - start != x.shape[axis]
-  ]
-  if (
-      len(sliced) != 1
-      or limit_indices[sliced[0]] - start_indices[sliced[0]] != 1
-      or (strides is not None and any(stride != 1 for stride in strides))
-  ):
-    raise NotImplementedError(
-        f"Pallas Triton slices one element along one axis, not"
-        f" {start_indices}:{limit_indices} of {x.shape}"
-    )
-  (axis,) = sliced
-  dtype = jnp.dtype(x.dtype)
-  if dtype == jnp.bool_:
-    bits = x.astype(jnp.int32)
-  elif jnp.issubdtype(dtype, jnp.floating):
-    bits = lax.bitcast_convert_type(x, jnp.dtype(f"int{dtype.itemsize * 8}"))
-  else:
-    bits = x
-  least = jnp.iinfo(bits.dtype).min
-  picked = jnp.where(
-      lax.broadcasted_iota(jnp.int32, x.shape, axis) == start_indices[axis],
-      bits,
-      least,
-  )
-  found = jnp.max(picked, axis=axis, keepdims=True)
-  if dtype == jnp.bool_:
-    return found.astype(jnp.bool_)
-  if jnp.issubdtype(dtype, jnp.floating):
-    return lax.bitcast_convert_type(found, dtype)
-  return found
-
-
-triton_lowering_rules[lax.slice_p] = lower_fun(
-    _unit_slice, multiple_results=False
-)
 # A hijax primitive's call lowers as the lojax its primitive expands to.
 triton_lowering_rules[hijax.call_hi_primitive_p] = lower_fun(
     lambda *args, _prim: hijax.call_hi_primitive_p.to_lojax(
@@ -2873,12 +2830,45 @@ def _remat_lowering_rule(ctx: LoweringRuleContext, *args, jaxpr, **_):
 triton_lowering_rules[ad_util.stop_gradient_p] = lambda _, x: x
 
 
+# The PTX move, and its register constraint, a fenced value of each width
+# passes through (`_optimization_barrier_lowering_rule`).
+_FENCE_MOVES = {16: ("mov.b16 $0, $1;", "h"), 32: ("mov.b32 $0, $1;", "r"),
+                64: ("mov.b64 $0, $1;", "l")}
+
+
 @register_lowering(lax.optimization_barrier_p)
 def _optimization_barrier_lowering_rule(ctx: LoweringRuleContext, *args):
-  # The operands as they are: XLA compiles a Triton call with no floating-point
-  # contraction, so each operation stays its own and rounds on its own.
-  del ctx
-  return args
+  # Each value passes through a move the compiler cannot see through, remove
+  # or move (an impure inline assembly): no value is computed across it, CSE'd
+  # with one outside it or moved past it. A Ref operand is no output (the
+  # primitive returns values alone), its reads and writes kept in program
+  # order. A value of no fenced width, or a backend with no such move, is
+  # refused rather than passed through unfenced.
+  fenced = []
+  for x, aval in zip(args, ctx.avals_in):
+    if isinstance(aval, state.AbstractRef):
+      continue
+    move = _FENCE_MOVES.get(jnp.dtype(aval.dtype).itemsize * 8)
+    if (ctx.context.platform == "rocm" or move is None
+        or aval.dtype == jnp.bool_):
+      raise NotImplementedError(
+          f"optimization_barrier in a Triton kernel fences 16-, 32- and 64-bit"
+          f" values on CUDA alone, not {aval.dtype} on"
+          f" {ctx.context.platform}")
+    asm, register = move
+    # A literal operand made a value first; the move's result the operand's
+    # own type, a scalar's or a block's.
+    x = _ensure_ir_value(x, aval)
+    out = tt_dialect.elementwise_inline_asm(
+        [x.type],
+        asm,
+        constraints=f"={register},{register}",
+        pure=False,
+        packed_element=1,
+        args=[x],
+    )
+    fenced.append(out)
+  return fenced
 
 
 @register_lowering(lax.axis_index_p)
