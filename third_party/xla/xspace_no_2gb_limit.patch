@@ -1,0 +1,4133 @@
+diff --git a/third_party/tsl/tsl/profiler/lib/profiler_session.cc b/third_party/tsl/tsl/profiler/lib/profiler_session.cc
+index 6700670f..eeade07a 100644
+--- a/third_party/tsl/tsl/profiler/lib/profiler_session.cc
++++ b/third_party/tsl/tsl/profiler/lib/profiler_session.cc
+@@ -132,15 +132,16 @@ absl::Status ProfilerSession::CollectDataInternal(XSpace* space) {
+   absl::MutexLock l(mutex_);
+   TF_RETURN_IF_ERROR(status_);
+   LOG(INFO) << "Profiler session collecting data.";
++  absl::Status collect_status;
+   if (profilers_ != nullptr) {
+     profilers_->Stop().IgnoreError();
+     stop_time_ns_ = profiler::GetCurrentTimeNanos();
+-    profilers_->CollectData(space).IgnoreError();
++    collect_status = profilers_->CollectData(space);
+     profilers_.reset();  // data has been collected.
+   }
+   // Allow another session to start.
+   profiler_lock_.ReleaseIfActive();
+-  return absl::OkStatus();
++  return collect_status;
+ }
+ #endif
+ 
+diff --git a/xla/backends/profiler/plugin/BUILD b/xla/backends/profiler/plugin/BUILD
+index 8bdb0cfd..fab5c621 100644
+--- a/xla/backends/profiler/plugin/BUILD
++++ b/xla/backends/profiler/plugin/BUILD
+@@ -28,6 +28,7 @@ cc_library(
+     deps = [
+         ":profiler_c_api_hdrs",
+         "//xla/tsl/platform:logging",
++        "//xla/tsl/profiler/utils:xspace_chunker",
+         "//xla/tsl/util:no_cfi_call",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
+@@ -66,7 +67,11 @@ cc_library(
+         ":profiler_c_api_hdrs",
+         ":profiler_error",
+         "//xla/tsl/platform:logging",
++        "//xla/tsl/profiler/utils:xspace_chunker",
++        "@com_google_absl//absl/base:core_headers",
++        "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:string_view",
+         "@tsl//tsl/profiler/lib:profiler_collection",
+         "@tsl//tsl/profiler/lib:profiler_factory",
+@@ -112,6 +117,8 @@ xla_cc_test(
+         "//xla/tsl/profiler/utils:xplane_builder",
+         "//xla/tsl/profiler/utils:xplane_utils",
+         "//xla/tsl/profiler/utils:xplane_visitor",
++        "//xla/tsl/profiler/utils:xspace_chunker",
++        "@com_google_absl//absl/base:core_headers",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_googletest//:gtest_main",
+diff --git a/xla/backends/profiler/plugin/plugin_tracer.cc b/xla/backends/profiler/plugin/plugin_tracer.cc
+index 270aa8af..cf0c7b2e 100644
+--- a/xla/backends/profiler/plugin/plugin_tracer.cc
++++ b/xla/backends/profiler/plugin/plugin_tracer.cc
+@@ -15,20 +15,25 @@ limitations under the License.
+ #include "xla/backends/profiler/plugin/plugin_tracer.h"
+ 
+ #include <any>
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <functional>
++#include <limits>
+ #include <memory>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "tsl/profiler/lib/profiler_interface.h"
+ #include "tsl/profiler/protobuf/profiler_options.pb.h"
+ #include "tsl/profiler/protobuf/xplane.pb.h"
+ #include "xla/backends/profiler/plugin/profiler_c_api.h"
+ #include "xla/tsl/platform/logging.h"
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
+ #include "xla/tsl/util/no_cfi_call.h"
+ 
+ namespace xla {
+@@ -99,6 +104,38 @@ absl::Status PluginProfilerErrorToStatus(const PLUGIN_Profiler_Error* error,
+                       GetPluginProfilerErrorMessage(error, api));
+ }
+ 
++struct StreamReceiveState {
++  explicit StreamReceiveState(XSpace* out) : assembler(out) {}
++  tsl::profiler::XSpaceStreamAssembler assembler;
++  absl::Status status;
++};
++
++int ReceivePluginXSpaceFrame(
++    const PLUGIN_Profiler_CollectDataFrame_Args* args) {
++  if (args == nullptr) {
++    return static_cast<int>(absl::StatusCode::kInvalidArgument);
++  }
++  if (args->struct_size < PLUGIN_Profiler_CollectDataFrame_Args_STRUCT_SIZE) {
++    if (args->struct_size >=
++            PROFILER_STRUCT_SIZE(PLUGIN_Profiler_CollectDataFrame_Args,
++                                 user_data) &&
++        args->user_data != nullptr) {
++      auto* state = static_cast<StreamReceiveState*>(args->user_data);
++      state->status = absl::InvalidArgumentError(absl::StrCat(
++          "Unexpected PLUGIN_Profiler_CollectDataFrame_Args struct_size: ",
++          args->struct_size));
++    }
++    return static_cast<int>(absl::StatusCode::kInvalidArgument);
++  }
++  if (args->user_data == nullptr) {
++    return static_cast<int>(absl::StatusCode::kInvalidArgument);
++  }
++  auto* state = static_cast<StreamReceiveState*>(args->user_data);
++  state->status = state->assembler.ConsumeFrame(
++      args->format_version, args->frame_data, args->frame_size);
++  return state->status.ok() ? 0 : static_cast<int>(state->status.code());
++}
++
+ }  // namespace
+ 
+ PluginTracer::PluginTracer(const PLUGIN_Profiler_Api* profiler_api,
+@@ -167,15 +204,61 @@ absl::Status PluginTracer::Stop() {
+ }
+ 
+ absl::Status PluginTracer::CollectData(XSpace* space) {
+-  PLUGIN_Profiler_CollectData_Args args;
++  if (profiler_api_->struct_size >=
++          PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Api, collect_data_stream) &&
++      profiler_api_->collect_data_stream != nullptr) {
++    StreamReceiveState state(space);
++    PLUGIN_Profiler_CollectDataStream_Args stream_args{};
++    stream_args.struct_size =
++        PLUGIN_Profiler_CollectDataStream_Args_STRUCT_SIZE;
++    stream_args.profiler = profiler_;
++    stream_args.callback = &ReceivePluginXSpaceFrame;
++    stream_args.user_data = &state;
++    stream_args.max_frame_size_in_bytes =
++        tsl::profiler::kDefaultMaxXSpaceStreamFrameBytes;
++    RETURN_STATUS_IF_PLUGIN_PROFILER_ERROR(
++        tsl::NoCfiCall(profiler_api_->collect_data_stream, &stream_args),
++        profiler_api_);
++    if (!state.status.ok()) {
++      return state.status;
++    }
++    return state.assembler.Finish();
++  }
++
++  PLUGIN_Profiler_CollectData_Args args{};
++  args.struct_size = PLUGIN_Profiler_CollectData_Args_STRUCT_SIZE;
+   args.profiler = profiler_;
+   args.buffer = nullptr;
++  args.buffer_size_in_bytes = 0;
++
+   RETURN_STATUS_IF_PLUGIN_PROFILER_ERROR(
+       tsl::NoCfiCall(profiler_api_->collect_data, &args), profiler_api_);
+   if (args.buffer_size_in_bytes > 0) {
+-    std::vector<uint8_t> buffer(args.buffer_size_in_bytes);
++    if (args.buffer == nullptr) {
++      return absl::InternalError(
++          "Plugin profiler returned null buffer with non-zero byte size.");
++    }
++    if (args.buffer_size_in_bytes >
++        static_cast<size_t>(std::numeric_limits<int>::max())) {
++      return absl::ResourceExhaustedError(absl::StrCat(
++          "Plugin profiler returned ", args.buffer_size_in_bytes,
++          " bytes via plain collect_data, exceeding protobuf's 2 GiB limit."));
++    }
+     XSpace xspace;
+-    xspace.ParseFromArray(args.buffer, args.buffer_size_in_bytes);
++    bool parsed = xspace.ParseFromArray(
++        args.buffer, static_cast<int>(args.buffer_size_in_bytes));
++    if (!parsed && args.buffer[args.buffer_size_in_bytes - 1] == 0) {
++      // External plugins built against older XLA allocate `byte_size + 1`,
++      // appending one trailing NUL byte (invalid protobuf tag 0).
++      xspace.Clear();
++      parsed = xspace.ParseFromArray(
++          args.buffer, static_cast<int>(args.buffer_size_in_bytes - 1));
++    }
++    if (!parsed) {
++      return absl::InternalError(absl::StrCat(
++          "Failed to parse XSpace from plugin collect_data (",
++          args.buffer_size_in_bytes, " bytes)."));
++    }
+     for (XPlane& tpu_plane : *xspace.mutable_planes()) {
+       XPlane* plane = space->add_planes();
+       plane->Swap(&tpu_plane);
+diff --git a/xla/backends/profiler/plugin/plugin_tracer_impl.cc b/xla/backends/profiler/plugin/plugin_tracer_impl.cc
+index f942f8de..efe3525c 100644
+--- a/xla/backends/profiler/plugin/plugin_tracer_impl.cc
++++ b/xla/backends/profiler/plugin/plugin_tracer_impl.cc
+@@ -17,11 +17,16 @@ limitations under the License.
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
++#include <limits>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+ 
++#include "absl/base/attributes.h"
++#include "absl/status/status.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "tsl/profiler/lib/profiler_collection.h"
+ #include "tsl/profiler/lib/profiler_factory.h"
+@@ -32,6 +37,7 @@ limitations under the License.
+ #include "xla/backends/profiler/plugin/profiler_c_api.h"
+ #include "xla/backends/profiler/plugin/profiler_error.h"
+ #include "xla/tsl/platform/logging.h"
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
+ 
+ namespace xla {
+ namespace profiler {
+@@ -94,6 +100,33 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_Stop(PLUGIN_Profiler_Stop_Args* args) {
+   return nullptr;
+ }
+ 
++namespace {
++
++template <typename R, typename... Params, typename... Args>
++ABSL_ATTRIBUTE_NO_SANITIZE_CFI R NoCfiCall(R (*fn)(Params...), Args&&... args) {
++  return fn(std::forward<Args>(args)...);
++}
++
++absl::Status SerializeXSpaceChecked(const tensorflow::profiler::XSpace& space,
++                                    std::vector<uint8_t>* out) {
++  const size_t size = space.ByteSizeLong();
++  if (size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++    return absl::ResourceExhaustedError(absl::StrCat(
++        "Serialized XSpace size (", size,
++        " bytes) exceeds protobuf single-message limit (2 GiB)."));
++  }
++  out->resize(size);
++  if (size > 0 &&
++      !space.SerializeToArray(out->data(), static_cast<int>(size))) {
++    out->clear();
++    return absl::InternalError(absl::StrCat(
++        "Failed to serialize XSpace (", size, " bytes) across plugin API."));
++  }
++  return absl::OkStatus();
++}
++
++}  // namespace
++
+ PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
+     PLUGIN_Profiler_CollectData_Args* args) {
+   VLOG(1) << "Collecting data from profiler";
+@@ -106,11 +139,10 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
+             << space.planes_size();
+   }
+ 
+-  const size_t profiler_data_size = space.ByteSizeLong();
+   if (args->buffer == nullptr) {
+-    args->profiler->buffer =
+-        std::make_unique<std::vector<uint8_t>>(profiler_data_size + 1);
+-    space.SerializeToArray(args->profiler->buffer->data(), profiler_data_size);
++    args->profiler->buffer = std::make_unique<std::vector<uint8_t>>();
++    PLUGIN_PROFILER_RETURN_IF_ERROR(
++        SerializeXSpaceChecked(space, args->profiler->buffer.get()));
+ 
+     args->buffer_size_in_bytes = args->profiler->buffer->size();
+     args->buffer = args->profiler->buffer->data();
+@@ -119,6 +151,59 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
+   return nullptr;
+ }
+ 
++PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectDataStream(
++    PLUGIN_Profiler_CollectDataStream_Args* args) {
++  VLOG(1) << "Collecting streamed data from profiler";
++  if (args == nullptr) {
++    PLUGIN_PROFILER_RETURN_IF_ERROR(absl::InvalidArgumentError(
++        "PLUGIN_Profiler_CollectDataStream requires non-null args."));
++  }
++  if (args->struct_size < PLUGIN_Profiler_CollectDataStream_Args_STRUCT_SIZE) {
++    PLUGIN_PROFILER_RETURN_IF_ERROR(absl::InvalidArgumentError(absl::StrCat(
++        "Unexpected PLUGIN_Profiler_CollectDataStream_Args struct_size: ",
++        args->struct_size, " < ",
++        PLUGIN_Profiler_CollectDataStream_Args_STRUCT_SIZE)));
++  }
++  if (args->profiler == nullptr || args->callback == nullptr) {
++    PLUGIN_PROFILER_RETURN_IF_ERROR(absl::InvalidArgumentError(
++        "PLUGIN_Profiler_CollectDataStream requires non-null profiler and "
++        "callback."));
++  }
++
++  tensorflow::profiler::XSpace space;
++  if (!args->profiler->space) {
++    PLUGIN_PROFILER_RETURN_IF_ERROR(args->profiler->impl->CollectData(&space));
++    args->profiler->byte_size = space.ByteSizeLong();
++    VLOG(2) << "PluginProfiler CollectDataStream: Number of XPlanes: "
++            << space.planes_size()
++            << ", total bytes: " << args->profiler->byte_size;
++  }
++
++  bool aborted_by_callback = false;
++  absl::Status status = tsl::profiler::StreamXSpaceFrames(
++      space, args->max_frame_size_in_bytes,
++      [&](const uint8_t* frame_data, size_t frame_size) -> absl::Status {
++        PLUGIN_Profiler_CollectDataFrame_Args frame_args{};
++        frame_args.struct_size =
++            PLUGIN_Profiler_CollectDataFrame_Args_STRUCT_SIZE;
++        frame_args.user_data = args->user_data;
++        frame_args.format_version = tsl::profiler::kXSpaceStreamFormatVersion;
++        frame_args.frame_data = frame_data;
++        frame_args.frame_size = frame_size;
++        const int rc = NoCfiCall(args->callback, &frame_args);
++        if (rc != 0) {
++          aborted_by_callback = true;
++          return absl::CancelledError("Callback aborted XSpace streaming.");
++        }
++        return absl::OkStatus();
++      });
++  if (aborted_by_callback) {
++    return nullptr;
++  }
++  PLUGIN_PROFILER_RETURN_IF_ERROR(status);
++  return nullptr;
++}
++
+ PLUGIN_Profiler_Error* PLUGIN_Profiler_Consume(
+     PLUGIN_Profiler_Consume_Args* args) {
+   VLOG(1) << "Consuming data from profiler";
+@@ -154,13 +239,11 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_Serialize(
+   PLUGIN_PROFILER_RETURN_IF_ERROR(args->profiler->impl->Serialize(
+       std::move(args->consume_result->consume_result.data), &space));
+ 
+-  const size_t profiler_data_size = space.ByteSizeLong();
+-  args->consume_result->buffer =
+-      std::make_unique<std::vector<uint8_t>>(profiler_data_size);
+-  space.SerializeToArray(args->consume_result->buffer->data(),
+-                         profiler_data_size);
++  args->consume_result->buffer = std::make_unique<std::vector<uint8_t>>();
++  PLUGIN_PROFILER_RETURN_IF_ERROR(
++      SerializeXSpaceChecked(space, args->consume_result->buffer.get()));
+   args->serialized_bytes = args->consume_result->buffer->data();
+-  args->serialized_size = profiler_data_size;
++  args->serialized_size = args->consume_result->buffer->size();
+   return nullptr;
+ }
+ 
+diff --git a/xla/backends/profiler/plugin/plugin_tracer_impl.h b/xla/backends/profiler/plugin/plugin_tracer_impl.h
+index 5afe471d..c9a4b864 100644
+--- a/xla/backends/profiler/plugin/plugin_tracer_impl.h
++++ b/xla/backends/profiler/plugin/plugin_tracer_impl.h
+@@ -59,6 +59,9 @@ PLUGIN_Profiler_Error* PLUGIN_Profiler_Stop(PLUGIN_Profiler_Stop_Args* args);
+ PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectData(
+     PLUGIN_Profiler_CollectData_Args* args);
+ 
++PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectDataStream(
++    PLUGIN_Profiler_CollectDataStream_Args* args);
++
+ PLUGIN_Profiler_Error* PLUGIN_Profiler_Consume(
+     PLUGIN_Profiler_Consume_Args* args);
+ 
+diff --git a/xla/backends/profiler/plugin/plugin_tracer_impl_test.cc b/xla/backends/profiler/plugin/plugin_tracer_impl_test.cc
+index 825d8b5c..ea334310 100644
+--- a/xla/backends/profiler/plugin/plugin_tracer_impl_test.cc
++++ b/xla/backends/profiler/plugin/plugin_tracer_impl_test.cc
+@@ -15,9 +15,13 @@ limitations under the License.
+ 
+ #include "xla/backends/profiler/plugin/plugin_tracer_impl.h"
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ #include <memory>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ #include "absl/status/status.h"
+ #include "absl/status/statusor.h"
+@@ -34,6 +38,7 @@ limitations under the License.
+ #include "xla/tsl/profiler/utils/xplane_builder.h"
+ #include "xla/tsl/profiler/utils/xplane_utils.h"
+ #include "xla/tsl/profiler/utils/xplane_visitor.h"
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
+ 
+ namespace xla {
+ namespace profiler {
+@@ -95,6 +100,7 @@ static PLUGIN_Profiler_Api CreateProfilerApi() {
+   api.consume = &PLUGIN_Profiler_Consume;
+   api.consume_result_destroy = &PLUGIN_Profiler_ConsumeResult_Destroy;
+   api.serialize = &PLUGIN_Profiler_Serialize;
++  api.collect_data_stream = &PLUGIN_Profiler_CollectDataStream;
+   api.destroy = &PLUGIN_Profiler_Destroy;
+   api.error_destroy = &PLUGIN_Profiler_Error_Destroy;
+   api.error_message = &PLUGIN_Profiler_Error_Message;
+@@ -183,5 +189,224 @@ TEST(PluginTracerTest, StartWorksWhileAnotherSessionHoldsTheLock) {
+   EXPECT_FALSE(tsl::profiler::ProfilerLock::HasActiveSession());
+ }
+ 
++TEST(PluginTracerTest, LegacyExternalPluginWithoutStreamApiStillWorks) {
++  PLUGIN_Profiler_Api api = CreateProfilerApi();
++  // Simulate an independently shipped plugin (e.g. libtpu.so) built against
++  // the older struct_size without `collect_data_stream`.
++  api.collect_data_stream = nullptr;
++  api.struct_size = PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Api, serialize);
++
++  PluginTracer tracer(&api, ProfileOptions());
++  tensorflow::profiler::XSpace xspace;
++  // Pre-seed a plane with the same name to verify legacy append semantics.
++  xspace.add_planes()->set_name("GpuBackendTracer");
++  ASSERT_TRUE(tracer.Start().ok());
++  ASSERT_TRUE(tracer.Stop().ok());
++  ASSERT_TRUE(tracer.CollectData(&xspace).ok());
++  EXPECT_EQ(xspace.planes_size(), 2);
++}
++
++TEST(PluginTracerTest, LegacyExternalPluginCorruptBufferFailsLoudly) {
++  static uint8_t kCorruptBytes[] = {0xFF, 0xFF, 0xFF, 0xFF};
++  PLUGIN_Profiler_Api api = CreateProfilerApi();
++  api.collect_data_stream = nullptr;
++  api.struct_size = PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Api, collect_data);
++  api.collect_data =
++      [](PLUGIN_Profiler_CollectData_Args* args) -> PLUGIN_Profiler_Error* {
++    args->buffer = kCorruptBytes;
++    args->buffer_size_in_bytes = sizeof(kCorruptBytes);
++    return nullptr;
++  };
++
++  PluginTracer tracer(&api, ProfileOptions());
++  tensorflow::profiler::XSpace xspace;
++  ASSERT_TRUE(tracer.Start().ok());
++  ASSERT_TRUE(tracer.Stop().ok());
++  absl::Status status = tracer.CollectData(&xspace);
++  EXPECT_FALSE(status.ok());
++}
++
++TEST(PluginTracerTest, LegacyExternalPluginTrailingNulCompatParses) {
++  static std::vector<uint8_t> g_legacy_buf;
++  tensorflow::profiler::XSpace src;
++  src.add_planes()->set_name("/device:TPU:0");
++  std::string serialized = src.SerializeAsString();
++  g_legacy_buf.assign(serialized.begin(), serialized.end());
++  g_legacy_buf.push_back(0);  // Upstream +1 NUL bug in older external plugins.
++
++  PLUGIN_Profiler_Api api = CreateProfilerApi();
++  api.collect_data_stream = nullptr;
++  api.struct_size = PROFILER_STRUCT_SIZE(PLUGIN_Profiler_Api, collect_data);
++  api.collect_data =
++      [](PLUGIN_Profiler_CollectData_Args* args) -> PLUGIN_Profiler_Error* {
++    args->buffer = g_legacy_buf.data();
++    args->buffer_size_in_bytes = g_legacy_buf.size();
++    return nullptr;
++  };
++
++  PluginTracer tracer(&api, ProfileOptions());
++  tensorflow::profiler::XSpace xspace;
++  ASSERT_TRUE(tracer.Start().ok());
++  ASSERT_TRUE(tracer.Stop().ok());
++  ASSERT_TRUE(tracer.CollectData(&xspace).ok());
++  EXPECT_NE(tsl::profiler::FindPlaneWithName(xspace, "/device:TPU:0"), nullptr);
++}
++
++TEST(PluginTracerTest, StreamingCollectRoundTripsPlanesChildrenAndLargeStats) {
++  static tensorflow::profiler::XSpace g_src;
++  g_src.Clear();
++  g_src.add_hostnames("host-0");
++  for (int g = 0; g < 4; ++g) {
++    auto* plane = g_src.add_planes();
++    plane->set_id(g);
++    plane->set_name("/device:GPU:" + std::to_string(g));
++    (*plane->mutable_stat_metadata())[10].set_id(10);
++    (*plane->mutable_stat_metadata())[10].set_name("blob");
++    // Two distinct parents with identical name but distinct child subgraphs.
++    (*plane->mutable_event_metadata())[1].set_id(1);
++    (*plane->mutable_event_metadata())[1].set_name("child_a");
++    (*plane->mutable_event_metadata())[2].set_id(2);
++    (*plane->mutable_event_metadata())[2].set_name("child_b");
++    (*plane->mutable_event_metadata())[10].set_id(10);
++    (*plane->mutable_event_metadata())[10].set_name("fusion");
++    (*plane->mutable_event_metadata())[10].set_metadata(std::string(1400, 'M'));
++    (*plane->mutable_event_metadata())[10].add_child_id(1);
++    (*plane->mutable_event_metadata())[11].set_id(11);
++    (*plane->mutable_event_metadata())[11].set_name("fusion");
++    (*plane->mutable_event_metadata())[11].add_child_id(2);
++    plane->mutable_unknown_fields()->AddLengthDelimited(77, "plane-uf");
++    auto* line = plane->add_lines();
++    line->set_id(1);
++    line->set_name("Stream #1");
++    for (int e = 0; e < 12; ++e) {
++      auto* ev = line->add_events();
++      ev->set_metadata_id((e % 2 == 0) ? 10 : 11);
++      ev->set_offset_ps(e * 100);
++      ev->set_duration_ps(50);
++      auto* st = ev->add_stats();
++      st->set_metadata_id(10);
++      st->set_bytes_value(std::string(e == 0 ? 5000 : 120, 'k'));
++    }
++  }
++
++  static int g_frames_emitted = 0;
++  g_frames_emitted = 0;
++  PLUGIN_Profiler_Api api = CreateProfilerApi();
++  api.collect_data_stream =
++      [](PLUGIN_Profiler_CollectDataStream_Args* args)
++      -> PLUGIN_Profiler_Error* {
++    absl::Status st = tsl::profiler::StreamXSpaceFrames(
++        g_src, /*max_frame_bytes=*/512,
++        [&](const uint8_t* data, size_t size) -> absl::Status {
++          ++g_frames_emitted;
++          EXPECT_LE(size, 512);
++          PLUGIN_Profiler_CollectDataFrame_Args frame{};
++          frame.struct_size = PLUGIN_Profiler_CollectDataFrame_Args_STRUCT_SIZE;
++          frame.user_data = args->user_data;
++          frame.format_version = tsl::profiler::kXSpaceStreamFormatVersion;
++          frame.frame_data = data;
++          frame.frame_size = size;
++          if (args->callback(&frame) != 0) {
++            return absl::CancelledError("aborted");
++          }
++          return absl::OkStatus();
++        });
++    PLUGIN_PROFILER_RETURN_IF_ERROR(st);
++    return nullptr;
++  };
++
++  PluginTracer tracer(&api, ProfileOptions());
++  tensorflow::profiler::XSpace out;
++  ASSERT_TRUE(tracer.Start().ok());
++  ASSERT_TRUE(tracer.Stop().ok());
++  ASSERT_TRUE(tracer.CollectData(&out).ok());
++  EXPECT_GT(g_frames_emitted, 30);
++  ASSERT_EQ(out.planes_size(), 4);
++  for (int g = 0; g < 4; ++g) {
++    const auto& plane = out.planes(g);
++    EXPECT_EQ(plane.name(), "/device:GPU:" + std::to_string(g));
++    ASSERT_EQ(plane.lines_size(), 1);
++    ASSERT_EQ(plane.lines(0).events_size(), 12);
++    // Exact original metadata IDs, metadata bytes, unknown fields, and
++    // distinct children preserved without MergeXSpace.
++    EXPECT_EQ(plane.event_metadata().at(10).child_id(0), 1);
++    EXPECT_EQ(plane.event_metadata().at(10).metadata(), std::string(1400, 'M'));
++    EXPECT_EQ(plane.event_metadata().at(11).child_id(0), 2);
++    ASSERT_EQ(plane.unknown_fields().field_count(), 1);
++    EXPECT_EQ(plane.unknown_fields().field(0).length_delimited(), "plane-uf");
++    EXPECT_EQ(plane.lines(0).events(0).stats(0).bytes_value(),
++              std::string(5000, 'k'));
++  }
++}
++
++TEST(PluginTracerTest, StreamingCollectPropagatesUnsupportedVersionError) {
++  static int g_calls = 0;
++  g_calls = 0;
++  PLUGIN_Profiler_Api api = CreateProfilerApi();
++  api.collect_data_stream =
++      [](PLUGIN_Profiler_CollectDataStream_Args* args)
++      -> PLUGIN_Profiler_Error* {
++    const uint8_t dummy = 11;
++    PLUGIN_Profiler_CollectDataFrame_Args frame{};
++    frame.struct_size = PLUGIN_Profiler_CollectDataFrame_Args_STRUCT_SIZE;
++    frame.user_data = args->user_data;
++    frame.format_version = 999;
++    frame.frame_data = &dummy;
++    frame.frame_size = 1;
++    ++g_calls;
++    if (args->callback(&frame) != 0) {
++      return nullptr;  // Plugin stops early cleanly when sink returns non-zero.
++    }
++    ++g_calls;
++    return nullptr;
++  };
++
++  PluginTracer tracer(&api, ProfileOptions());
++  tensorflow::profiler::XSpace out;
++  ASSERT_TRUE(tracer.Start().ok());
++  ASSERT_TRUE(tracer.Stop().ok());
++  absl::Status status = tracer.CollectData(&out);
++  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
++  EXPECT_EQ(g_calls, 1);
++}
++
++TEST(PluginTracerTest, StreamStructSizeValidatedBeforeFieldAccess) {
++  // 1. Plugin side: truncated CollectDataStream_Args with only struct_size
++  //    must be rejected before reading profiler or callback fields.
++  struct TinyStreamArgs {
++    size_t struct_size;
++  };
++  TinyStreamArgs tiny_stream{sizeof(size_t)};
++  PLUGIN_Profiler_Error* err = PLUGIN_Profiler_CollectDataStream(
++      reinterpret_cast<PLUGIN_Profiler_CollectDataStream_Args*>(&tiny_stream));
++  ASSERT_NE(err, nullptr);
++  PLUGIN_Profiler_Error_Destroy_Args dargs{};
++  dargs.struct_size = PLUGIN_Profiler_Error_Destroy_Args_STRUCT_SIZE;
++  dargs.error = err;
++  PLUGIN_Profiler_Error_Destroy(&dargs);
++
++  // 2. Host callback side: truncated CollectDataFrame_Args smaller than
++  //    user_data offset must fail cleanly without reading user_data.
++  PLUGIN_Profiler_Api api = CreateProfilerApi();
++  api.collect_data_stream =
++      [](PLUGIN_Profiler_CollectDataStream_Args* args)
++      -> PLUGIN_Profiler_Error* {
++    struct TinyFrameArgs {
++      size_t struct_size;
++    };
++    TinyFrameArgs tiny_frame{sizeof(size_t)};
++    const int rc = args->callback(
++        reinterpret_cast<const PLUGIN_Profiler_CollectDataFrame_Args*>(
++            &tiny_frame));
++    EXPECT_NE(rc, 0);
++    return nullptr;
++  };
++  PluginTracer tracer(&api, ProfileOptions());
++  tensorflow::profiler::XSpace out;
++  ASSERT_TRUE(tracer.Start().ok());
++  ASSERT_TRUE(tracer.Stop().ok());
++  EXPECT_FALSE(tracer.CollectData(&out).ok());
++}
++
+ }  // namespace profiler
+ }  // namespace xla
+diff --git a/xla/backends/profiler/plugin/profiler_c_api.h b/xla/backends/profiler/plugin/profiler_c_api.h
+index b6edab76..66d06ad4 100644
+--- a/xla/backends/profiler/plugin/profiler_c_api.h
++++ b/xla/backends/profiler/plugin/profiler_c_api.h
+@@ -161,6 +161,37 @@ PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_Serialize_Args, serialized_size);
+ typedef PLUGIN_Profiler_Error* PLUGIN_Profiler_Serialize(
+     PLUGIN_Profiler_Serialize_Args* args);
+ 
++typedef struct PLUGIN_Profiler_CollectDataFrame_Args {
++  size_t struct_size;
++  void* user_data;
++  uint32_t format_version;
++  // Borrowed frame bytes valid only for the duration of the callback call.
++  const uint8_t* frame_data;
++  size_t frame_size;
++} PLUGIN_Profiler_CollectDataFrame_Args;
++PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_CollectDataFrame_Args,
++                              frame_size);
++
++// Synchronous frame sink invoked zero or more times during CollectDataStream.
++// Returning non-zero aborts streaming early; the plugin stops calling the sink
++// and returns control immediately so the caller can surface its error.
++typedef int (*PLUGIN_Profiler_CollectDataFrameCallback)(
++    const PLUGIN_Profiler_CollectDataFrame_Args* args);
++
++typedef struct PLUGIN_Profiler_CollectDataStream_Args {
++  size_t struct_size;
++  PLUGIN_Profiler* profiler;
++  PLUGIN_Profiler_CollectDataFrameCallback callback;
++  void* user_data;
++  // Optional upper bound on frame payload size in bytes (0 = plugin default).
++  size_t max_frame_size_in_bytes;
++} PLUGIN_Profiler_CollectDataStream_Args;
++PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_CollectDataStream_Args,
++                              max_frame_size_in_bytes);
++
++typedef PLUGIN_Profiler_Error* PLUGIN_Profiler_CollectDataStream(
++    PLUGIN_Profiler_CollectDataStream_Args* args);
++
+ typedef struct PLUGIN_Profiler_Api {
+   size_t struct_size;
+   void* priv;
+@@ -175,8 +206,13 @@ typedef struct PLUGIN_Profiler_Api {
+   PLUGIN_Profiler_Consume* consume;
+   PLUGIN_Profiler_ConsumeResult_Destroy* consume_result_destroy;
+   PLUGIN_Profiler_Serialize* serialize;
++  // Optional synchronous streaming XSpace collection eliminating protobuf's
++  // 2 GiB single-message limit and avoiding a >2 GiB contiguous buffer.
++  // Plugins that do not expose this field (smaller `struct_size` or nullptr)
++  // continue to use plain `collect_data`.
++  PLUGIN_Profiler_CollectDataStream* collect_data_stream;
+ } PLUGIN_Profiler_Api;
+-PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_Api, serialize);
++PROFILER_DEFINE_STRUCT_TRAITS(PLUGIN_Profiler_Api, collect_data_stream);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
+index 0f40fccb..a8702cd7 100644
+--- a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
++++ b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
+@@ -533,6 +533,10 @@ PLUGIN_Profiler_Api profiler_api{
+     /*start=*/xla::profiler::PLUGIN_Profiler_Start,
+     /*stop=*/xla::profiler::PLUGIN_Profiler_Stop,
+     /*collect_data=*/xla::profiler::PLUGIN_Profiler_CollectData,
++    /*consume=*/nullptr,
++    /*consume_result_destroy=*/nullptr,
++    /*serialize=*/nullptr,
++    /*collect_data_stream=*/xla::profiler::PLUGIN_Profiler_CollectDataStream,
+ };
+ 
+ // An executable's metadata: its compiled memory stats, the buffer assignment
+diff --git a/xla/python/BUILD b/xla/python/BUILD
+index 4bfd9a66..f76151e0 100644
+--- a/xla/python/BUILD
++++ b/xla/python/BUILD
+@@ -690,6 +690,7 @@ cc_library(
+         "//xla/tsl/profiler/utils:xplane_schema",
+         "//xla/tsl/profiler/utils:xplane_utils",
+         "//xla/tsl/profiler/utils:xplane_visitor",
++        "//xla/tsl/profiler/utils:xspace_io",
+         "@com_google_absl//absl/container:btree",
+         "@com_google_absl//absl/container:flat_hash_map",
+         "@com_google_absl//absl/status",
+diff --git a/xla/python/profile_data.cc b/xla/python/profile_data.cc
+index ef75dc31..fba70c31 100644
+--- a/xla/python/profile_data.cc
++++ b/xla/python/profile_data.cc
+@@ -113,10 +113,10 @@ Returns
+       .def_static(
+           "from_text_proto",
+           [](const std::string& text_proto) {
+-            auto xspace = std::make_shared<tensorflow::profiler::XSpace>();
++            auto xspace = std::make_unique<tensorflow::profiler::XSpace>();
+             tsl::protobuf::TextFormat::ParseFromString(text_proto,
+                                                        xspace.get());
+-            return tensorflow::profiler::python::ProfileData(xspace);
++            return tensorflow::profiler::python::ProfileData(std::move(xspace));
+           },
+           "Creates a ProfileData from a text proto.")
+       .def_static(
+diff --git a/xla/python/profiler.cc b/xla/python/profiler.cc
+index c0240d96..1c2e7d25 100644
+--- a/xla/python/profiler.cc
++++ b/xla/python/profiler.cc
+@@ -248,7 +248,12 @@ NB_MODULE(_profiler, m) {
+                nb::gil_scoped_release release;
+                tensorflow::profiler::XSpace xspace;
+                xla::ThrowIfError(sess->session->CollectData(&xspace));
+-               xspace_str = xspace.SerializeAsString();
++               if (!xspace.SerializeToString(&xspace_str)) {
++                 throw xla::XlaRuntimeError(absl::StrCat(
++                     "Failed to serialize XSpace (", xspace.ByteSizeLong(),
++                     " bytes) into a single buffer; use stop_and_export or "
++                     "stop_and_get_profile_data for multi-GiB profiles."));
++               }
+              }
+              return nb::bytes(xspace_str.data(), xspace_str.size());
+            })
+@@ -260,13 +265,10 @@ NB_MODULE(_profiler, m) {
+             // avoid hitting the 2GB single-protobuf limit, and pass session_id.
+             if (sess->session->IsContinuousProfilingEnabled()) {
+               xla::ThrowIfError(sess->session->Stop());
+-              auto xspaces =
+-                  std::make_shared<std::vector<tensorflow::profiler::XSpace>>(
+-                      sess->session->SerializeChunks());
+               return tensorflow::profiler::python::ProfileData(
+-                  std::move(xspaces), sess->session_id);
++                  sess->session->SerializeChunks(), sess->session_id);
+             }
+-            auto xspace = std::make_shared<tensorflow::profiler::XSpace>();
++            auto xspace = std::make_unique<tensorflow::profiler::XSpace>();
+             // Disables the ProfilerSession
+             xla::ThrowIfError(sess->session->CollectData(xspace.get()));
+             return tensorflow::profiler::python::ProfileData(std::move(xspace),
+@@ -279,7 +281,10 @@ NB_MODULE(_profiler, m) {
+         tensorflow::profiler::XSpace xspace_proto;
+         absl::string_view bytes(xspace.c_str(), xspace.size());
+         nb::gil_scoped_release release;
+-        xspace_proto.ParseFromString(bytes);
++        if (!xspace_proto.ParseFromString(bytes)) {
++          throw xla::XlaRuntimeError(
++              "Failed to parse serialized XSpace bytes in export.");
++        }
+         xla::ThrowIfError(tsl::profiler::ExportToTensorBoard(
+             xspace_proto, tensorboard_dir,
+             /* also_export_trace_json= */ true));
+diff --git a/xla/python/profiler/BUILD b/xla/python/profiler/BUILD
+index c5350e0b..bdd6fe0e 100644
+--- a/xla/python/profiler/BUILD
++++ b/xla/python/profiler/BUILD
+@@ -32,10 +32,11 @@ cc_library(
+     ],
+     deps = [
+         "//xla/pjrt:status_casters",
+-        "//xla/tsl/platform:env",
+         "//xla/tsl/platform:logging",
++        "//xla/tsl/profiler/utils:xspace_io",
+         "@com_google_absl//absl/log",
+         "@com_google_absl//absl/log:check",
++        "@com_google_absl//absl/strings",
+         "@com_google_protobuf//:protobuf_lite",
+         "@nanobind",
+         "@tsl//tsl/platform:logging",
+diff --git a/xla/python/profiler/profile_data_lib.cc b/xla/python/profiler/profile_data_lib.cc
+index ecf67b81..87571f47 100644
+--- a/xla/python/profiler/profile_data_lib.cc
++++ b/xla/python/profiler/profile_data_lib.cc
+@@ -17,6 +17,7 @@ limitations under the License.
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <memory>
+ #include <stdexcept>
+ #include <string>
+@@ -25,12 +26,15 @@ limitations under the License.
+ 
+ #include "absl/log/check.h"
+ #include "absl/log/log.h"
++#include "absl/strings/match.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
+ #include "nanobind/nanobind.h"
+ #include "nanobind/stl/string.h"  // IWYU pragma: keep
+ #include "tsl/profiler/protobuf/xplane.pb.h"
+ #include "xla/pjrt/status_casters.h"
+-#include "xla/tsl/platform/env.h"
+ #include "xla/tsl/platform/logging.h"
++#include "xla/tsl/profiler/utils/xspace_io.h"
+ 
+ namespace tensorflow::profiler::python {
+ 
+@@ -188,72 +192,99 @@ VisitorIterator<nb::tuple, XStat> ProfilePlane::stats_end() {
+ 
+ /*static*/ ProfileData ProfileData::from_file(
+     const std::string& proto_file_path) {
+-  std::string serialized_xspace;
+-  xla::ThrowIfError(tsl::ReadFileToString(tsl::Env::Default(), proto_file_path,
+-                                          &serialized_xspace));
+-  return ProfileData(serialized_xspace.c_str(), serialized_xspace.size());
++  auto xspace = std::make_unique<XSpace>();
++  xla::ThrowIfError(
++      tsl::profiler::ReadXSpaceFile(proto_file_path, xspace.get()));
++  return ProfileData(std::move(xspace));
+ }
+ 
+ /*static*/ ProfileData ProfileData::from_raw_cpp_ptr(nb::capsule capsule) {
+   auto raw_ptr = static_cast<XSpace*>(capsule.data());
+-  auto proto_ptr = std::shared_ptr<XSpace>(raw_ptr);
++  std::unique_ptr<XSpace> proto_ptr(raw_ptr);
+ 
+-  return ProfileData(proto_ptr);
++  return ProfileData(std::move(proto_ptr));
+ }
+ 
+ ProfileData::ProfileData(const void* serialized_xspace_ptr,
+                          size_t serialized_xspace_size) {
+   CHECK_NOTNULL(serialized_xspace_ptr);
+-
+-  if (!xspace_) {
+-    xspace_ = std::make_shared<XSpace>();
++  if (serialized_xspace_size >
++      static_cast<size_t>(std::numeric_limits<int>::max())) {
++    throw std::runtime_error(absl::StrCat(
++        "Serialized XSpace size (", serialized_xspace_size,
++        " bytes) exceeds protobuf single-message limit (2 GiB); use "
++        ".xplane.riegeli for multi-GiB profiles."));
+   }
+-  if (!xspace_->ParseFromArray(serialized_xspace_ptr, serialized_xspace_size)) {
++  auto parsed = std::make_shared<XSpace>();
++  if (!parsed->ParseFromArray(serialized_xspace_ptr,
++                              static_cast<int>(serialized_xspace_size))) {
+     throw std::runtime_error("Failed to parse XSpace from array");
+   }
++  xspace_ = std::move(parsed);
++  BuildPlaneIndex();
++}
++
++// Store session_id on ProfileData and support chunked XSpaces while taking
++// exclusive ownership (or a private const snapshot) so raw XPlane* pointers
++// cached in `planes_` cannot be invalidated by external aliases.
++/*explicit*/ ProfileData::ProfileData(std::unique_ptr<XSpace> xspace_ptr,
++                                      std::string session_id)
++    : xspace_(xspace_ptr ? std::shared_ptr<const XSpace>(std::move(xspace_ptr))
++                         : std::make_shared<const XSpace>()),
++      session_id_(std::move(session_id)) {
++  BuildPlaneIndex();
++}
++
++/*explicit*/ ProfileData::ProfileData(const XSpace& xspace,
++                                      std::string session_id)
++    : xspace_(std::make_shared<const XSpace>(xspace)),
++      session_id_(std::move(session_id)) {
++  BuildPlaneIndex();
+ }
+ 
+-// Store session_id on ProfileData and support chunked XSpaces while
+-// aliasing the first chunk so plane visitors remain valid without null derefs.
+-/*explicit*/ ProfileData::ProfileData(std::shared_ptr<XSpace> xspace_ptr,
++/*explicit*/ ProfileData::ProfileData(std::vector<XSpace> xspaces,
+                                       std::string session_id)
+-    : xspace_(std::move(xspace_ptr)), session_id_(std::move(session_id)) {}
+-
+-/*explicit*/ ProfileData::ProfileData(
+-    std::shared_ptr<std::vector<XSpace>> xspaces_ptr, std::string session_id)
+-    : xspace_((xspaces_ptr && !xspaces_ptr->empty())
+-                  ? std::shared_ptr<XSpace>(xspaces_ptr, &(*xspaces_ptr)[0])
+-                  : std::make_shared<XSpace>()),
+-      xspaces_(std::move(xspaces_ptr)),
+-      session_id_(std::move(session_id)) {}
+-
+-/*explicit*/ ProfileData::ProfileData(const nb::bytes& serialized_xspace) {
+-  if (!xspace_) {
+-    xspace_ = std::make_shared<XSpace>();
++    : xspaces_(std::make_shared<const std::vector<XSpace>>(std::move(xspaces))),
++      session_id_(std::move(session_id)) {
++  xspace_ = !xspaces_->empty()
++                ? std::shared_ptr<const XSpace>(xspaces_, &(*xspaces_)[0])
++                : std::make_shared<const XSpace>();
++  BuildPlaneIndex();
++}
++
++/*explicit*/ ProfileData::ProfileData(const nb::bytes& serialized_xspace)
++    : ProfileData(serialized_xspace.data(), serialized_xspace.size()) {}
++
++void ProfileData::BuildPlaneIndex() {
++  planes_.clear();
++  if (xspaces_ != nullptr) {
++    for (size_t i = 0; i < xspaces_->size(); ++i) {
++      std::shared_ptr<const XSpace> chunk_owner(xspaces_, &(*xspaces_)[i]);
++      for (const auto& plane : (*xspaces_)[i].planes()) {
++        planes_.emplace_back(&plane, chunk_owner);
++      }
++    }
++    return;
+   }
+-  if (!xspace_->ParseFromArray(serialized_xspace.data(),
+-                               serialized_xspace.size())) {
+-    throw std::runtime_error("Failed to parse XSpace from array");
++  if (xspace_ != nullptr) {
++    for (const auto& plane : xspace_->planes()) {
++      planes_.emplace_back(&plane, xspace_);
++    }
+   }
+ }
+ 
+-VisitorIterator<ProfilePlane, XPlane> ProfileData::planes_begin() {
+-  return VisitorIterator<ProfilePlane, XPlane>(
+-      &xspace_->planes(),
+-      [this](const XPlane& plane) { return ProfilePlane(&plane, xspace_); });
++ProfileData::PlaneIterator ProfileData::planes_begin() const {
++  return PlaneIterator(&planes_, 0);
+ }
+ 
+-VisitorIterator<ProfilePlane, XPlane> ProfileData::planes_end() {
+-  return VisitorIterator<ProfilePlane, XPlane>(
+-      &xspace_->planes(),
+-      [this](const XPlane& plane) { return ProfilePlane(&plane, xspace_); },
+-      xspace_->planes().size());
++ProfileData::PlaneIterator ProfileData::planes_end() const {
++  return PlaneIterator(&planes_, planes_.size());
+ }
+ 
+ ProfilePlane* ProfileData::find_plane_with_name(const std::string& name) const {
+-  for (const auto& plane : xspace_->planes()) {
++  for (const auto& plane : planes_) {
+     if (plane.name() == name) {
+-      return new ProfilePlane(&plane, xspace_);
++      return new ProfilePlane(plane);
+     }
+   }
+   return nullptr;
+diff --git a/xla/python/profiler/profile_data_lib.h b/xla/python/profiler/profile_data_lib.h
+index f9a6feb8..7f6a2a0f 100644
+--- a/xla/python/profiler/profile_data_lib.h
++++ b/xla/python/profiler/profile_data_lib.h
+@@ -22,6 +22,7 @@ limitations under the License.
+ #include <iterator>
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ #include "absl/log/check.h"
+ #include "google/protobuf/repeated_ptr_field.h"
+@@ -153,6 +154,37 @@ class ProfilePlane {
+ 
+ class ProfileData {
+  public:
++  class PlaneIterator {
++   public:
++    using iterator_category = std::input_iterator_tag;
++    using value_type = ProfilePlane;
++    using difference_type = std::ptrdiff_t;
++    using pointer = const ProfilePlane*;
++    using reference = ProfilePlane;
++
++    PlaneIterator(const std::vector<ProfilePlane>* planes, size_t pos)
++        : planes_(planes), pos_(pos) {}
++
++    PlaneIterator& operator++() {
++      ++pos_;
++      return *this;
++    }
++    PlaneIterator operator++(int) {
++      PlaneIterator tmp(*this);
++      ++pos_;
++      return tmp;
++    }
++    bool operator==(const PlaneIterator& rhs) const {
++      return pos_ == rhs.pos_ && planes_ == rhs.planes_;
++    }
++    bool operator!=(const PlaneIterator& rhs) const { return !(*this == rhs); }
++    ProfilePlane operator*() const { return (*planes_)[pos_]; }
++
++   private:
++    const std::vector<ProfilePlane>* planes_;
++    size_t pos_;
++  };
++
+   static ProfileData from_serialized_xspace(const nb::bytes& serialized_xspace);
+ 
+   static ProfileData from_file(const std::string& proto_file_path);
+@@ -163,19 +195,23 @@ class ProfileData {
+ 
+   ProfileData(const void* serialized_xspace_ptr, size_t serialized_xspace_size);
+ 
+-  // Supports chunked XSpace vectors (continuous profiling >2GB) and
++  // Takes exclusive ownership (or a private copy for const XSpace&) so raw
++  // XPlane* pointers cached in `planes_` cannot be invalidated by caller
++  // mutations. Supports chunked XSpace vectors (continuous profiling >2GB) and
+   // preserves session_id on ProfileData for standalone export_profile_data().
+-  explicit ProfileData(std::shared_ptr<XSpace> xspace_ptr,
++  explicit ProfileData(std::unique_ptr<XSpace> xspace_ptr,
+                        std::string session_id = "");
+ 
+-  explicit ProfileData(std::shared_ptr<std::vector<XSpace>> xspaces_ptr,
++  explicit ProfileData(const XSpace& xspace, std::string session_id = "");
++
++  explicit ProfileData(std::vector<XSpace> xspaces,
+                        std::string session_id = "");
+ 
+   explicit ProfileData(const nb::bytes& serialized_xspace);
+ 
+-  VisitorIterator<ProfilePlane, XPlane> planes_begin();
++  PlaneIterator planes_begin() const;
+ 
+-  VisitorIterator<ProfilePlane, XPlane> planes_end();
++  PlaneIterator planes_end() const;
+ 
+   ProfilePlane* find_plane_with_name(const std::string& name) const;
+ 
+@@ -183,16 +219,20 @@ class ProfileData {
+ 
+   // Exposes chunked XSpaces and session_id so export_to_xprof can save >2GB
+   // continuous profiles and retain session_id when exporting ProfileData.
+-  std::shared_ptr<std::vector<XSpace>> raw_xspaces() const { return xspaces_; }
++  std::shared_ptr<const std::vector<XSpace>> raw_xspaces() const {
++    return xspaces_;
++  }
+ 
+   const std::string& session_id() const { return session_id_; }
+ 
+  private:
+-  // The actual XSpace protobuf we are wrapping around. A shared ptr is used so
+-  // the different levels of  visitors (ProfileData, ProfilePlane,
+-  // ProfileLine, etc.) don't depend on the lifetime of others.
+-  std::shared_ptr<XSpace> xspace_;
+-  std::shared_ptr<std::vector<XSpace>> xspaces_;
++  void BuildPlaneIndex();
++
++  // Immutable backing storage so raw XPlane* pointers cached in `planes_`
++  // remain valid for the lifetime of ProfileData and its visitors.
++  std::shared_ptr<const XSpace> xspace_;
++  std::shared_ptr<const std::vector<XSpace>> xspaces_;
++  std::vector<ProfilePlane> planes_;
+   std::string session_id_;
+ };
+ 
+diff --git a/xla/python/profiler/py_profile_data.cc b/xla/python/profiler/py_profile_data.cc
+index 752c7e81..35b5b3bc 100644
+--- a/xla/python/profiler/py_profile_data.cc
++++ b/xla/python/profiler/py_profile_data.cc
+@@ -81,10 +81,11 @@ NB_MODULE(profile_data, m) {
+       .def_static("from_text_proto",
+                   [](const std::string& text_proto) {
+                     auto xspace =
+-                        std::make_shared<tensorflow::profiler::XSpace>();
++                        std::make_unique<tensorflow::profiler::XSpace>();
+                     tsl::protobuf::TextFormat::ParseFromString(text_proto,
+                                                                xspace.get());
+-                    return tensorflow::profiler::python::ProfileData(xspace);
++                    return tensorflow::profiler::python::ProfileData(
++                        std::move(xspace));
+                   })
+       .def_static("text_proto_to_serialized_xspace",
+                   [](const std::string& text_proto) {
+diff --git a/xla/python/xplane_to_profile_instructions.cc b/xla/python/xplane_to_profile_instructions.cc
+index a702fe49..184575af 100644
+--- a/xla/python/xplane_to_profile_instructions.cc
++++ b/xla/python/xplane_to_profile_instructions.cc
+@@ -41,14 +41,13 @@ limitations under the License.
+ #include "xla/tsl/profiler/utils/xplane_schema.h"
+ #include "xla/tsl/profiler/utils/xplane_utils.h"
+ #include "xla/tsl/profiler/utils/xplane_visitor.h"
++#include "xla/tsl/profiler/utils/xspace_io.h"
+ #include "xla/xla.pb.h"
+ 
+ namespace xla {
+ 
+ namespace {
+ 
+-constexpr char kXPlanePb[] = "xplane.pb";
+-
+ using tensorflow::profiler::XPlane;
+ using tensorflow::profiler::XSpace;
+ using tsl::profiler::CreateTfXPlaneVisitor;
+@@ -226,23 +225,15 @@ void GetXPlaneHloModuleInfo(
+ absl::Status ConvertXplaneUnderLogdirToProfiledInstructionsProto(
+     const std::string& logdir, tensorflow::profiler::ProfiledInstructionsProto*
+                                    profiled_instructions_proto) {
+-  // Find the xplane files for each host under logdir.
+-  std::vector<std::string> children_path;
+-  ABSL_RETURN_IF_ERROR(
+-      tsl::Env::Default()->GetChildren(logdir, &children_path));
+-  if (children_path.empty()) {
+-    return absl::NotFoundError(
+-        absl::StrCat("Could not find file under: ", logdir));
+-  }
++  // Find all .xplane.pb and .xplane.riegeli files for each host under logdir.
++  ABSL_ASSIGN_OR_RETURN(std::vector<std::string> xspace_paths,
++                        tsl::profiler::FindXSpaceFilesUnderDir(logdir));
+   std::vector<tensorflow::profiler::XSpace> xspaces;
+-  for (const std::string& child_path : children_path) {
+-    if (absl::StrContains(child_path, kXPlanePb)) {
+-      std::string xspace_path = ProfilerJoinPath(logdir, child_path);
+-      tensorflow::profiler::XSpace xspace;
+-      ABSL_RETURN_IF_ERROR(
+-          ReadBinaryProto(tsl::Env::Default(), xspace_path, &xspace));
+-      xspaces.push_back(xspace);
+-    }
++  xspaces.reserve(xspace_paths.size());
++  for (const std::string& xspace_path : xspace_paths) {
++    tensorflow::profiler::XSpace xspace;
++    ABSL_RETURN_IF_ERROR(tsl::profiler::ReadXSpaceFile(xspace_path, &xspace));
++    xspaces.push_back(std::move(xspace));
+   }
+ 
+   return ConvertXplaneToProfiledInstructionsProto(std::move(xspaces),
+diff --git a/xla/python/xplane_to_profile_instructions_test.cc b/xla/python/xplane_to_profile_instructions_test.cc
+index 46b4cd55..a4e86f5d 100644
+--- a/xla/python/xplane_to_profile_instructions_test.cc
++++ b/xla/python/xplane_to_profile_instructions_test.cc
+@@ -268,6 +268,36 @@ TEST(XplaneToProfiledInstructionsProtoTest,
+             FingerprintedCostName(fingerprint, "custom-call"));
+ }
+ 
++TEST(XplaneToProfiledInstructionsProtoTest,
++     ConvertXplaneRiegeliUnderLogdirToProfiledInstructionsProto) {
++  tensorflow::profiler::ProfiledInstructionsProto profile_proto;
++  std::string logdir = testing::TempDir() + "/logdir_riegeli";
++  std::string run = tsl::profiler::GetCurrentTimeStampAsString();
++  const std::string path = tsl::profiler::ProfilerJoinPath(logdir, run);
++
++  XSpace xspace_first_host;
++  CreateXSpace(&xspace_first_host, 10000, 10000);
++  // Force Riegeli chunked export for host_0 while keeping host_1 as .xplane.pb.
++  ASSERT_THAT(tsl::profiler::SaveXSpaceWithChunkThreshold(
++                  logdir, run, "host_0", xspace_first_host,
++                  /*max_single_pb_bytes=*/1,
++                  /*max_chunk_bytes=*/256),
++              IsOk());
++
++  XSpace xspace_2nd_host;
++  CreateXSpace(&xspace_2nd_host, 15000, 5000);
++  ASSERT_THAT(
++      tsl::profiler::SaveXSpace(logdir, run, "host_1", xspace_2nd_host),
++      IsOk());
++
++  ASSERT_THAT(ConvertXplaneUnderLogdirToProfiledInstructionsProto(
++                  path, &profile_proto),
++              IsOk());
++  ASSERT_EQ(profile_proto.costs_size(), 1);
++  EXPECT_EQ(profile_proto.costs(0).cost_us(), 10);
++  EXPECT_EQ(profile_proto.costs(0).name(), "custom-call");
++}
++
+ TEST(XplaneToProfiledInstructionsProtoTest,
+      ConvertXplaneToProfiledInstructionsProto) {
+   tensorflow::profiler::ProfiledInstructionsProto profile_proto;
+diff --git a/xla/tsl/platform/env.cc b/xla/tsl/platform/env.cc
+index 63b279f2..96c90200 100644
+--- a/xla/tsl/platform/env.cc
++++ b/xla/tsl/platform/env.cc
+@@ -762,7 +762,11 @@ class FileStream : public protobuf::io::ZeroCopyInputStream {
+ absl::Status WriteBinaryProto(Env* env, const std::string& fname,
+                               const protobuf::MessageLite& proto) {
+   std::string serialized;
+-  proto.AppendToString(&serialized);
++  if (!proto.AppendToString(&serialized)) {
++    return absl::InternalError(absl::StrCat(
++        "Failed to serialize binary proto to ", fname,
++        " (byte_size=", proto.ByteSizeLong(), ")"));
++  }
+   return WriteStringToFile(env, fname, serialized);
+ }
+ 
+diff --git a/xla/tsl/profiler/rpc/client/BUILD b/xla/tsl/profiler/rpc/client/BUILD
+index 2c3c9321..0fcc67ff 100644
+--- a/xla/tsl/profiler/rpc/client/BUILD
++++ b/xla/tsl/profiler/rpc/client/BUILD
+@@ -75,7 +75,9 @@ cc_library(
+         "//xla/tsl/platform:env",
+         "//xla/tsl/platform:logging",
+         "//xla/tsl/profiler/utils:file_system_utils",
++        "//xla/tsl/profiler/utils:xspace_chunker",
+         "@com_google_absl//absl/cleanup",
++        "@com_google_absl//absl/functional:function_ref",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/strings",
+@@ -197,6 +199,8 @@ tsl_cc_test(
+         "//xla/tsl/platform:env",
+         "//xla/tsl/platform:status_matchers",
+         "//xla/tsl/platform:test",
++        "//xla/tsl/profiler/utils:xplane_utils",
++        "//xla/tsl/profiler/utils:xspace_io",
+         "//xla/tsl/util/proto:parse_text_proto",
+         "//xla/tsl/util/proto:proto_matchers",
+         "@com_google_absl//absl/cleanup",
+@@ -220,6 +224,8 @@ tsl_cc_test(
+         "//xla/tsl/platform:env",
+         "//xla/tsl/platform:status_matchers",
+         "//xla/tsl/platform:test",
++        "//xla/tsl/profiler/utils:xplane_utils",
++        "//xla/tsl/profiler/utils:xspace_io",
+         "//xla/tsl/util/proto:parse_text_proto",
+         "//xla/tsl/util/proto:proto_matchers",
+         "@com_google_absl//absl/container:flat_hash_map",
+diff --git a/xla/tsl/profiler/rpc/client/save_profile.cc b/xla/tsl/profiler/rpc/client/save_profile.cc
+index a07df3fb..2af20e70 100644
+--- a/xla/tsl/profiler/rpc/client/save_profile.cc
++++ b/xla/tsl/profiler/rpc/client/save_profile.cc
+@@ -15,6 +15,8 @@ limitations under the License.
+ 
+ #include "xla/tsl/profiler/rpc/client/save_profile.h"
+ 
++#include <cstddef>
++#include <limits>
+ #include <memory>
+ #include <ostream>
+ #include <sstream>
+@@ -23,11 +25,11 @@ limitations under the License.
+ #include <vector>
+ 
+ #include "absl/cleanup/cleanup.h"
++#include "absl/functional/function_ref.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/strings/match.h"
+ #include "absl/strings/str_cat.h"
+-#include "absl/strings/str_join.h"
+ #include "absl/strings/str_replace.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/time/clock.h"
+@@ -43,6 +45,7 @@ limitations under the License.
+ #include "xla/tsl/platform/file_system.h"
+ #include "xla/tsl/platform/logging.h"
+ #include "xla/tsl/profiler/utils/file_system_utils.h"
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
+ 
+ namespace tsl {
+ namespace profiler {
+@@ -50,6 +53,28 @@ namespace {
+ 
+ constexpr char kTfStatsHelperSuffix[] = "tf_stats_helper_result";
+ constexpr char kXPlanePb[] = "xplane.pb";
++constexpr char kXPlaneRiegeli[] = "xplane.riegeli";
++// Write a single .xplane.pb only well below protobuf's 2 GiB serialization cap;
++// larger XSpaces stream into Brotli-compressed .xplane.riegeli records.
++constexpr size_t kMaxSingleXSpacePbBytes = 1024ULL * 1024 * 1024;  // 1 GiB
++constexpr size_t kMaxProtobufMessageBytes =
++    static_cast<size_t>(std::numeric_limits<int>::max()) - (16ULL * 1024 * 1024);
++
++std::string HostXSpacePath(absl::string_view log_dir, absl::string_view host,
++                           absl::string_view suffix) {
++  std::string file_name = absl::StrCat(host, ".", suffix);
++  // Windows file names do not support colons.
++  absl::StrReplaceAll({{":", "_"}}, &file_name);
++  return ProfilerJoinPath(log_dir, file_name);
++}
++
++absl::Status DeleteStaleXSpaceSibling(const std::string& sibling_path) {
++  absl::Status status = Env::Default()->DeleteFile(sibling_path);
++  if (!status.ok() && !absl::IsNotFound(status)) {
++    return status;
++  }
++  return absl::OkStatus();
++}
+ 
+ absl::Status DumpToolData(absl::string_view run_dir, absl::string_view host,
+                           const tensorflow::ProfileToolData& tool,
+@@ -124,16 +149,6 @@ void SetPadding(Options& options) {
+   }
+ }
+ 
+-// Returns a comma-separated string of plane names in the given XSpace.
+-// Used for logging/debugging purposes.
+-std::string GetPlaneNames(const tensorflow::profiler::XSpace& xspace) {
+-  return absl::StrJoin(
+-      xspace.planes(), ", ",
+-      [](std::string* out, const tensorflow::profiler::XPlane& plane) {
+-        absl::StrAppend(out, plane.name());
+-      });
+-}
+-
+ absl::Status GetOrCreateRunDir(const std::string& repository_root,
+                                const std::string& run, std::string* run_dir,
+                                std::ostream* os) {
+@@ -143,6 +158,81 @@ absl::Status GetOrCreateRunDir(const std::string& repository_root,
+   ABSL_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(*run_dir));
+   return absl::OkStatus();
+ }
++absl::Status WriteXSpaceRiegeliStream(
++    absl::string_view repository_root, absl::string_view run,
++    absl::string_view host,
++    absl::FunctionRef<absl::Status(
++        absl::FunctionRef<absl::Status(absl::string_view)>)>
++        producer) {
++  std::string log_dir = ProfilerJoinPath(repository_root, run);
++  VLOG(1) << "Creating " << log_dir;
++  ABSL_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(log_dir));
++
++  std::string out_path = HostXSpacePath(log_dir, host, kXPlaneRiegeli);
++
++  riegeli::RecordWriterBase::Options record_options;
++  ABSL_RETURN_IF_ERROR(record_options.FromString("brotli:6"));
++  SetPadding(record_options);
++
++  absl::string_view scheme;
++  absl::string_view host_part;
++  absl::string_view path_part;
++  io::ParseURI(out_path, &scheme, &host_part, &path_part);
++  // An empty URI scheme indicates a local filesystem path.
++  const bool is_local_path = scheme.empty();
++
++  std::string temp_path;
++  if (is_local_path) {
++    temp_path = absl::StrCat(out_path, ".tmp.", Env::Default()->GetProcessId(),
++                             "_", Env::Default()->NowMicros());
++  } else if (!Env::Default()->LocalTempFilename(&temp_path)) {
++    return absl::InternalError(
++        absl::StrCat("Failed to create local temp filename for: ", out_path));
++  }
++
++  absl::Cleanup cleanup_temp_file = [&temp_path] {
++    Env::Default()->DeleteFile(temp_path).IgnoreError();
++  };
++
++  riegeli::RecordWriter writer(riegeli::FdWriter<>(temp_path), record_options);
++  if (!writer.ok()) {
++    return writer.status();
++  }
++  size_t records_written = 0;
++  absl::Status produce_status =
++      producer([&](absl::string_view record) -> absl::Status {
++        if (!writer.WriteRecord(record)) {
++          return writer.status();
++        }
++        ++records_written;
++        return absl::OkStatus();
++      });
++  if (!produce_status.ok()) {
++    writer.Close();
++    return produce_status;
++  }
++  if (!writer.Close()) {
++    return writer.status();
++  }
++
++  if (is_local_path) {
++    ABSL_RETURN_IF_ERROR(
++        Env::Default()->RenameFile(temp_path, out_path, /*overwrite=*/true));
++  } else {
++    absl::Status status = Env::Default()->CopyFile(temp_path, out_path);
++    if (!status.ok()) {
++      Env::Default()->DeleteFile(out_path).IgnoreError();
++      return status;
++    }
++  }
++  // Remove any stale .xplane.pb sibling for the same host so directory scans
++  // never double-count a host whose profile crossed the threshold.
++  ABSL_RETURN_IF_ERROR(
++      DeleteStaleXSpaceSibling(HostXSpacePath(log_dir, host, kXPlanePb)));
++  LOG(INFO) << "Saved " << records_written
++            << " XSpace record(s) to Riegeli file: " << out_path;
++  return absl::OkStatus();
++}
+ }  // namespace
+ 
+ std::string GetTensorBoardProfilePluginDir(const std::string& logdir) {
+@@ -191,21 +281,59 @@ std::string GetCurrentTimeStampAsString() {
+                           absl::LocalTimeZone());
+ }
+ 
+-absl::Status SaveXSpace(const std::string& repository_root,
+-                        const std::string& run, const std::string& host,
+-                        const tensorflow::profiler::XSpace& xspace) {
++absl::Status SaveXSpaceWithChunkThreshold(
++    const std::string& repository_root, const std::string& run,
++    const std::string& host, const tensorflow::profiler::XSpace& xspace,
++    size_t max_single_pb_bytes, size_t max_chunk_bytes) {
++  const size_t total_bytes = xspace.ByteSizeLong();
++  if (total_bytes > max_single_pb_bytes ||
++      total_bytes > kMaxProtobufMessageBytes) {
++    LOG(INFO) << "XSpace (" << total_bytes << " bytes) exceeds single-pb "
++              << "threshold (" << max_single_pb_bytes
++              << " bytes); writing .xplane.riegeli.";
++    return WriteXSpaceRiegeliStream(
++        repository_root, run, host,
++        [&](absl::FunctionRef<absl::Status(absl::string_view)> write_record)
++            -> absl::Status {
++          return StreamXSpaceArchiveRecords(xspace, max_chunk_bytes,
++                                            write_record);
++        });
++  }
+   std::string log_dir = ProfilerJoinPath(repository_root, run);
+   VLOG(1) << "Creating " << log_dir;
+   ABSL_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(log_dir));
+-  std::string file_name = absl::StrCat(host, ".", kXPlanePb);
+-  // Windows file names do not support colons.
+-  absl::StrReplaceAll({{":", "_"}}, &file_name);
+ 
+   // Dumps profile data to <repository_root>/<run>/<host>_<port>.<kXPlanePb>
+-  std::string out_path = ProfilerJoinPath(log_dir, file_name);
++  std::string out_path = HostXSpacePath(log_dir, host, kXPlanePb);
+   LOG(INFO) << "Collecting XSpace to repository: " << out_path;
+ 
+-  return WriteBinaryProto(Env::Default(), out_path, xspace);
++  absl::string_view scheme;
++  absl::string_view host_part;
++  absl::string_view path_part;
++  io::ParseURI(out_path, &scheme, &host_part, &path_part);
++  if (scheme.empty()) {
++    std::string temp_path =
++        absl::StrCat(out_path, ".tmp.", Env::Default()->GetProcessId(), "_",
++                     Env::Default()->NowMicros());
++    absl::Cleanup cleanup_temp = [&temp_path] {
++      Env::Default()->DeleteFile(temp_path).IgnoreError();
++    };
++    ABSL_RETURN_IF_ERROR(WriteBinaryProto(Env::Default(), temp_path, xspace));
++    ABSL_RETURN_IF_ERROR(
++        Env::Default()->RenameFile(temp_path, out_path, /*overwrite=*/true));
++  } else {
++    ABSL_RETURN_IF_ERROR(WriteBinaryProto(Env::Default(), out_path, xspace));
++  }
++  return DeleteStaleXSpaceSibling(
++      HostXSpacePath(log_dir, host, kXPlaneRiegeli));
++}
++
++absl::Status SaveXSpace(const std::string& repository_root,
++                        const std::string& run, const std::string& host,
++                        const tensorflow::profiler::XSpace& xspace) {
++  return SaveXSpaceWithChunkThreshold(repository_root, run, host, xspace,
++                                      kMaxSingleXSpacePbBytes,
++                                      kDefaultMaxXSpaceChunkBytes);
+ }
+ 
+ absl::Status SaveXSpaceChunks(
+@@ -215,73 +343,13 @@ absl::Status SaveXSpaceChunks(
+   if (xspaces.empty()) {
+     return absl::OkStatus();
+   }
+-
+-  std::string log_dir = ProfilerJoinPath(repository_root, run);
+-  VLOG(1) << "Creating " << log_dir;
+-  ABSL_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(log_dir));
+-
+-  std::string file_name = absl::StrCat(host, ".xplane.riegeli");
+-  // Windows file names do not support colons.
+-  absl::StrReplaceAll({{":", "_"}}, &file_name);
+-  std::string out_path = ProfilerJoinPath(log_dir, file_name);
+-
+-  VLOG(1) << "Saving " << xspaces.size()
+-          << " XSpace chunks to Riegeli file: " << out_path;
+-
+-  riegeli::RecordWriterBase::Options record_options;
+-  ABSL_RETURN_IF_ERROR(record_options.FromString("brotli:6"));
+-  SetPadding(record_options);
+-
+-  absl::string_view scheme;
+-  absl::string_view host_part;
+-  absl::string_view path_part;
+-  io::ParseURI(out_path, &scheme, &host_part, &path_part);
+-  // An empty URI scheme indicates a local filesystem path.
+-  const bool is_local_path = scheme.empty();
+-
+-  std::string temp_path;
+-  if (is_local_path) {
+-    temp_path = absl::StrCat(out_path, ".tmp.", Env::Default()->GetProcessId(),
+-                             "_", Env::Default()->NowMicros());
+-  } else if (!Env::Default()->LocalTempFilename(&temp_path)) {
+-    return absl::InternalError(
+-        absl::StrCat("Failed to create local temp filename for: ", out_path));
+-  }
+-
+-  absl::Cleanup cleanup_temp_file = [&temp_path] {
+-    Env::Default()->DeleteFile(temp_path).IgnoreError();
+-  };
+-
+-  riegeli::RecordWriter writer(riegeli::FdWriter<>(temp_path), record_options);
+-  if (!writer.ok()) {
+-    return writer.status();
+-  }
+-  for (const tensorflow::profiler::XSpace& xspace : xspaces) {
+-    std::string plane_names = GetPlaneNames(xspace);
+-    VLOG(1) << "SaveXSpaceChunks "
+-            << ", size: " << xspace.ByteSizeLong() << " bytes"
+-            << (plane_names.empty()
+-                    ? ""
+-                    : absl::StrCat(" [Planes: ", plane_names, "]"));
+-    if (!writer.WriteRecord(xspace)) {
+-      break;
+-    }
+-  }
+-  if (!writer.Close()) {
+-    return writer.status();
+-  }
+-
+-  if (is_local_path) {
+-    ABSL_RETURN_IF_ERROR(
+-        Env::Default()->RenameFile(temp_path, out_path, /*overwrite=*/true));
+-  } else {
+-    absl::Status status = Env::Default()->CopyFile(temp_path, out_path);
+-    if (!status.ok()) {
+-      Env::Default()->DeleteFile(out_path).IgnoreError();
+-      return status;
+-    }
+-  }
+-  return absl::OkStatus();
++  return WriteXSpaceRiegeliStream(
++      repository_root, run, host,
++      [&](absl::FunctionRef<absl::Status(absl::string_view)> write_record)
++          -> absl::Status {
++        return StreamXSpaceChunksArchiveRecords(
++            xspaces, kDefaultMaxXSpaceChunkBytes, write_record);
++      });
+ }
+ 
+ }  // namespace profiler
+diff --git a/xla/tsl/profiler/rpc/client/save_profile.h b/xla/tsl/profiler/rpc/client/save_profile.h
+index 1c4c2f9b..03dcf71a 100644
+--- a/xla/tsl/profiler/rpc/client/save_profile.h
++++ b/xla/tsl/profiler/rpc/client/save_profile.h
+@@ -16,6 +16,7 @@ limitations under the License.
+ #ifndef XLA_TSL_PROFILER_RPC_CLIENT_SAVE_PROFILE_H_
+ #define XLA_TSL_PROFILER_RPC_CLIENT_SAVE_PROFILE_H_
+ 
++#include <cstddef>
+ #include <ostream>
+ #include <string>
+ #include <vector>
+@@ -57,11 +58,20 @@ absl::Status SaveXSpaceChunks(
+     absl::string_view host,
+     const std::vector<tensorflow::profiler::XSpace>& xspaces);
+ 
+-// Save XSpace to <repository_root>/<run>/<host>_<port>.<kXPlanePb>.
++// Save XSpace to <repository_root>/<run>/<host>.xplane.pb when its serialized
++// size fits safely below protobuf's 2 GiB limit, or automatically split it into
++// bounded chunks in <repository_root>/<run>/<host>.xplane.riegeli otherwise.
+ absl::Status SaveXSpace(const std::string& repository_root,
+                         const std::string& run, const std::string& host,
+                         const tensorflow::profiler::XSpace& xspace);
+ 
++// Same as SaveXSpace, using explicit single-pb threshold and per-chunk target
++// byte bounds (primarily for deterministic testing of the chunked path).
++absl::Status SaveXSpaceWithChunkThreshold(
++    const std::string& repository_root, const std::string& run,
++    const std::string& host, const tensorflow::profiler::XSpace& xspace,
++    size_t max_single_pb_bytes, size_t max_chunk_bytes);
++
+ }  // namespace profiler
+ }  // namespace tsl
+ 
+diff --git a/xla/tsl/profiler/rpc/client/save_profile_test.cc b/xla/tsl/profiler/rpc/client/save_profile_test.cc
+index 2b75a4f8..99a8ba89 100644
+--- a/xla/tsl/profiler/rpc/client/save_profile_test.cc
++++ b/xla/tsl/profiler/rpc/client/save_profile_test.cc
+@@ -33,6 +33,8 @@ limitations under the License.
+ #include "xla/tsl/platform/env.h"
+ #include "xla/tsl/platform/status_matchers.h"  // IWYU pragma: keep
+ #include "xla/tsl/platform/test.h"
++#include "xla/tsl/profiler/utils/xplane_utils.h"
++#include "xla/tsl/profiler/utils/xspace_io.h"
+ #include "xla/tsl/util/proto/parse_text_proto.h"
+ #include "xla/tsl/util/proto/proto_matchers.h"
+ 
+@@ -42,6 +44,13 @@ namespace {
+ 
+ using ::absl_testing::IsOk;
+ using ::tensorflow::profiler::XSpace;
++
++#ifndef ASSERT_OK
++#define ASSERT_OK(expr) ASSERT_THAT((expr), ::absl_testing::IsOk())
++#endif
++#ifndef EXPECT_OK
++#define EXPECT_OK(expr) EXPECT_THAT((expr), ::absl_testing::IsOk())
++#endif
+ using ::testing::ElementsAre;
+ using ::testing::Not;
+ using ::tsl::proto_testing::EqualsProto;
+@@ -180,6 +189,197 @@ TEST(SaveProfileTest, SaveXSpaceChunksFailurePropagation) {
+ 
+   EXPECT_THAT(SaveXSpaceChunks(invalid_dir, run, host, spaces), Not(IsOk()));
+ }
++
++TEST(SaveProfileTest, SaveXSpaceSwitchesToRiegeliPastThresholdAndRoundTrips) {
++  std::string temp_dir = testing::TmpDir();
++  std::string run = "test_run_auto_riegeli";
++  std::string host = "test_host_auto_riegeli";
++
++  XSpace space;
++  space.add_hostnames("host-gpu");
++  for (int d = 0; d < 4; ++d) {
++    auto* plane = space.add_planes();
++    plane->set_id(d);
++    plane->set_name("/device:GPU:" + std::to_string(d));
++    plane->mutable_unknown_fields()->AddVarint(77, 100 + d);
++    auto* line = plane->add_lines();
++    line->set_id(1);
++    line->set_name("Stream #1");
++    (*plane->mutable_event_metadata())[1].set_id(1);
++    (*plane->mutable_event_metadata())[1].set_name("matmul");
++    (*plane->mutable_event_metadata())[1].add_child_id(2);
++    (*plane->mutable_event_metadata())[2].set_id(2);
++    (*plane->mutable_event_metadata())[2].set_name("child_op");
++    (*plane->mutable_stat_metadata())[1].set_id(1);
++    (*plane->mutable_stat_metadata())[1].set_name("payload");
++    for (int e = 0; e < 20; ++e) {
++      auto* ev = line->add_events();
++      ev->set_metadata_id(1);
++      ev->set_offset_ps(e * 1000);
++      ev->set_duration_ps(500);
++      auto* st = ev->add_stats();
++      st->set_metadata_id(1);
++      st->set_str_value(std::string(200, 'x'));
++    }
++  }
++
++  // 1. Native whole-plane compatibility mode: each plane ~4.5 KB < 8 KB budget,
++  //    total ~18 KB > 1 KB single-pb threshold -> native XSpace Riegeli records.
++  ASSERT_OK(SaveXSpaceWithChunkThreshold(temp_dir, run, host, space,
++                                         /*max_single_pb_bytes=*/1024,
++                                         /*max_chunk_bytes=*/8192));
++  std::string riegeli_path =
++      io::JoinPath(temp_dir, run, "test_host_auto_riegeli.xplane.riegeli");
++  EXPECT_OK(Env::Default()->FileExists(riegeli_path));
++
++  int native_records = 0;
++  riegeli::RecordReader<riegeli::FdReader<>> reader{
++      riegeli::FdReader<>(riegeli_path)};
++  XSpace native_chunk;
++  while (reader.ReadRecord(native_chunk)) {
++    EXPECT_LE(native_chunk.ByteSizeLong(), 8192);
++    native_chunk.Clear();
++    ++native_records;
++  }
++  ASSERT_OK(reader.status());
++  EXPECT_TRUE(reader.Close());
++  EXPECT_GE(native_records, 2);
++
++  XSpace loaded_native;
++  ASSERT_OK(ReadXSpaceFile(riegeli_path, &loaded_native));
++  ASSERT_EQ(loaded_native.planes_size(), 4);
++  for (int d = 0; d < 4; ++d) {
++    const auto& p = loaded_native.planes(d);
++    EXPECT_EQ(p.name(), "/device:GPU:" + std::to_string(d));
++    EXPECT_EQ(p.event_metadata_size(), 2);
++    ASSERT_EQ(p.unknown_fields().field_count(), 1);
++    EXPECT_EQ(p.unknown_fields().field(0).varint(), 100 + d);
++    ASSERT_EQ(p.lines_size(), 1);
++    EXPECT_EQ(p.lines(0).events_size(), 20);
++  }
++
++  // 2. Unified fragment archival mode: oversized single event (3 large stats),
++  //    oversized event_metadata.metadata, duplicate same-named planes, child
++  //    metadata, and plane unknown fields under tight 512-byte record bound.
++  XSpace frag_space;
++  for (int dup = 0; dup < 2; ++dup) {
++    auto* plane = frag_space.add_planes();
++    plane->set_id(50 + dup);
++    plane->set_name("/custom/dup_plane");
++    plane->mutable_unknown_fields()->AddLengthDelimited(90, "plane-uf");
++    (*plane->mutable_stat_metadata())[1].set_id(1);
++    (*plane->mutable_stat_metadata())[1].set_name("blob");
++    auto& parent = (*plane->mutable_event_metadata())[10];
++    parent.set_id(10);
++    parent.set_name("fusion");
++    parent.set_metadata(std::string(1200, 'H'));
++    parent.add_child_id(11);
++    (*plane->mutable_event_metadata())[11].set_id(11);
++    (*plane->mutable_event_metadata())[11].set_name("leaf");
++    auto* line = plane->add_lines();
++    line->set_id(1);
++    line->set_name("Stream #1");
++    auto* ev = line->add_events();
++    ev->set_metadata_id(10);
++    for (int s = 0; s < 3; ++s) {
++      auto* st = ev->add_stats();
++      st->set_metadata_id(1);
++      st->set_bytes_value(std::string(900, static_cast<char>('A' + s)));
++    }
++  }
++  std::string frag_run = "test_run_fragment_riegeli";
++  ASSERT_OK(SaveXSpaceWithChunkThreshold(temp_dir, frag_run, host, frag_space,
++                                         /*max_single_pb_bytes=*/256,
++                                         /*max_chunk_bytes=*/512));
++  std::string frag_path =
++      io::JoinPath(temp_dir, frag_run, "test_host_auto_riegeli.xplane.riegeli");
++  {
++    riegeli::RecordReader<riegeli::FdReader<>> freader{
++        riegeli::FdReader<>(frag_path)};
++    std::string raw;
++    int count = 0;
++    while (freader.ReadRecord(raw)) {
++      EXPECT_LE(raw.size(), 512);
++      ++count;
++    }
++    ASSERT_OK(freader.status());
++    EXPECT_TRUE(freader.Close());
++    EXPECT_GT(count, 10);
++  }
++  XSpace loaded_frag;
++  ASSERT_OK(ReadXSpaceFile(frag_path, &loaded_frag));
++  ASSERT_EQ(loaded_frag.planes_size(), 2);
++  for (int dup = 0; dup < 2; ++dup) {
++    const auto& p = loaded_frag.planes(dup);
++    EXPECT_EQ(p.id(), 50 + dup);
++    EXPECT_EQ(p.name(), "/custom/dup_plane");
++    EXPECT_EQ(p.event_metadata_size(), 2);
++    EXPECT_EQ(p.event_metadata().at(10).metadata(), std::string(1200, 'H'));
++    EXPECT_EQ(p.event_metadata().at(10).child_id(0), 11);
++    ASSERT_EQ(p.unknown_fields().field_count(), 1);
++    EXPECT_EQ(p.unknown_fields().field(0).length_delimited(), "plane-uf");
++    ASSERT_EQ(p.lines_size(), 1);
++    ASSERT_EQ(p.lines(0).events_size(), 1);
++    ASSERT_EQ(p.lines(0).events(0).stats_size(), 3);
++    EXPECT_EQ(p.lines(0).events(0).stats(0).bytes_value(),
++              std::string(900, 'A'));
++    EXPECT_EQ(p.lines(0).events(0).stats(1).bytes_value(),
++              std::string(900, 'B'));
++    EXPECT_EQ(p.lines(0).events(0).stats(2).bytes_value(),
++              std::string(900, 'C'));
++  }
++}
++
++TEST(SaveProfileTest, SameHostRewriteCrossingThresholdDeletesStaleSibling) {
++  std::string temp_dir = testing::TmpDir();
++  std::string run = "test_run_threshold_rewrite";
++  std::string host = "worker:0";
++  std::string log_dir = io::JoinPath(temp_dir, run);
++  std::string pb_path = io::JoinPath(log_dir, "worker_0.xplane.pb");
++  std::string riegeli_path = io::JoinPath(log_dir, "worker_0.xplane.riegeli");
++
++  XSpace small_space;
++  small_space.add_planes()->set_name("/host:CPU");
++
++  XSpace large_space;
++  auto* p = large_space.add_planes();
++  p->set_name("/device:GPU:0");
++  (*p->mutable_stat_metadata())[1].set_id(1);
++  (*p->mutable_stat_metadata())[1].set_name("blob");
++  auto* st = p->add_stats();
++  st->set_metadata_id(1);
++  st->set_bytes_value(std::string(2048, 'Z'));
++
++  // 1. Small write -> .xplane.pb only.
++  ASSERT_OK(SaveXSpaceWithChunkThreshold(temp_dir, run, host, small_space,
++                                         /*max_single_pb_bytes=*/512,
++                                         /*max_chunk_bytes=*/1024));
++  EXPECT_OK(Env::Default()->FileExists(pb_path));
++  EXPECT_THAT(Env::Default()->FileExists(riegeli_path), Not(IsOk()));
++  auto files1 = FindXSpaceFilesUnderDir(log_dir);
++  ASSERT_OK(files1.status());
++  EXPECT_THAT(*files1, ElementsAre(pb_path));
++
++  // 2. Rewrite same host past threshold -> .xplane.riegeli only, .pb deleted.
++  ASSERT_OK(SaveXSpaceWithChunkThreshold(temp_dir, run, host, large_space,
++                                         /*max_single_pb_bytes=*/512,
++                                         /*max_chunk_bytes=*/1024));
++  EXPECT_OK(Env::Default()->FileExists(riegeli_path));
++  EXPECT_THAT(Env::Default()->FileExists(pb_path), Not(IsOk()));
++  auto files2 = FindXSpaceFilesUnderDir(log_dir);
++  ASSERT_OK(files2.status());
++  EXPECT_THAT(*files2, ElementsAre(riegeli_path));
++
++  // 3. Rewrite same host below threshold -> .xplane.pb only, .riegeli deleted.
++  ASSERT_OK(SaveXSpaceWithChunkThreshold(temp_dir, run, host, small_space,
++                                         /*max_single_pb_bytes=*/512,
++                                         /*max_chunk_bytes=*/1024));
++  EXPECT_OK(Env::Default()->FileExists(pb_path));
++  EXPECT_THAT(Env::Default()->FileExists(riegeli_path), Not(IsOk()));
++  auto files3 = FindXSpaceFilesUnderDir(log_dir);
++  ASSERT_OK(files3.status());
++  EXPECT_THAT(*files3, ElementsAre(pb_path));
++}
+ }  // namespace
+ }  // namespace profiler
+ }  // namespace tsl
+diff --git a/xla/tsl/profiler/utils/BUILD b/xla/tsl/profiler/utils/BUILD
+index 7adbba6a..7f7f9e4c 100644
+--- a/xla/tsl/profiler/utils/BUILD
++++ b/xla/tsl/profiler/utils/BUILD
+@@ -289,6 +289,64 @@ tsl_cc_test(
+     ],
+ )
+ 
++cc_library(
++    name = "xspace_chunker",
++    srcs = ["xspace_chunker.cc"],
++    hdrs = ["xspace_chunker.h"],
++    copts = tf_profiler_copts(),
++    visibility = internal_visibility([":friends"]),
++    deps = [
++        "//xla/tsl/util:sorted_range",
++        "@com_google_absl//absl/container:flat_hash_set",
++        "@com_google_absl//absl/functional:function_ref",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/strings",
++        "@com_google_absl//absl/types:span",
++        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
++    ],
++)
++
++cc_library(
++    name = "xspace_io",
++    srcs = ["xspace_io.cc"],
++    hdrs = ["xspace_io.h"],
++    copts = tf_profiler_copts(),
++    visibility = internal_visibility([":friends"]),
++    deps = [
++        ":file_system_utils",
++        ":xplane_utils",
++        ":xspace_chunker",
++        "//xla/tsl/platform:env",
++        "@com_google_absl//absl/container:flat_hash_map",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@riegeli//riegeli/bytes:fd_reader",
++        "@riegeli//riegeli/bytes:string_reader",
++        "@riegeli//riegeli/records:record_reader",
++        "@tsl//tsl/platform:path",
++        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
++    ],
++)
++
++tsl_cc_test(
++    name = "xspace_chunker_test",
++    srcs = ["xspace_chunker_test.cc"],
++    deps = [
++        ":tf_xplane_visitor",
++        ":xplane_builder",
++        ":xplane_utils",
++        ":xplane_visitor",
++        ":xspace_chunker",
++        "//xla/tsl/platform:test",
++        "@com_google_absl//absl/status",
++        "@com_google_googletest//:gtest_main",
++        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
++    ],
++)
++
+ cc_library(
+     name = "tf_xplane_visitor",
+     hdrs = ["tf_xplane_visitor.h"],
+diff --git a/xla/tsl/profiler/utils/xplane_utils.cc b/xla/tsl/profiler/utils/xplane_utils.cc
+index 0ea3d5ca..6e460d76 100644
+--- a/xla/tsl/profiler/utils/xplane_utils.cc
++++ b/xla/tsl/profiler/utils/xplane_utils.cc
+@@ -338,7 +338,10 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+   absl::flat_hash_map<EventMetadataKey, int64_t> to_by_key;
+   int64_t next_id = 1;
+   for (const auto& [id, metadata] : tsl::KeySortedRange(to_metadata)) {
+-    if (!metadata.name().empty()) {
++    // Only childless entries are deduplicated by key; entries with children can
++    // share name/display_name/metadata/stats while referencing distinct child
++    // subgraphs whose IDs are only known after remapping.
++    if (!metadata.name().empty() && metadata.child_id().empty()) {
+       to_by_key.try_emplace(
+           EventMetadataKey{metadata.name(), metadata.display_name(),
+                            metadata.metadata(), &metadata.stats()},
+@@ -352,8 +355,9 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+     for (XStat& stat : *from_meta.mutable_stats()) {
+       RemapStat(&stat, stat_map);
+     }
+-    const bool named = !from_meta.name().empty();
+-    if (named) {
++    const bool dedup_eligible =
++        !from_meta.name().empty() && from_meta.child_id().empty();
++    if (dedup_eligible) {
+       if (auto it = to_by_key.find(
+               EventMetadataKey{from_meta.name(), from_meta.display_name(),
+                                from_meta.metadata(), &from_meta.stats()});
+@@ -365,7 +369,7 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+     XEventMetadata& metadata = to_metadata[next_id];
+     metadata = std::move(from_meta);
+     metadata.set_id(next_id);
+-    if (named) {
++    if (dedup_eligible) {
+       to_by_key.try_emplace(
+           EventMetadataKey{metadata.name(), metadata.display_name(),
+                            metadata.metadata(), &metadata.stats()},
+diff --git a/xla/tsl/profiler/utils/xplane_utils_test.cc b/xla/tsl/profiler/utils/xplane_utils_test.cc
+index d541a657..99fc8667 100644
+--- a/xla/tsl/profiler/utils/xplane_utils_test.cc
++++ b/xla/tsl/profiler/utils/xplane_utils_test.cc
+@@ -1725,6 +1725,48 @@ TEST(XplaneUtilsTest, RemoveNonExistentLine) {
+   EXPECT_EQ(&plane.lines(1), line2);
+ }
+ 
++TEST(XplaneUtilsTest, MergeXSpacePreservesDistinctChildrenOnSameNameMetadata) {
++  auto to = std::make_unique<XSpace>();
++  {
++    XPlaneBuilder p(to->add_planes());
++    p.SetName("gpu0");
++    XEventMetadata* child_a = p.GetOrCreateEventMetadata("child_a");
++    XEventMetadata* parent_a = p.GetOrCreateEventMetadata(100);
++    parent_a->set_name("fusion");
++    parent_a->add_child_id(child_a->id());
++    p.GetOrCreateLine(1).AddEvent(*parent_a);
++  }
++  auto from = std::make_unique<XSpace>();
++  {
++    XPlaneBuilder p(from->add_planes());
++    p.SetName("gpu0");
++    XEventMetadata* child_b = p.GetOrCreateEventMetadata("child_b");
++    XEventMetadata* parent_b = p.GetOrCreateEventMetadata(100);
++    parent_b->set_name("fusion");
++    parent_b->add_child_id(child_b->id());
++    p.GetOrCreateLine(1).AddEvent(*parent_b);
++  }
++
++  MergeXSpace(std::move(from), to.get());
++
++  ASSERT_EQ(to->planes_size(), 1);
++  ASSERT_EQ(to->planes(0).lines_size(), 1);
++  ASSERT_EQ(to->planes(0).lines(0).events_size(), 2);
++  XPlaneVisitor visitor = CreateTfXPlaneVisitor(&to->planes(0));
++  std::vector<std::vector<std::string>> observed_children;
++  for (int i = 0; i < 2; ++i) {
++    XEventVisitor ev(&visitor, &to->planes(0).lines(0),
++                     &to->planes(0).lines(0).events(i));
++    std::vector<std::string> kids;
++    ev.Metadata().ForEachChild([&](const XEventMetadataVisitor& kid) {
++      kids.push_back(std::string(kid.Name()));
++    });
++    observed_children.push_back(std::move(kids));
++  }
++  EXPECT_EQ(observed_children,
++            (std::vector<std::vector<std::string>>{{"child_a"}, {"child_b"}}));
++}
++
+ }  // namespace
+ 
+ }  // namespace profiler
+diff --git a/xla/tsl/profiler/utils/xspace_chunker.cc b/xla/tsl/profiler/utils/xspace_chunker.cc
+new file mode 100644
+index 00000000..3367dbea
+--- /dev/null
++++ b/xla/tsl/profiler/utils/xspace_chunker.cc
+@@ -0,0 +1,1506 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/container/flat_hash_set.h"
++#include "absl/functional/function_ref.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "absl/types/span.h"
++#include "tsl/profiler/protobuf/xplane.pb.h"
++#include "xla/tsl/util/sorted_range.h"
++
++namespace tsl {
++namespace profiler {
++namespace {
++
++using tensorflow::profiler::XEvent;
++using tensorflow::profiler::XEventMetadata;
++using tensorflow::profiler::XLine;
++using tensorflow::profiler::XPlane;
++using tensorflow::profiler::XSpace;
++using tensorflow::profiler::XStat;
++using tensorflow::profiler::XStatMetadata;
++
++// Safe upper bound for a single serialized protobuf message (leaves headroom
++// below INT_MAX for outer tags/length prefixes).
++constexpr size_t kMaxProtobufMessageBytes =
++    static_cast<size_t>(std::numeric_limits<int>::max()) - (16ULL * 1024 * 1024);
++
++// Multi-plane greedy packing target for native XSpace Riegeli chunks; a single
++// whole plane larger than this target still emits natively up to `budget`.
++constexpr size_t kNativeMultiPlanePackTargetBytes = 256ULL * 1024 * 1024;
++
++// Strict upper bounds on protobuf wire framing overhead per entry:
++// - repeated message/string (field 1..15): 1B tag + <=5B length varint = 6B (<8)
++// - map<int64, Message>: 1B tag + <=5B len + 1B key tag + <=10B key + 1B val tag
++//   + <=5B val len = 23B (<24)
++constexpr size_t kRepeatedEntryOverhead = 8;
++constexpr size_t kMapEntryOverhead = 24;
++constexpr size_t kVarintEntryOverhead = 11;
++
++constexpr char kFragmentMagic[4] = {'\0', 'X', 'S', 'F'};
++
++enum FrameTag : uint8_t {
++  kFrameSpaceMeta = 1,
++  kFrameBeginPlane = 2,
++  kFramePlaneStatMeta = 3,
++  kFramePlaneEventMeta = 4,
++  kFramePlaneStats = 5,
++  kFrameBeginLine = 6,
++  kFrameLineEvents = 7,
++  kFrameBlobStart = 8,
++  kFrameBlobChunk = 9,
++  kFrameBlobEnd = 10,
++  kFrameEndOfStream = 11,
++  kFrameCurrentEventStats = 12,
++};
++
++enum BlobTarget : uint8_t {
++  kBlobPlaneStat = 0,
++  kBlobEventMetaStat = 1,
++  kBlobCurrentEventStat = 2,
++  kBlobSpaceUnknownFields = 3,
++  kBlobSpaceError = 4,
++  kBlobSpaceWarning = 5,
++  kBlobSpaceHostname = 6,
++  kBlobPlaneName = 7,
++  kBlobPlaneUnknownFields = 8,
++  kBlobStatMetaName = 9,
++  kBlobStatMetaDescription = 10,
++  kBlobStatMetaUnknownFields = 11,
++  kBlobEventMetaName = 12,
++  kBlobEventMetaDisplayName = 13,
++  kBlobEventMetaMetadata = 14,
++  kBlobEventMetaUnknownFields = 15,
++  kBlobLineName = 16,
++  kBlobLineDisplayName = 17,
++  kBlobLineUnknownFields = 18,
++  kBlobCurrentEventUnknownFields = 19,
++  kBlobLastStatUnknownFields = 20,
++};
++
++enum BlobValueKind : uint8_t {
++  kBlobKindStr = 0,
++  kBlobKindBytes = 1,
++};
++
++void AppendUint32LE(std::vector<uint8_t>* buf, uint32_t v) {
++  for (int i = 0; i < 4; ++i) {
++    buf->push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
++  }
++}
++
++void AppendUint64LE(std::vector<uint8_t>* buf, uint64_t v) {
++  for (int i = 0; i < 8; ++i) {
++    buf->push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
++  }
++}
++
++bool ReadUint32LE(const uint8_t* data, size_t size, size_t* off, uint32_t* v) {
++  if (*off + 4 > size) return false;
++  uint32_t out = 0;
++  for (int i = 0; i < 4; ++i) {
++    out |= static_cast<uint32_t>(data[*off + i]) << (i * 8);
++  }
++  *off += 4;
++  *v = out;
++  return true;
++}
++
++bool ReadUint64LE(const uint8_t* data, size_t size, size_t* off, uint64_t* v) {
++  if (*off + 8 > size) return false;
++  uint64_t out = 0;
++  for (int i = 0; i < 8; ++i) {
++    out |= static_cast<uint64_t>(data[*off + i]) << (i * 8);
++  }
++  *off += 8;
++  *v = out;
++  return true;
++}
++
++template <typename MsgT>
++absl::Status SerializeUnknownFields(const MsgT& msg, std::string* out) {
++  out->clear();
++  if (msg.unknown_fields().empty()) {
++    return absl::OkStatus();
++  }
++  MsgT only_unknown;
++  only_unknown.mutable_unknown_fields()->MergeFrom(msg.unknown_fields());
++  if (!only_unknown.SerializeToString(out)) {
++    return absl::InternalError(
++        "Failed to serialize protobuf unknown fields in XSpace stream.");
++  }
++  return absl::OkStatus();
++}
++
++template <typename MsgT>
++absl::Status MergeUnknownFields(absl::string_view bytes, MsgT* dst) {
++  if (bytes.empty()) {
++    return absl::OkStatus();
++  }
++  if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
++    return absl::ResourceExhaustedError(
++        "Protobuf unknown fields payload exceeds 2 GiB single-message limit.");
++  }
++  MsgT tmp;
++  if (!tmp.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
++    return absl::InternalError(
++        "Failed to parse protobuf unknown fields in XSpace stream.");
++  }
++  dst->mutable_unknown_fields()->MergeFrom(tmp.unknown_fields());
++  return absl::OkStatus();
++}
++
++// Single common emission point enforcing the advertised ABI frame size bound.
++absl::Status EmitFrameChecked(
++    const uint8_t* data, size_t size, size_t max_frame_bytes,
++    absl::FunctionRef<absl::Status(const uint8_t*, size_t)> emit_frame) {
++  if (size == 0 || size > max_frame_bytes) {
++    return absl::ResourceExhaustedError(absl::StrCat(
++        "XSpace stream frame (", size, " bytes) exceeds max frame bound (",
++        max_frame_bytes, " bytes)."));
++  }
++  return emit_frame(data, size);
++}
++
++template <typename ProtoT>
++absl::Status EmitProtoFrame(
++    FrameTag tag, const ProtoT& proto, size_t max_frame_bytes,
++    std::vector<uint8_t>* buf,
++    absl::FunctionRef<absl::Status(const uint8_t*, size_t)> emit_frame) {
++  const size_t sz = proto.ByteSizeLong();
++  if (sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
++      1 + sz > max_frame_bytes) {
++    return absl::ResourceExhaustedError(absl::StrCat(
++        "Streaming frame (tag=", static_cast<int>(tag), ", ", 1 + sz,
++        " bytes) exceeds max frame bound (", max_frame_bytes, " bytes)."));
++  }
++  buf->resize(1 + sz);
++  (*buf)[0] = static_cast<uint8_t>(tag);
++  if (sz > 0 && !proto.SerializeToArray(buf->data() + 1, static_cast<int>(sz))) {
++    return absl::InternalError(absl::StrCat(
++        "Failed to serialize streaming frame (tag=", static_cast<int>(tag),
++        ", ", sz, " bytes)."));
++  }
++  return EmitFrameChecked(buf->data(), buf->size(), max_frame_bytes, emit_frame);
++}
++
++absl::Status StreamBlob(
++    BlobTarget target_kind, int64_t target_id, int64_t metadata_id,
++    BlobValueKind value_kind, absl::string_view payload, size_t max_frame_bytes,
++    std::vector<uint8_t>* buf,
++    absl::FunctionRef<absl::Status(const uint8_t*, size_t)> emit_frame) {
++  buf->clear();
++  buf->push_back(static_cast<uint8_t>(kFrameBlobStart));
++  buf->push_back(static_cast<uint8_t>(target_kind));
++  AppendUint64LE(buf, static_cast<uint64_t>(target_id));
++  AppendUint64LE(buf, static_cast<uint64_t>(metadata_id));
++  buf->push_back(static_cast<uint8_t>(value_kind));
++  AppendUint64LE(buf, static_cast<uint64_t>(payload.size()));
++  ABSL_RETURN_IF_ERROR(
++      EmitFrameChecked(buf->data(), buf->size(), max_frame_bytes, emit_frame));
++
++  const size_t chunk_cap = max_frame_bytes - 1;
++  size_t pos = 0;
++  while (pos < payload.size()) {
++    const size_t take = std::min(chunk_cap, payload.size() - pos);
++    buf->resize(1 + take);
++    (*buf)[0] = static_cast<uint8_t>(kFrameBlobChunk);
++    std::memcpy(buf->data() + 1, payload.data() + pos, take);
++    ABSL_RETURN_IF_ERROR(EmitFrameChecked(buf->data(), buf->size(),
++                                          max_frame_bytes, emit_frame));
++    pos += take;
++  }
++
++  buf->resize(1);
++  (*buf)[0] = static_cast<uint8_t>(kFrameBlobEnd);
++  return EmitFrameChecked(buf->data(), buf->size(), max_frame_bytes, emit_frame);
++}
++
++template <typename MsgT>
++absl::Status StreamUnknownFieldsBlob(
++    BlobTarget target_kind, int64_t target_id, const MsgT& msg,
++    size_t max_frame_bytes, std::vector<uint8_t>* buf,
++    absl::FunctionRef<absl::Status(const uint8_t*, size_t)> emit_frame) {
++  if (msg.unknown_fields().empty()) {
++    return absl::OkStatus();
++  }
++  std::string serialized;
++  ABSL_RETURN_IF_ERROR(SerializeUnknownFields(msg, &serialized));
++  return StreamBlob(target_kind, target_id, 0, kBlobKindBytes, serialized,
++                    max_frame_bytes, buf, emit_frame);
++}
++
++XStat CopyStatWithoutUnknownFields(const XStat& stat) {
++  XStat clean;
++  clean.set_metadata_id(stat.metadata_id());
++  switch (stat.value_case()) {
++    case XStat::kDoubleValue:
++      clean.set_double_value(stat.double_value());
++      break;
++    case XStat::kUint64Value:
++      clean.set_uint64_value(stat.uint64_value());
++      break;
++    case XStat::kInt64Value:
++      clean.set_int64_value(stat.int64_value());
++      break;
++    case XStat::kStrValue:
++      clean.set_str_value(stat.str_value());
++      break;
++    case XStat::kBytesValue:
++      clean.set_bytes_value(stat.bytes_value());
++      break;
++    case XStat::kRefValue:
++      clean.set_ref_value(stat.ref_value());
++      break;
++    case XStat::VALUE_NOT_SET:
++      break;
++  }
++  return clean;
++}
++
++absl::Status EmitOversizedStat(
++    BlobTarget stat_blob_target, int64_t target_id, const XStat& stat,
++    size_t max_frame_bytes, std::vector<uint8_t>* buf,
++    absl::FunctionRef<absl::Status(const uint8_t*, size_t)> emit_frame,
++    absl::FunctionRef<absl::Status(const XStat&)> emit_clean_scalar_stat) {
++  if (stat.value_case() == XStat::kStrValue ||
++      stat.value_case() == XStat::kBytesValue) {
++    const bool is_bytes = stat.value_case() == XStat::kBytesValue;
++    const std::string& payload =
++        is_bytes ? stat.bytes_value() : stat.str_value();
++    ABSL_RETURN_IF_ERROR(StreamBlob(
++        stat_blob_target, target_id, stat.metadata_id(),
++        is_bytes ? kBlobKindBytes : kBlobKindStr, payload, max_frame_bytes, buf,
++        emit_frame));
++  } else {
++    // Scalar stat whose unknown_fields caused it to exceed the frame bound.
++    ABSL_RETURN_IF_ERROR(
++        emit_clean_scalar_stat(CopyStatWithoutUnknownFields(stat)));
++  }
++  return StreamUnknownFieldsBlob(kBlobLastStatUnknownFields, 0, stat,
++                                 max_frame_bytes, buf, emit_frame);
++}
++
++absl::Status StreamXSpacesFrames(
++    absl::Span<const XSpace> spaces, size_t max_frame_bytes,
++    absl::FunctionRef<absl::Status(const uint8_t* data, size_t size)>
++        emit_frame) {
++  if (max_frame_bytes > 0 && max_frame_bytes < kMinXSpaceStreamFrameBytes) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "max_frame_bytes (", max_frame_bytes, ") must be 0 or at least ",
++        kMinXSpaceStreamFrameBytes, " bytes."));
++  }
++  const size_t budget =
++      max_frame_bytes == 0
++          ? kDefaultMaxXSpaceStreamFrameBytes
++          : std::min(max_frame_bytes, kMaxProtobufMessageBytes);
++  const size_t payload_budget = budget - 1;
++  std::vector<uint8_t> buf;
++
++  for (const XSpace& space : spaces) {
++    // 1. Top-level space metadata (errors, warnings, hostnames, unknown_fields).
++    {
++      XSpace meta_chunk;
++      size_t meta_bytes = 0;
++      auto flush_meta = [&]() -> absl::Status {
++        if (meta_chunk.errors().empty() && meta_chunk.warnings().empty() &&
++            meta_chunk.hostnames().empty() &&
++            meta_chunk.unknown_fields().empty()) {
++          return absl::OkStatus();
++        }
++        ABSL_RETURN_IF_ERROR(
++            EmitProtoFrame(kFrameSpaceMeta, meta_chunk, budget, &buf,
++                           emit_frame));
++        meta_chunk.Clear();
++        meta_bytes = 0;
++        return absl::OkStatus();
++      };
++
++      if (!space.unknown_fields().empty()) {
++        std::string uf;
++        ABSL_RETURN_IF_ERROR(SerializeUnknownFields(space, &uf));
++        if (uf.size() <= payload_budget) {
++          meta_chunk.mutable_unknown_fields()->MergeFrom(space.unknown_fields());
++          meta_bytes = meta_chunk.ByteSizeLong();
++        } else {
++          ABSL_RETURN_IF_ERROR(StreamBlob(kBlobSpaceUnknownFields, 0, 0,
++                                          kBlobKindBytes, uf, budget, &buf,
++                                          emit_frame));
++        }
++      }
++
++      auto emit_space_string = [&](BlobTarget blob_target,
++                                   const std::string& s,
++                                   auto add_fn) -> absl::Status {
++        const size_t entry_sz = s.size() + kRepeatedEntryOverhead;
++        if (entry_sz <= payload_budget) {
++          if (meta_bytes > 0 && meta_bytes + entry_sz > payload_budget) {
++            ABSL_RETURN_IF_ERROR(flush_meta());
++          }
++          add_fn(&meta_chunk, s);
++          meta_bytes += entry_sz;
++          if (meta_bytes >= payload_budget) {
++            ABSL_RETURN_IF_ERROR(flush_meta());
++          }
++          return absl::OkStatus();
++        }
++        ABSL_RETURN_IF_ERROR(flush_meta());
++        return StreamBlob(blob_target, 0, 0, kBlobKindStr, s, budget, &buf,
++                          emit_frame);
++      };
++
++      for (const std::string& e : space.errors()) {
++        ABSL_RETURN_IF_ERROR(emit_space_string(
++            kBlobSpaceError, e,
++            [](XSpace* m, const std::string& v) { m->add_errors(v); }));
++      }
++      for (const std::string& w : space.warnings()) {
++        ABSL_RETURN_IF_ERROR(emit_space_string(
++            kBlobSpaceWarning, w,
++            [](XSpace* m, const std::string& v) { m->add_warnings(v); }));
++      }
++      for (const std::string& h : space.hostnames()) {
++        ABSL_RETURN_IF_ERROR(emit_space_string(
++            kBlobSpaceHostname, h,
++            [](XSpace* m, const std::string& v) { m->add_hostnames(v); }));
++      }
++      ABSL_RETURN_IF_ERROR(flush_meta());
++    }
++
++    // 2. Each plane in exact original order.
++    for (const XPlane& plane : space.planes()) {
++      // 2a. Plane header (id, name, unknown_fields).
++      {
++        XPlane hdr;
++        hdr.set_id(plane.id());
++        hdr.set_name(plane.name());
++        if (!plane.unknown_fields().empty()) {
++          hdr.mutable_unknown_fields()->MergeFrom(plane.unknown_fields());
++        }
++        if (hdr.ByteSizeLong() <= payload_budget) {
++          ABSL_RETURN_IF_ERROR(
++              EmitProtoFrame(kFrameBeginPlane, hdr, budget, &buf, emit_frame));
++        } else {
++          XPlane shell;
++          shell.set_id(plane.id());
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFrameBeginPlane, shell, budget,
++                                              &buf, emit_frame));
++          if (!plane.name().empty()) {
++            ABSL_RETURN_IF_ERROR(StreamBlob(kBlobPlaneName, 0, 0, kBlobKindStr,
++                                            plane.name(), budget, &buf,
++                                            emit_frame));
++          }
++          ABSL_RETURN_IF_ERROR(StreamUnknownFieldsBlob(
++              kBlobPlaneUnknownFields, 0, plane, budget, &buf, emit_frame));
++        }
++      }
++
++      // 2b. stat_metadata entries by exact original ID.
++      {
++        XPlane batch;
++        size_t batch_bytes = 0;
++        auto flush_stat_meta = [&]() -> absl::Status {
++          if (batch.stat_metadata().empty()) return absl::OkStatus();
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneStatMeta, batch,
++                                              budget, &buf, emit_frame));
++          batch.Clear();
++          batch_bytes = 0;
++          return absl::OkStatus();
++        };
++        for (const auto& [id, meta] :
++             tsl::KeySortedRange(plane.stat_metadata())) {
++          const size_t entry_bytes = meta.ByteSizeLong() + kMapEntryOverhead;
++          if (entry_bytes <= payload_budget) {
++            if (!batch.stat_metadata().empty() &&
++                batch_bytes + entry_bytes > payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_stat_meta());
++            }
++            (*batch.mutable_stat_metadata())[id] = meta;
++            batch_bytes += entry_bytes;
++            if (batch_bytes >= payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_stat_meta());
++            }
++          } else {
++            ABSL_RETURN_IF_ERROR(flush_stat_meta());
++            XPlane shell_wrap;
++            (*shell_wrap.mutable_stat_metadata())[id].set_id(meta.id());
++            ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneStatMeta, shell_wrap,
++                                                budget, &buf, emit_frame));
++            if (!meta.name().empty()) {
++              ABSL_RETURN_IF_ERROR(StreamBlob(kBlobStatMetaName, id, 0,
++                                              kBlobKindStr, meta.name(), budget,
++                                              &buf, emit_frame));
++            }
++            if (!meta.description().empty()) {
++              ABSL_RETURN_IF_ERROR(StreamBlob(kBlobStatMetaDescription, id, 0,
++                                              kBlobKindStr, meta.description(),
++                                              budget, &buf, emit_frame));
++            }
++            ABSL_RETURN_IF_ERROR(StreamUnknownFieldsBlob(
++                kBlobStatMetaUnknownFields, id, meta, budget, &buf,
++                emit_frame));
++          }
++        }
++        ABSL_RETURN_IF_ERROR(flush_stat_meta());
++      }
++
++      // 2c. event_metadata entries by exact original ID (chunking oversized
++      // fields, child_id lists, metadata bytes, unknown_fields, and stats).
++      {
++        XPlane batch;
++        size_t batch_bytes = 0;
++        auto flush_event_meta = [&]() -> absl::Status {
++          if (batch.event_metadata().empty()) return absl::OkStatus();
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneEventMeta, batch,
++                                              budget, &buf, emit_frame));
++          batch.Clear();
++          batch_bytes = 0;
++          return absl::OkStatus();
++        };
++        for (const auto& [id, meta] :
++             tsl::KeySortedRange(plane.event_metadata())) {
++          const size_t entry_bytes = meta.ByteSizeLong() + kMapEntryOverhead;
++          if (entry_bytes <= payload_budget) {
++            if (!batch.event_metadata().empty() &&
++                batch_bytes + entry_bytes > payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_event_meta());
++            }
++            (*batch.mutable_event_metadata())[id] = meta;
++            batch_bytes += entry_bytes;
++            if (batch_bytes >= payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_event_meta());
++            }
++            continue;
++          }
++
++          ABSL_RETURN_IF_ERROR(flush_event_meta());
++
++          // Build minimal bounded shell; stream any variable field that does
++          // not fit into the shell via StreamBlob.
++          XPlane shell_wrap;
++          XEventMetadata& shell = (*shell_wrap.mutable_event_metadata())[id];
++          shell.set_id(meta.id());
++
++          bool stream_name = false;
++          bool stream_display_name = false;
++          bool stream_metadata = false;
++          bool stream_unknown = false;
++
++          if (!meta.name().empty()) {
++            if (shell_wrap.ByteSizeLong() + meta.name().size() +
++                    kMapEntryOverhead <=
++                payload_budget) {
++              shell.set_name(meta.name());
++            } else {
++              stream_name = true;
++            }
++          }
++          if (!meta.display_name().empty()) {
++            if (shell_wrap.ByteSizeLong() + meta.display_name().size() +
++                    kMapEntryOverhead <=
++                payload_budget) {
++              shell.set_display_name(meta.display_name());
++            } else {
++              stream_display_name = true;
++            }
++          }
++          if (!meta.metadata().empty()) {
++            if (shell_wrap.ByteSizeLong() + meta.metadata().size() +
++                    kMapEntryOverhead <=
++                payload_budget) {
++              shell.set_metadata(meta.metadata());
++            } else {
++              stream_metadata = true;
++            }
++          }
++          std::string meta_uf;
++          if (!meta.unknown_fields().empty()) {
++            ABSL_RETURN_IF_ERROR(SerializeUnknownFields(meta, &meta_uf));
++            if (shell_wrap.ByteSizeLong() + meta_uf.size() +
++                    kMapEntryOverhead <=
++                payload_budget) {
++              shell.mutable_unknown_fields()->MergeFrom(meta.unknown_fields());
++            } else {
++              stream_unknown = true;
++            }
++          }
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneEventMeta, shell_wrap,
++                                              budget, &buf, emit_frame));
++
++          if (stream_name) {
++            ABSL_RETURN_IF_ERROR(StreamBlob(kBlobEventMetaName, id, 0,
++                                            kBlobKindStr, meta.name(), budget,
++                                            &buf, emit_frame));
++          }
++          if (stream_display_name) {
++            ABSL_RETURN_IF_ERROR(StreamBlob(kBlobEventMetaDisplayName, id, 0,
++                                            kBlobKindStr, meta.display_name(),
++                                            budget, &buf, emit_frame));
++          }
++          if (stream_metadata) {
++            ABSL_RETURN_IF_ERROR(StreamBlob(kBlobEventMetaMetadata, id, 0,
++                                            kBlobKindBytes, meta.metadata(),
++                                            budget, &buf, emit_frame));
++          }
++          if (stream_unknown) {
++            ABSL_RETURN_IF_ERROR(StreamBlob(kBlobEventMetaUnknownFields, id, 0,
++                                            kBlobKindBytes, meta_uf, budget,
++                                            &buf, emit_frame));
++          }
++
++          // Stream child_id entries in bounded continuation frames.
++          if (!meta.child_id().empty()) {
++            XPlane child_patch;
++            size_t patch_bytes = kMapEntryOverhead;
++            auto flush_children = [&]() -> absl::Status {
++              if (child_patch.event_metadata().empty()) return absl::OkStatus();
++              ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneEventMeta,
++                                                  child_patch, budget, &buf,
++                                                  emit_frame));
++              child_patch.Clear();
++              patch_bytes = kMapEntryOverhead;
++              return absl::OkStatus();
++            };
++            for (int64_t cid : meta.child_id()) {
++              if (!child_patch.event_metadata().empty() &&
++                  patch_bytes + kVarintEntryOverhead > payload_budget) {
++                ABSL_RETURN_IF_ERROR(flush_children());
++              }
++              (*child_patch.mutable_event_metadata())[id].add_child_id(cid);
++              patch_bytes += kVarintEntryOverhead;
++              if (patch_bytes >= payload_budget) {
++                ABSL_RETURN_IF_ERROR(flush_children());
++              }
++            }
++            ABSL_RETURN_IF_ERROR(flush_children());
++          }
++
++          // Stream event_metadata stats in exact original order.
++          if (!meta.stats().empty()) {
++            XPlane stat_patch;
++            size_t patch_bytes = kMapEntryOverhead;
++            auto flush_stat_patch = [&]() -> absl::Status {
++              if (stat_patch.event_metadata().empty()) return absl::OkStatus();
++              ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneEventMeta,
++                                                  stat_patch, budget, &buf,
++                                                  emit_frame));
++              stat_patch.Clear();
++              patch_bytes = kMapEntryOverhead;
++              return absl::OkStatus();
++            };
++            for (const XStat& stat : meta.stats()) {
++              const size_t st_sz = stat.ByteSizeLong() + kRepeatedEntryOverhead;
++              if (kMapEntryOverhead + st_sz <= payload_budget) {
++                if (!stat_patch.event_metadata().empty() &&
++                    patch_bytes + st_sz > payload_budget) {
++                  ABSL_RETURN_IF_ERROR(flush_stat_patch());
++                }
++                *(*stat_patch.mutable_event_metadata())[id].add_stats() = stat;
++                patch_bytes += st_sz;
++                if (patch_bytes >= payload_budget) {
++                  ABSL_RETURN_IF_ERROR(flush_stat_patch());
++                }
++              } else {
++                ABSL_RETURN_IF_ERROR(flush_stat_patch());
++                ABSL_RETURN_IF_ERROR(EmitOversizedStat(
++                    kBlobEventMetaStat, id, stat, budget, &buf, emit_frame,
++                    [&](const XStat& clean) -> absl::Status {
++                      XPlane one;
++                      *(*one.mutable_event_metadata())[id].add_stats() = clean;
++                      return EmitProtoFrame(kFramePlaneEventMeta, one, budget,
++                                            &buf, emit_frame);
++                    }));
++              }
++            }
++            ABSL_RETURN_IF_ERROR(flush_stat_patch());
++          }
++        }
++        ABSL_RETURN_IF_ERROR(flush_event_meta());
++      }
++
++      // 2d. Plane-level stats in exact original order.
++      {
++        XPlane batch;
++        size_t batch_bytes = 0;
++        auto flush_plane_stats = [&]() -> absl::Status {
++          if (batch.stats().empty()) return absl::OkStatus();
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFramePlaneStats, batch, budget,
++                                              &buf, emit_frame));
++          batch.Clear();
++          batch_bytes = 0;
++          return absl::OkStatus();
++        };
++        for (const XStat& stat : plane.stats()) {
++          const size_t st_sz = stat.ByteSizeLong() + kRepeatedEntryOverhead;
++          if (st_sz <= payload_budget) {
++            if (!batch.stats().empty() && batch_bytes + st_sz > payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_plane_stats());
++            }
++            *batch.add_stats() = stat;
++            batch_bytes += st_sz;
++            if (batch_bytes >= payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_plane_stats());
++            }
++          } else {
++            ABSL_RETURN_IF_ERROR(flush_plane_stats());
++            ABSL_RETURN_IF_ERROR(EmitOversizedStat(
++                kBlobPlaneStat, 0, stat, budget, &buf, emit_frame,
++                [&](const XStat& clean) -> absl::Status {
++                  XPlane one;
++                  *one.add_stats() = clean;
++                  return EmitProtoFrame(kFramePlaneStats, one, budget, &buf,
++                                        emit_frame);
++                }));
++          }
++        }
++        ABSL_RETURN_IF_ERROR(flush_plane_stats());
++      }
++
++      // 2e. Lines and events in exact original order.
++      for (const XLine& line : plane.lines()) {
++        {
++          XLine header;
++          header.set_id(line.id());
++          header.set_display_id(line.display_id());
++          header.set_name(line.name());
++          header.set_display_name(line.display_name());
++          header.set_timestamp_ns(line.timestamp_ns());
++          header.set_duration_ps(line.duration_ps());
++          if (!line.unknown_fields().empty()) {
++            header.mutable_unknown_fields()->MergeFrom(line.unknown_fields());
++          }
++          if (header.ByteSizeLong() <= payload_budget) {
++            ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFrameBeginLine, header, budget,
++                                                &buf, emit_frame));
++          } else {
++            XLine shell;
++            shell.set_id(line.id());
++            shell.set_display_id(line.display_id());
++            shell.set_timestamp_ns(line.timestamp_ns());
++            shell.set_duration_ps(line.duration_ps());
++            ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFrameBeginLine, shell, budget,
++                                                &buf, emit_frame));
++            if (!line.name().empty()) {
++              ABSL_RETURN_IF_ERROR(StreamBlob(kBlobLineName, 0, 0, kBlobKindStr,
++                                              line.name(), budget, &buf,
++                                              emit_frame));
++            }
++            if (!line.display_name().empty()) {
++              ABSL_RETURN_IF_ERROR(StreamBlob(kBlobLineDisplayName, 0, 0,
++                                              kBlobKindStr, line.display_name(),
++                                              budget, &buf, emit_frame));
++            }
++            ABSL_RETURN_IF_ERROR(StreamUnknownFieldsBlob(
++                kBlobLineUnknownFields, 0, line, budget, &buf, emit_frame));
++          }
++        }
++
++        XLine ev_batch;
++        size_t ev_bytes = 0;
++        auto flush_events = [&]() -> absl::Status {
++          if (ev_batch.events().empty()) return absl::OkStatus();
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFrameLineEvents, ev_batch,
++                                              budget, &buf, emit_frame));
++          ev_batch.Clear();
++          ev_bytes = 0;
++          return absl::OkStatus();
++        };
++
++        for (const XEvent& ev : line.events()) {
++          const size_t sz = ev.ByteSizeLong() + kRepeatedEntryOverhead;
++          if (sz <= payload_budget) {
++            if (!ev_batch.events().empty() && ev_bytes + sz > payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_events());
++            }
++            *ev_batch.add_events() = ev;
++            ev_bytes += sz;
++            if (ev_bytes >= payload_budget) {
++              ABSL_RETURN_IF_ERROR(flush_events());
++            }
++            continue;
++          }
++
++          ABSL_RETURN_IF_ERROR(flush_events());
++
++          XLine shell_wrap;
++          XEvent* shell = shell_wrap.add_events();
++          shell->set_metadata_id(ev.metadata_id());
++          if (ev.data_case() == XEvent::kOffsetPs) {
++            shell->set_offset_ps(ev.offset_ps());
++          } else if (ev.data_case() == XEvent::kNumOccurrences) {
++            shell->set_num_occurrences(ev.num_occurrences());
++          }
++          shell->set_duration_ps(ev.duration_ps());
++
++          bool stream_ev_uf = false;
++          std::string ev_uf;
++          if (!ev.unknown_fields().empty()) {
++            ABSL_RETURN_IF_ERROR(SerializeUnknownFields(ev, &ev_uf));
++            if (shell_wrap.ByteSizeLong() + ev_uf.size() + kMapEntryOverhead <=
++                payload_budget) {
++              shell->mutable_unknown_fields()->MergeFrom(ev.unknown_fields());
++            } else {
++              stream_ev_uf = true;
++            }
++          }
++          ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFrameLineEvents, shell_wrap,
++                                              budget, &buf, emit_frame));
++          if (stream_ev_uf) {
++            ABSL_RETURN_IF_ERROR(StreamBlob(kBlobCurrentEventUnknownFields, 0,
++                                            0, kBlobKindBytes, ev_uf, budget,
++                                            &buf, emit_frame));
++          }
++
++          XEvent stat_ev;
++          size_t stat_ev_bytes = 0;
++          auto flush_ev_stats = [&]() -> absl::Status {
++            if (stat_ev.stats().empty()) return absl::OkStatus();
++            ABSL_RETURN_IF_ERROR(EmitProtoFrame(kFrameCurrentEventStats,
++                                                stat_ev, budget, &buf,
++                                                emit_frame));
++            stat_ev.Clear();
++            stat_ev_bytes = 0;
++            return absl::OkStatus();
++          };
++          for (const XStat& stat : ev.stats()) {
++            const size_t st_sz = stat.ByteSizeLong() + kRepeatedEntryOverhead;
++            if (st_sz <= payload_budget) {
++              if (!stat_ev.stats().empty() &&
++                  stat_ev_bytes + st_sz > payload_budget) {
++                ABSL_RETURN_IF_ERROR(flush_ev_stats());
++              }
++              *stat_ev.add_stats() = stat;
++              stat_ev_bytes += st_sz;
++              if (stat_ev_bytes >= payload_budget) {
++                ABSL_RETURN_IF_ERROR(flush_ev_stats());
++              }
++            } else {
++              ABSL_RETURN_IF_ERROR(flush_ev_stats());
++              ABSL_RETURN_IF_ERROR(EmitOversizedStat(
++                  kBlobCurrentEventStat, 0, stat, budget, &buf, emit_frame,
++                  [&](const XStat& clean) -> absl::Status {
++                    XEvent one;
++                    *one.add_stats() = clean;
++                    return EmitProtoFrame(kFrameCurrentEventStats, one, budget,
++                                          &buf, emit_frame);
++                  }));
++            }
++          }
++          ABSL_RETURN_IF_ERROR(flush_ev_stats());
++        }
++        ABSL_RETURN_IF_ERROR(flush_events());
++      }
++    }
++  }
++
++  buf.resize(1);
++  buf[0] = static_cast<uint8_t>(kFrameEndOfStream);
++  return EmitFrameChecked(buf.data(), buf.size(), budget, emit_frame);
++}
++
++void CopySpaceMetadata(const XSpace& src, XSpace* dst) {
++  for (const std::string& err : src.errors()) {
++    dst->add_errors(err);
++  }
++  for (const std::string& warn : src.warnings()) {
++    dst->add_warnings(warn);
++  }
++  for (const std::string& host : src.hostnames()) {
++    dst->add_hostnames(host);
++  }
++  if (!src.unknown_fields().empty()) {
++    dst->mutable_unknown_fields()->MergeFrom(src.unknown_fields());
++  }
++}
++
++bool CanEmitNativeWholePlaneChunks(const XSpace& space, size_t budget) {
++  XSpace meta_only;
++  CopySpaceMetadata(space, &meta_only);
++  if (meta_only.ByteSizeLong() > budget) {
++    return false;
++  }
++  absl::flat_hash_set<absl::string_view> seen_names;
++  seen_names.reserve(space.planes_size());
++  for (const XPlane& plane : space.planes()) {
++    if (!seen_names.insert(plane.name()).second) {
++      return false;
++    }
++    const size_t plane_sz = plane.ByteSizeLong();
++    if (plane_sz > kMaxProtobufMessageBytes ||
++        plane_sz + kRepeatedEntryOverhead > budget) {
++      return false;
++    }
++  }
++  return true;
++}
++
++absl::Status SerializeNativeRecordChecked(
++    const XSpace& chunk, size_t budget, std::string* out,
++    absl::FunctionRef<absl::Status(absl::string_view)> emit_record) {
++  const size_t sz = chunk.ByteSizeLong();
++  if (sz > static_cast<size_t>(std::numeric_limits<int>::max()) ||
++      sz > budget) {
++    return absl::ResourceExhaustedError(absl::StrCat(
++        "Native XSpace record (", sz, " bytes) exceeds record bound (", budget,
++        " bytes)."));
++  }
++  out->clear();
++  if (!chunk.SerializeToString(out)) {
++    return absl::InternalError(absl::StrCat(
++        "Failed to serialize native XSpace record (", sz, " bytes)."));
++  }
++  return emit_record(*out);
++}
++
++absl::Status EmitNativeWholePlaneChunks(
++    const XSpace& space, size_t budget,
++    absl::FunctionRef<absl::Status(absl::string_view)> emit_record) {
++  std::string serialized;
++  const size_t total_sz = space.ByteSizeLong();
++  if (total_sz <= budget && total_sz <= kNativeMultiPlanePackTargetBytes) {
++    return SerializeNativeRecordChecked(space, budget, &serialized,
++                                        emit_record);
++  }
++
++  const size_t pack_target = std::min(budget, kNativeMultiPlanePackTargetBytes);
++  XSpace pending;
++  CopySpaceMetadata(space, &pending);
++  bool has_meta = !space.errors().empty() || !space.warnings().empty() ||
++                  !space.hostnames().empty() ||
++                  !space.unknown_fields().empty();
++  size_t pending_bytes = pending.ByteSizeLong();
++
++  auto flush_pending = [&]() -> absl::Status {
++    if (pending.planes_size() == 0 && !has_meta) {
++      return absl::OkStatus();
++    }
++    ABSL_RETURN_IF_ERROR(
++        SerializeNativeRecordChecked(pending, budget, &serialized, emit_record));
++    pending.Clear();
++    pending_bytes = 0;
++    has_meta = false;
++    return absl::OkStatus();
++  };
++
++  for (const XPlane& plane : space.planes()) {
++    const size_t plane_bytes = plane.ByteSizeLong() + kRepeatedEntryOverhead;
++    if ((pending.planes_size() > 0 || has_meta) &&
++        (pending_bytes + plane_bytes > budget ||
++         (pending.planes_size() > 0 &&
++          pending_bytes + plane_bytes > pack_target))) {
++      ABSL_RETURN_IF_ERROR(flush_pending());
++    }
++    *pending.add_planes() = plane;
++    pending_bytes += plane_bytes;
++    if (pending_bytes >= pack_target) {
++      ABSL_RETURN_IF_ERROR(flush_pending());
++    }
++  }
++  if (pending.planes_size() == 0 && !has_meta && space.planes_size() == 0) {
++    return SerializeNativeRecordChecked(pending, budget, &serialized,
++                                        emit_record);
++  }
++  return flush_pending();
++}
++
++absl::Status EmitEnvelopedFragmentStream(
++    absl::Span<const XSpace> spaces, size_t max_record_bytes,
++    absl::FunctionRef<absl::Status(absl::string_view)> emit_record) {
++  if (max_record_bytes <
++      kMinXSpaceStreamFrameBytes + kXSpaceFragmentEnvelopeBytes) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "max_record_bytes (", max_record_bytes, ") must be at least ",
++        kMinXSpaceStreamFrameBytes + kXSpaceFragmentEnvelopeBytes,
++        " bytes for fragment archive records."));
++  }
++  const size_t frame_budget = max_record_bytes - kXSpaceFragmentEnvelopeBytes;
++  std::string record;
++  return StreamXSpacesFrames(
++      spaces, frame_budget,
++      [&](const uint8_t* data, size_t size) -> absl::Status {
++        record.resize(kXSpaceFragmentEnvelopeBytes + size);
++        std::memcpy(record.data(), kFragmentMagic, 4);
++        const uint32_t ver = kXSpaceStreamFormatVersion;
++        for (int i = 0; i < 4; ++i) {
++          record[4 + i] = static_cast<char>((ver >> (i * 8)) & 0xFF);
++        }
++        std::memcpy(record.data() + kXSpaceFragmentEnvelopeBytes, data, size);
++        return emit_record(record);
++      });
++}
++
++}  // namespace
++
++bool IsXSpaceFragmentRecord(absl::string_view record) {
++  return record.size() >= kXSpaceFragmentEnvelopeBytes &&
++         std::memcmp(record.data(), kFragmentMagic, 4) == 0;
++}
++
++absl::Status ParseXSpaceFragmentRecord(absl::string_view record,
++                                       uint32_t* format_version,
++                                       const uint8_t** frame_data,
++                                       size_t* frame_size) {
++  if (!IsXSpaceFragmentRecord(record) ||
++      record.size() <= kXSpaceFragmentEnvelopeBytes) {
++    return absl::DataLossError("Malformed XSpace fragment archive record.");
++  }
++  size_t off = 4;
++  if (!ReadUint32LE(reinterpret_cast<const uint8_t*>(record.data()),
++                    record.size(), &off, format_version)) {
++    return absl::DataLossError("Truncated XSpace fragment archive header.");
++  }
++  *frame_data = reinterpret_cast<const uint8_t*>(record.data() +
++                                                 kXSpaceFragmentEnvelopeBytes);
++  *frame_size = record.size() - kXSpaceFragmentEnvelopeBytes;
++  return absl::OkStatus();
++}
++
++absl::Status StreamXSpaceFrames(
++    const XSpace& space, size_t max_frame_bytes,
++    absl::FunctionRef<absl::Status(const uint8_t* data, size_t size)>
++        emit_frame) {
++  return StreamXSpacesFrames(absl::MakeConstSpan(&space, 1), max_frame_bytes,
++                             emit_frame);
++}
++
++absl::Status StreamXSpaceArchiveRecords(
++    const XSpace& space, size_t max_record_bytes,
++    absl::FunctionRef<absl::Status(absl::string_view record)> emit_record) {
++  if (max_record_bytes > 0 &&
++      max_record_bytes <
++          kMinXSpaceStreamFrameBytes + kXSpaceFragmentEnvelopeBytes) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "max_record_bytes (", max_record_bytes, ") must be 0 or at least ",
++        kMinXSpaceStreamFrameBytes + kXSpaceFragmentEnvelopeBytes, " bytes."));
++  }
++  const size_t budget =
++      max_record_bytes == 0
++          ? kDefaultMaxXSpaceChunkBytes
++          : std::min(max_record_bytes, kMaxProtobufMessageBytes);
++  if (CanEmitNativeWholePlaneChunks(space, budget)) {
++    return EmitNativeWholePlaneChunks(space, budget, emit_record);
++  }
++  return EmitEnvelopedFragmentStream(absl::MakeConstSpan(&space, 1), budget,
++                                     emit_record);
++}
++
++absl::Status StreamXSpaceChunksArchiveRecords(
++    absl::Span<const XSpace> spaces, size_t max_record_bytes,
++    absl::FunctionRef<absl::Status(absl::string_view record)> emit_record) {
++  if (spaces.empty()) {
++    return absl::OkStatus();
++  }
++  if (max_record_bytes > 0 &&
++      max_record_bytes <
++          kMinXSpaceStreamFrameBytes + kXSpaceFragmentEnvelopeBytes) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "max_record_bytes (", max_record_bytes, ") must be 0 or at least ",
++        kMinXSpaceStreamFrameBytes + kXSpaceFragmentEnvelopeBytes, " bytes."));
++  }
++  const size_t budget =
++      max_record_bytes == 0
++          ? kDefaultMaxXSpaceChunkBytes
++          : std::min(max_record_bytes, kMaxProtobufMessageBytes);
++
++  bool all_fit_single = true;
++  for (const XSpace& s : spaces) {
++    if (s.ByteSizeLong() > budget) {
++      all_fit_single = false;
++      break;
++    }
++  }
++  if (all_fit_single) {
++    std::string serialized;
++    for (const XSpace& s : spaces) {
++      ABSL_RETURN_IF_ERROR(
++          SerializeNativeRecordChecked(s, budget, &serialized, emit_record));
++    }
++    return absl::OkStatus();
++  }
++
++  bool all_native = true;
++  for (const XSpace& s : spaces) {
++    if (!CanEmitNativeWholePlaneChunks(s, budget)) {
++      all_native = false;
++      break;
++    }
++  }
++  if (all_native) {
++    for (const XSpace& s : spaces) {
++      ABSL_RETURN_IF_ERROR(EmitNativeWholePlaneChunks(s, budget, emit_record));
++    }
++    return absl::OkStatus();
++  }
++
++  return EmitEnvelopedFragmentStream(spaces, budget, emit_record);
++}
++
++XSpaceStreamAssembler::XSpaceStreamAssembler(XSpace* out) : out_(out) {}
++
++absl::Status XSpaceStreamAssembler::FinalizeBlob() {
++  if (!has_pending_blob_) {
++    return absl::InternalError(
++        "Received XSpace blob end frame without matching start frame.");
++  }
++  if (pending_blob_.payload.size() != pending_blob_.expected_len) {
++    return absl::InternalError(absl::StrCat(
++        "Truncated XSpace blob: expected ", pending_blob_.expected_len,
++        " bytes, received ", pending_blob_.payload.size(), "."));
++  }
++  PendingBlob blob = std::move(pending_blob_);
++  pending_blob_ = PendingBlob{};
++  has_pending_blob_ = false;
++
++  auto attach_stat = [&](XStat* dst_stat) {
++    dst_stat->set_metadata_id(blob.metadata_id);
++    if (blob.value_kind == kBlobKindBytes) {
++      dst_stat->set_bytes_value(std::move(blob.payload));
++    } else {
++      dst_stat->set_str_value(std::move(blob.payload));
++    }
++    last_stat_ = dst_stat;
++  };
++
++  switch (blob.target_kind) {
++    case kBlobPlaneStat:
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received plane stat blob before plane header.");
++      }
++      attach_stat(current_plane_->add_stats());
++      return absl::OkStatus();
++    case kBlobEventMetaStat: {
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received event_metadata stat blob before plane header.");
++      }
++      auto it = current_plane_->mutable_event_metadata()->find(blob.target_id);
++      if (it == current_plane_->mutable_event_metadata()->end()) {
++        return absl::InternalError(absl::StrCat(
++            "Received stat blob for unknown event_metadata id ", blob.target_id,
++            "."));
++      }
++      attach_stat(it->second.add_stats());
++      return absl::OkStatus();
++    }
++    case kBlobCurrentEventStat:
++      if (current_line_ == nullptr || current_line_->events_size() == 0) {
++        return absl::InternalError(
++            "Received event stat blob without active event.");
++      }
++      attach_stat(
++          current_line_->mutable_events(current_line_->events_size() - 1)
++              ->add_stats());
++      return absl::OkStatus();
++    case kBlobLastStatUnknownFields:
++      if (last_stat_ == nullptr) {
++        return absl::InternalError(
++            "Received stat unknown_fields blob without active stat.");
++      }
++      return MergeUnknownFields(blob.payload, last_stat_);
++    case kBlobSpaceUnknownFields:
++      return MergeUnknownFields(blob.payload, out_);
++    case kBlobSpaceError:
++      *out_->add_errors() = std::move(blob.payload);
++      return absl::OkStatus();
++    case kBlobSpaceWarning:
++      *out_->add_warnings() = std::move(blob.payload);
++      return absl::OkStatus();
++    case kBlobSpaceHostname:
++      *out_->add_hostnames() = std::move(blob.payload);
++      return absl::OkStatus();
++    case kBlobPlaneName:
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received plane name blob before plane header.");
++      }
++      current_plane_->set_name(std::move(blob.payload));
++      return absl::OkStatus();
++    case kBlobPlaneUnknownFields:
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received plane unknown_fields blob before plane header.");
++      }
++      return MergeUnknownFields(blob.payload, current_plane_);
++    case kBlobStatMetaName:
++    case kBlobStatMetaDescription:
++    case kBlobStatMetaUnknownFields: {
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received stat_metadata blob before plane header.");
++      }
++      auto it = current_plane_->mutable_stat_metadata()->find(blob.target_id);
++      if (it == current_plane_->mutable_stat_metadata()->end()) {
++        return absl::InternalError(absl::StrCat(
++            "Received blob for unknown stat_metadata id ", blob.target_id, "."));
++      }
++      if (blob.target_kind == kBlobStatMetaName) {
++        it->second.set_name(std::move(blob.payload));
++        return absl::OkStatus();
++      }
++      if (blob.target_kind == kBlobStatMetaDescription) {
++        it->second.set_description(std::move(blob.payload));
++        return absl::OkStatus();
++      }
++      return MergeUnknownFields(blob.payload, &it->second);
++    }
++    case kBlobEventMetaName:
++    case kBlobEventMetaDisplayName:
++    case kBlobEventMetaMetadata:
++    case kBlobEventMetaUnknownFields: {
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received event_metadata blob before plane header.");
++      }
++      auto it = current_plane_->mutable_event_metadata()->find(blob.target_id);
++      if (it == current_plane_->mutable_event_metadata()->end()) {
++        return absl::InternalError(absl::StrCat(
++            "Received blob for unknown event_metadata id ", blob.target_id,
++            "."));
++      }
++      if (blob.target_kind == kBlobEventMetaName) {
++        it->second.set_name(std::move(blob.payload));
++        return absl::OkStatus();
++      }
++      if (blob.target_kind == kBlobEventMetaDisplayName) {
++        it->second.set_display_name(std::move(blob.payload));
++        return absl::OkStatus();
++      }
++      if (blob.target_kind == kBlobEventMetaMetadata) {
++        it->second.set_metadata(std::move(blob.payload));
++        return absl::OkStatus();
++      }
++      return MergeUnknownFields(blob.payload, &it->second);
++    }
++    case kBlobLineName:
++      if (current_line_ == nullptr) {
++        return absl::InternalError(
++            "Received line name blob before line header.");
++      }
++      current_line_->set_name(std::move(blob.payload));
++      return absl::OkStatus();
++    case kBlobLineDisplayName:
++      if (current_line_ == nullptr) {
++        return absl::InternalError(
++            "Received line display_name blob before line header.");
++      }
++      current_line_->set_display_name(std::move(blob.payload));
++      return absl::OkStatus();
++    case kBlobLineUnknownFields:
++      if (current_line_ == nullptr) {
++        return absl::InternalError(
++            "Received line unknown_fields blob before line header.");
++      }
++      return MergeUnknownFields(blob.payload, current_line_);
++    case kBlobCurrentEventUnknownFields:
++      if (current_line_ == nullptr || current_line_->events_size() == 0) {
++        return absl::InternalError(
++            "Received event unknown_fields blob without active event.");
++      }
++      return MergeUnknownFields(
++          blob.payload,
++          current_line_->mutable_events(current_line_->events_size() - 1));
++    default:
++      return absl::InternalError("Invalid XSpace blob target kind.");
++  }
++}
++
++absl::Status XSpaceStreamAssembler::ConsumeFrame(uint32_t format_version,
++                                                 const uint8_t* data,
++                                                 size_t size) {
++  if (format_version != kXSpaceStreamFormatVersion) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "Unsupported XSpace stream format version ", format_version,
++        " (expected ", kXSpaceStreamFormatVersion, ")."));
++  }
++  if (finished_) {
++    return absl::InternalError(
++        "Received XSpace stream frame after end-of-stream marker.");
++  }
++  if (data == nullptr || size == 0) {
++    return absl::InternalError("Received empty XSpace stream frame.");
++  }
++  const uint8_t tag = data[0];
++  const uint8_t* payload = data + 1;
++  const size_t payload_size = size - 1;
++
++  if (has_pending_blob_ && tag != kFrameBlobChunk && tag != kFrameBlobEnd) {
++    return absl::InternalError(
++        "Received non-chunk frame while blob transfer is in progress.");
++  }
++
++  switch (tag) {
++    case kFrameSpaceMeta: {
++      last_stat_ = nullptr;
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("Space metadata frame too large.");
++      }
++      XSpace meta;
++      if (payload_size > 0 &&
++          !meta.ParseFromArray(payload, static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse XSpace metadata frame.");
++      }
++      for (std::string& e : *meta.mutable_errors()) {
++        *out_->add_errors() = std::move(e);
++      }
++      for (std::string& w : *meta.mutable_warnings()) {
++        *out_->add_warnings() = std::move(w);
++      }
++      for (std::string& h : *meta.mutable_hostnames()) {
++        *out_->add_hostnames() = std::move(h);
++      }
++      if (!meta.unknown_fields().empty()) {
++        out_->mutable_unknown_fields()->MergeFrom(meta.unknown_fields());
++      }
++      return absl::OkStatus();
++    }
++    case kFrameBeginPlane: {
++      last_stat_ = nullptr;
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("Plane header frame too large.");
++      }
++      current_plane_ = out_->add_planes();
++      if (payload_size > 0 &&
++          !current_plane_->ParseFromArray(payload,
++                                          static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse XPlane header frame.");
++      }
++      current_line_ = nullptr;
++      return absl::OkStatus();
++    }
++    case kFramePlaneStatMeta: {
++      last_stat_ = nullptr;
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received stat_metadata before plane header.");
++      }
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("stat_metadata frame too large.");
++      }
++      XPlane batch;
++      if (payload_size > 0 &&
++          !batch.ParseFromArray(payload, static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse stat_metadata frame.");
++      }
++      auto* dst_map = current_plane_->mutable_stat_metadata();
++      for (auto& [id, meta] : *batch.mutable_stat_metadata()) {
++        (*dst_map)[id] = std::move(meta);
++      }
++      return absl::OkStatus();
++    }
++    case kFramePlaneEventMeta: {
++      last_stat_ = nullptr;
++      if (current_plane_ == nullptr) {
++        return absl::InternalError(
++            "Received event_metadata before plane header.");
++      }
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("event_metadata frame too large.");
++      }
++      XPlane batch;
++      if (payload_size > 0 &&
++          !batch.ParseFromArray(payload, static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse event_metadata frame.");
++      }
++      auto* dst_map = current_plane_->mutable_event_metadata();
++      for (auto& [id, meta] : *batch.mutable_event_metadata()) {
++        auto it = dst_map->find(id);
++        if (it == dst_map->end()) {
++          auto [inserted_it, _] = dst_map->emplace(id, std::move(meta));
++          if (inserted_it->second.stats_size() > 0) {
++            last_stat_ = inserted_it->second.mutable_stats(
++                inserted_it->second.stats_size() - 1);
++          }
++        } else {
++          for (int64_t cid : meta.child_id()) {
++            it->second.add_child_id(cid);
++          }
++          for (XStat& st : *meta.mutable_stats()) {
++            last_stat_ = it->second.add_stats();
++            *last_stat_ = std::move(st);
++          }
++        }
++      }
++      return absl::OkStatus();
++    }
++    case kFramePlaneStats: {
++      last_stat_ = nullptr;
++      if (current_plane_ == nullptr) {
++        return absl::InternalError("Received plane stats before plane header.");
++      }
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("Plane stats frame too large.");
++      }
++      XPlane batch;
++      if (payload_size > 0 &&
++          !batch.ParseFromArray(payload, static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse plane stats frame.");
++      }
++      for (XStat& st : *batch.mutable_stats()) {
++        last_stat_ = current_plane_->add_stats();
++        *last_stat_ = std::move(st);
++      }
++      return absl::OkStatus();
++    }
++    case kFrameBeginLine: {
++      last_stat_ = nullptr;
++      if (current_plane_ == nullptr) {
++        return absl::InternalError("Received line header before plane header.");
++      }
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("Line header frame too large.");
++      }
++      current_line_ = current_plane_->add_lines();
++      if (payload_size > 0 &&
++          !current_line_->ParseFromArray(payload,
++                                         static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse line header frame.");
++      }
++      return absl::OkStatus();
++    }
++    case kFrameLineEvents: {
++      last_stat_ = nullptr;
++      if (current_line_ == nullptr) {
++        return absl::InternalError("Received line events before line header.");
++      }
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("Line events frame too large.");
++      }
++      XLine batch;
++      if (payload_size > 0 &&
++          !batch.ParseFromArray(payload, static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse line events frame.");
++      }
++      for (XEvent& ev : *batch.mutable_events()) {
++        *current_line_->add_events() = std::move(ev);
++      }
++      return absl::OkStatus();
++    }
++    case kFrameBlobStart: {
++      if (has_pending_blob_) {
++        return absl::InternalError("Nested XSpace blob start frame.");
++      }
++      if (payload_size != 26) {
++        return absl::InternalError("Malformed XSpace blob start frame.");
++      }
++      size_t off = 0;
++      PendingBlob pending;
++      pending.target_kind = payload[off++];
++      uint64_t raw_target_id = 0;
++      uint64_t raw_meta_id = 0;
++      if (!ReadUint64LE(payload, payload_size, &off, &raw_target_id) ||
++          !ReadUint64LE(payload, payload_size, &off, &raw_meta_id)) {
++        return absl::InternalError("Malformed XSpace blob start header.");
++      }
++      pending.target_id = static_cast<int64_t>(raw_target_id);
++      pending.metadata_id = static_cast<int64_t>(raw_meta_id);
++      pending.value_kind = payload[off++];
++      if (!ReadUint64LE(payload, payload_size, &off, &pending.expected_len)) {
++        return absl::InternalError("Malformed XSpace blob start length.");
++      }
++      if (pending.value_kind != kBlobKindStr &&
++          pending.value_kind != kBlobKindBytes) {
++        return absl::InternalError("Invalid XSpace blob value kind.");
++      }
++      pending.payload.reserve(
++          std::min<size_t>(pending.expected_len, 64ULL * 1024 * 1024));
++      pending_blob_ = std::move(pending);
++      has_pending_blob_ = true;
++      return absl::OkStatus();
++    }
++    case kFrameBlobChunk: {
++      if (!has_pending_blob_) {
++        return absl::InternalError(
++            "Received XSpace blob chunk without matching start frame.");
++      }
++      if (pending_blob_.payload.size() + payload_size >
++          pending_blob_.expected_len) {
++        return absl::InternalError(
++            "XSpace blob chunk exceeds declared payload length.");
++      }
++      pending_blob_.payload.append(reinterpret_cast<const char*>(payload),
++                                   payload_size);
++      return absl::OkStatus();
++    }
++    case kFrameBlobEnd: {
++      if (payload_size != 0) {
++        return absl::InternalError("Malformed XSpace blob end frame.");
++      }
++      return FinalizeBlob();
++    }
++    case kFrameCurrentEventStats: {
++      last_stat_ = nullptr;
++      if (current_line_ == nullptr || current_line_->events_size() == 0) {
++        return absl::InternalError(
++            "Received event stats frame without active event.");
++      }
++      if (payload_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
++        return absl::ResourceExhaustedError("Event stats frame too large.");
++      }
++      XEvent patch;
++      if (payload_size > 0 &&
++          !patch.ParseFromArray(payload, static_cast<int>(payload_size))) {
++        return absl::InternalError("Failed to parse event stats frame.");
++      }
++      XEvent* dst_ev =
++          current_line_->mutable_events(current_line_->events_size() - 1);
++      for (XStat& st : *patch.mutable_stats()) {
++        last_stat_ = dst_ev->add_stats();
++        *last_stat_ = std::move(st);
++      }
++      return absl::OkStatus();
++    }
++    case kFrameEndOfStream: {
++      last_stat_ = nullptr;
++      if (payload_size != 0) {
++        return absl::InternalError("Malformed end-of-stream frame.");
++      }
++      finished_ = true;
++      return absl::OkStatus();
++    }
++    default:
++      return absl::InternalError(absl::StrCat(
++          "Unknown XSpace stream frame tag ", static_cast<int>(tag), "."));
++  }
++}
++
++absl::Status XSpaceStreamAssembler::Finish() {
++  if (has_pending_blob_) {
++    return absl::InternalError(
++        "XSpace stream ended with incomplete blob transfer.");
++  }
++  if (!finished_) {
++    return absl::InternalError(
++        "XSpace stream ended without end-of-stream marker.");
++  }
++  return absl::OkStatus();
++}
++
++}  // namespace profiler
++}  // namespace tsl
+diff --git a/xla/tsl/profiler/utils/xspace_chunker.h b/xla/tsl/profiler/utils/xspace_chunker.h
+new file mode 100644
+index 00000000..ff0bb514
+--- /dev/null
++++ b/xla/tsl/profiler/utils/xspace_chunker.h
+@@ -0,0 +1,129 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#ifndef XLA_TSL_PROFILER_UTILS_XSPACE_CHUNKER_H_
++#define XLA_TSL_PROFILER_UTILS_XSPACE_CHUNKER_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++#include "absl/functional/function_ref.h"
++#include "absl/status/status.h"
++#include "absl/strings/string_view.h"
++#include "absl/types/span.h"
++#include "tsl/profiler/protobuf/xplane.pb.h"
++
++namespace tsl {
++namespace profiler {
++
++// Default upper bound per Riegeli archive record, safely below protobuf's 2 GiB
++// single-message limit while keeping typical per-device planes representable as
++// whole-plane native XSpace records for external viewers.
++inline constexpr size_t kDefaultMaxXSpaceChunkBytes = 1536ULL * 1024 * 1024;
++
++// Default bounded frame size for streaming XSpace transport across C ABI
++// boundaries so peak extra memory stays O(1 frame).
++inline constexpr size_t kDefaultMaxXSpaceStreamFrameBytes = 32ULL * 1024 * 1024;
++
++// Minimum supported frame bound for StreamXSpaceFrames (fits every fixed binary
++// header and scalar-only protobuf shell).
++inline constexpr size_t kMinXSpaceStreamFrameBytes = 64;
++
++// Wire format version for StreamXSpaceFrames / XSpaceStreamAssembler.
++inline constexpr uint32_t kXSpaceStreamFormatVersion = 1;
++
++// Size of the Riegeli archival fragment envelope: "\0XSF" + uint32 LE version.
++// Leading NUL is never a valid first byte of a serialized XSpace protobuf.
++inline constexpr size_t kXSpaceFragmentEnvelopeBytes = 8;
++
++// Returns true if `record` carries an archival XSpace fragment frame envelope
++// written by StreamXSpaceArchiveRecords.
++bool IsXSpaceFragmentRecord(absl::string_view record);
++
++// Unwraps an archival XSpace fragment record into its format version and frame
++// payload slice (borrowing from `record`).
++absl::Status ParseXSpaceFragmentRecord(absl::string_view record,
++                                       uint32_t* format_version,
++                                       const uint8_t** frame_data,
++                                       size_t* frame_size);
++
++// Streams `space` as a sequence of strictly bounded binary frames (each
++// <= effective max_frame_bytes, enforced at one common emission point).
++// Preserves exact original plane order, duplicate plane names, line order,
++// event order, metadata IDs, child_id lists, unknown protobuf fields, and
++// arbitrarily large (>2 GiB) strings/bytes/metadata/stats without MergeXSpace.
++absl::Status StreamXSpaceFrames(
++    const tensorflow::profiler::XSpace& space, size_t max_frame_bytes,
++    absl::FunctionRef<absl::Status(const uint8_t* data, size_t size)>
++        emit_frame);
++
++// Emits strictly bounded Riegeli archive records for `space`.
++// When `space` is losslessly representable as whole-plane native XSpace records
++// (distinct plane names, top-level metadata and each plane <= max_record_bytes),
++// emits native XSpace proto records for compatibility with external tools.
++// Otherwise emits the unified identity-preserving StreamXSpaceFrames stream
++// wrapped in the "\0XSF" record envelope, so arbitrarily large planes, events,
++// stats, metadata blobs, duplicate plane names, and unknown fields round-trip
++// losslessly under `max_record_bytes`.
++absl::Status StreamXSpaceArchiveRecords(
++    const tensorflow::profiler::XSpace& space, size_t max_record_bytes,
++    absl::FunctionRef<absl::Status(absl::string_view record)> emit_record);
++
++// Emits Riegeli archive records for a sequence of XSpaces (e.g. continuous
++// profiling windows). Writes each XSpace as a native record when every chunk
++// fits within `max_record_bytes`; otherwise streams native whole-plane chunks
++// if all chunks are representable, or falls back to one unified fragment stream.
++absl::Status StreamXSpaceChunksArchiveRecords(
++    absl::Span<const tensorflow::profiler::XSpace> spaces,
++    size_t max_record_bytes,
++    absl::FunctionRef<absl::Status(absl::string_view record)> emit_record);
++
++// Losslessly reassembles frames emitted by StreamXSpaceFrames into `out` by
++// appending planes in exact original order, preserving unknown fields, and
++// inserting metadata under exact original IDs.
++class XSpaceStreamAssembler {
++ public:
++  explicit XSpaceStreamAssembler(tensorflow::profiler::XSpace* out);
++
++  absl::Status ConsumeFrame(uint32_t format_version, const uint8_t* data,
++                            size_t size);
++  absl::Status Finish();
++
++ private:
++  struct PendingBlob {
++    uint8_t target_kind = 0;
++    int64_t target_id = 0;
++    int64_t metadata_id = 0;
++    uint8_t value_kind = 0;
++    uint64_t expected_len = 0;
++    std::string payload;
++  };
++
++  absl::Status FinalizeBlob();
++
++  tensorflow::profiler::XSpace* out_;
++  tensorflow::profiler::XPlane* current_plane_ = nullptr;
++  tensorflow::profiler::XLine* current_line_ = nullptr;
++  tensorflow::profiler::XStat* last_stat_ = nullptr;
++  bool has_pending_blob_ = false;
++  PendingBlob pending_blob_;
++  bool finished_ = false;
++};
++
++}  // namespace profiler
++}  // namespace tsl
++
++#endif  // XLA_TSL_PROFILER_UTILS_XSPACE_CHUNKER_H_
+diff --git a/xla/tsl/profiler/utils/xspace_chunker_test.cc b/xla/tsl/profiler/utils/xspace_chunker_test.cc
+new file mode 100644
+index 00000000..a8999f89
+--- /dev/null
++++ b/xla/tsl/profiler/utils/xspace_chunker_test.cc
+@@ -0,0 +1,268 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/strings/string_view.h"
++#include "tsl/profiler/protobuf/xplane.pb.h"
++#include "xla/tsl/platform/test.h"
++#include "xla/tsl/profiler/utils/tf_xplane_visitor.h"
++#include "xla/tsl/profiler/utils/xplane_builder.h"
++#include "xla/tsl/profiler/utils/xplane_utils.h"
++#include "xla/tsl/profiler/utils/xplane_visitor.h"
++
++namespace tsl {
++namespace profiler {
++namespace {
++
++using tensorflow::profiler::XPlane;
++using tensorflow::profiler::XSpace;
++
++TEST(XSpaceChunkerTest, ArchiveNativeCompatibilityModeForDistinctWholePlanes) {
++  XSpace src;
++  src.add_hostnames("host-0");
++  src.add_warnings("warn-0");
++  src.mutable_unknown_fields()->AddLengthDelimited(99, "space-uf");
++
++  for (int g = 0; g < 3; ++g) {
++    XPlane* p = src.add_planes();
++    p->set_id(g);
++    p->set_name("/device:GPU:" + std::to_string(g));
++    p->mutable_unknown_fields()->AddVarint(77, 1000 + g);
++    (*p->mutable_stat_metadata())[1].set_id(1);
++    (*p->mutable_stat_metadata())[1].set_name("s");
++    auto* st = p->add_stats();
++    st->set_metadata_id(1);
++    st->set_str_value(std::string(400, static_cast<char>('a' + g)));
++  }
++
++  // Each plane is ~450 B (< 1024 B budget), total ~1400 B (> 1024 B budget).
++  // Distinct plane names + whole planes fit -> native XSpace Riegeli records.
++  std::vector<std::string> records;
++  ASSERT_TRUE(
++      StreamXSpaceArchiveRecords(
++          src, /*max_record_bytes=*/1024,
++          [&](absl::string_view rec) -> absl::Status {
++            EXPECT_FALSE(IsXSpaceFragmentRecord(rec));
++            EXPECT_LE(rec.size(), 1024);
++            records.emplace_back(rec);
++            return absl::OkStatus();
++          })
++          .ok());
++  ASSERT_GE(records.size(), 2);
++
++  int total_planes = 0;
++  for (const std::string& rec : records) {
++    XSpace parsed;
++    ASSERT_TRUE(parsed.ParseFromString(rec));
++    total_planes += parsed.planes_size();
++  }
++  EXPECT_EQ(total_planes, 3);
++}
++
++TEST(XSpaceChunkerTest,
++     StreamXSpaceFramesEnforcesStrictBoundAndPreservesAllFieldsAndUnknowns) {
++  XSpace src;
++  src.add_errors(std::string(400, 'e'));
++  src.add_warnings("warn-1");
++  src.add_hostnames("host-1");
++  src.mutable_unknown_fields()->AddLengthDelimited(91, std::string(350, 'U'));
++
++  // Two distinct planes sharing the exact same name (must not be conflated),
++  // with unknown fields on plane, stat_metadata, event_metadata, line, event,
++  // and stat, plus oversized event_metadata.metadata and 3 oversized event stats.
++  for (int dup = 0; dup < 2; ++dup) {
++    XPlane* p = src.add_planes();
++    p->set_id(70 + dup);
++    p->set_name("/custom/shared_name");
++    p->mutable_unknown_fields()->AddLengthDelimited(
++        81, std::string(dup == 0 ? 400 : 12, 'P'));
++
++    auto& sm42 = (*p->mutable_stat_metadata())[42];
++    sm42.set_id(42);
++    sm42.set_name("big_bytes");
++    sm42.set_description(std::string(420, 'D'));
++    sm42.mutable_unknown_fields()->AddVarint(82, 4242 + dup);
++
++    auto& sm43 = (*p->mutable_stat_metadata())[43];
++    sm43.set_id(43);
++    sm43.set_name("small_int");
++
++    auto* ps0 = p->add_stats();
++    ps0->set_metadata_id(42);
++    ps0->set_bytes_value(std::string(1200, 'Q'));
++    ps0->mutable_unknown_fields()->AddLengthDelimited(83, "ps0-uf");
++    auto* ps1 = p->add_stats();
++    ps1->set_metadata_id(43);
++    ps1->set_int64_value(123 + dup);
++    ps1->mutable_unknown_fields()->AddLengthDelimited(84, std::string(380, 'S'));
++
++    // Child-bearing event metadata with oversized `metadata` bytes field,
++    // many child_ids, unknown fields, and large + small stats.
++    auto& em1 = (*p->mutable_event_metadata())[500];
++    em1.set_id(500);
++    em1.set_name("op");
++    em1.set_display_name(std::string(350, 'N'));
++    em1.set_metadata(std::string(1500, 'H'));
++    em1.mutable_unknown_fields()->AddLengthDelimited(85, std::string(360, 'M'));
++    for (int c = 1; c <= 40; ++c) {
++      em1.add_child_id(c);
++    }
++    auto* em1_s0 = em1.add_stats();
++    em1_s0->set_metadata_id(43);
++    em1_s0->set_int64_value(11);
++    auto* em1_s1 = em1.add_stats();
++    em1_s1->set_metadata_id(42);
++    em1_s1->set_bytes_value(std::string(1100, 'B'));
++    auto* em1_s2 = em1.add_stats();
++    em1_s2->set_metadata_id(43);
++    em1_s2->set_int64_value(22);
++
++    auto& em2 = (*p->mutable_event_metadata())[501];
++    em2.set_id(501);
++    em2.set_name("op");
++    em2.add_child_id(99);
++
++    auto* line = p->add_lines();
++    line->set_id(9);
++    line->set_name(std::string(340, 'L'));
++    line->set_timestamp_ns(1000 + dup);
++    line->mutable_unknown_fields()->AddLengthDelimited(86, std::string(310, 'R'));
++
++    // Oversized single event with 3 large bytes_value stats + unknown fields.
++    auto* ev = line->add_events();
++    ev->set_metadata_id(500);
++    ev->set_offset_ps(10);
++    ev->set_duration_ps(20);
++    ev->mutable_unknown_fields()->AddLengthDelimited(87, std::string(330, 'V'));
++    for (int s = 0; s < 3; ++s) {
++      auto* st = ev->add_stats();
++      st->set_metadata_id(42);
++      st->set_bytes_value(std::string(900, static_cast<char>('X' + s)));
++    }
++  }
++
++  constexpr size_t kStrictBound = 256;
++  XSpace dst;
++  XSpaceStreamAssembler assembler(&dst);
++  size_t max_observed_frame = 0;
++  int frames = 0;
++  ASSERT_TRUE(
++      StreamXSpaceFrames(
++          src, kStrictBound,
++          [&](const uint8_t* data, size_t size) -> absl::Status {
++            ++frames;
++            EXPECT_LE(size, kStrictBound);
++            if (size > max_observed_frame) max_observed_frame = size;
++            return assembler.ConsumeFrame(kXSpaceStreamFormatVersion, data,
++                                          size);
++          })
++          .ok());
++  ASSERT_TRUE(assembler.Finish().ok());
++  EXPECT_GT(frames, 40);
++  EXPECT_LE(max_observed_frame, kStrictBound);
++
++  // Verify exact structural and unknown-field fidelity.
++  ASSERT_EQ(dst.errors_size(), 1);
++  EXPECT_EQ(dst.errors(0), std::string(400, 'e'));
++  ASSERT_EQ(dst.unknown_fields().field_count(), 1);
++  EXPECT_EQ(dst.unknown_fields().field(0).length_delimited(),
++            std::string(350, 'U'));
++
++  ASSERT_EQ(dst.planes_size(), 2);
++  for (int dup = 0; dup < 2; ++dup) {
++    const XPlane& dp = dst.planes(dup);
++    EXPECT_EQ(dp.id(), 70 + dup);
++    EXPECT_EQ(dp.name(), "/custom/shared_name");
++    ASSERT_EQ(dp.unknown_fields().field_count(), 1);
++    EXPECT_EQ(dp.unknown_fields().field(0).length_delimited(),
++              std::string(dup == 0 ? 400 : 12, 'P'));
++
++    ASSERT_TRUE(dp.stat_metadata().contains(42));
++    EXPECT_EQ(dp.stat_metadata().at(42).description(), std::string(420, 'D'));
++    ASSERT_EQ(dp.stat_metadata().at(42).unknown_fields().field_count(), 1);
++    EXPECT_EQ(dp.stat_metadata().at(42).unknown_fields().field(0).varint(),
++              4242 + dup);
++
++    ASSERT_EQ(dp.stats_size(), 2);
++    EXPECT_EQ(dp.stats(0).bytes_value(), std::string(1200, 'Q'));
++    ASSERT_EQ(dp.stats(0).unknown_fields().field_count(), 1);
++    EXPECT_EQ(dp.stats(0).unknown_fields().field(0).length_delimited(),
++              "ps0-uf");
++    EXPECT_EQ(dp.stats(1).int64_value(), 123 + dup);
++    ASSERT_EQ(dp.stats(1).unknown_fields().field_count(), 1);
++    EXPECT_EQ(dp.stats(1).unknown_fields().field(0).length_delimited(),
++              std::string(380, 'S'));
++
++    ASSERT_EQ(dp.event_metadata_size(), 2);
++    const auto& em1 = dp.event_metadata().at(500);
++    EXPECT_EQ(em1.display_name(), std::string(350, 'N'));
++    EXPECT_EQ(em1.metadata(), std::string(1500, 'H'));
++    ASSERT_EQ(em1.unknown_fields().field_count(), 1);
++    EXPECT_EQ(em1.unknown_fields().field(0).length_delimited(),
++              std::string(360, 'M'));
++    ASSERT_EQ(em1.child_id_size(), 40);
++    EXPECT_EQ(em1.child_id(0), 1);
++    EXPECT_EQ(em1.child_id(39), 40);
++    ASSERT_EQ(em1.stats_size(), 3);
++    EXPECT_EQ(em1.stats(0).int64_value(), 11);
++    EXPECT_EQ(em1.stats(1).bytes_value(), std::string(1100, 'B'));
++    EXPECT_EQ(em1.stats(2).int64_value(), 22);
++    EXPECT_EQ(dp.event_metadata().at(501).child_id(0), 99);
++
++    ASSERT_EQ(dp.lines_size(), 1);
++    EXPECT_EQ(dp.lines(0).name(), std::string(340, 'L'));
++    ASSERT_EQ(dp.lines(0).unknown_fields().field_count(), 1);
++    EXPECT_EQ(dp.lines(0).unknown_fields().field(0).length_delimited(),
++              std::string(310, 'R'));
++    ASSERT_EQ(dp.lines(0).events_size(), 1);
++    const auto& dev = dp.lines(0).events(0);
++    ASSERT_EQ(dev.unknown_fields().field_count(), 1);
++    EXPECT_EQ(dev.unknown_fields().field(0).length_delimited(),
++              std::string(330, 'V'));
++    ASSERT_EQ(dev.stats_size(), 3);
++    EXPECT_EQ(dev.stats(0).bytes_value(), std::string(900, 'X'));
++    EXPECT_EQ(dev.stats(1).bytes_value(), std::string(900, 'Y'));
++    EXPECT_EQ(dev.stats(2).bytes_value(), std::string(900, 'Z'));
++  }
++}
++
++TEST(XSpaceChunkerTest, RejectsTooSmallBoundAndTruncatedStreamAndBadVersion) {
++  XSpace src;
++  src.add_planes()->set_name("p");
++  EXPECT_EQ(
++      StreamXSpaceFrames(src, /*max_frame_bytes=*/16,
++                         [](const uint8_t*, size_t) { return absl::OkStatus(); })
++          .code(),
++      absl::StatusCode::kInvalidArgument);
++
++  XSpace dst;
++  XSpaceStreamAssembler assembler(&dst);
++  const uint8_t eos = 11;
++  EXPECT_EQ(assembler.ConsumeFrame(99, &eos, 1).code(),
++            absl::StatusCode::kInvalidArgument);
++  // Finishing without end-of-stream marker fails.
++  EXPECT_FALSE(assembler.Finish().ok());
++}
++
++}  // namespace
++}  // namespace profiler
++}  // namespace tsl
+diff --git a/xla/tsl/profiler/utils/xspace_io.cc b/xla/tsl/profiler/utils/xspace_io.cc
+new file mode 100644
+index 00000000..d1c51175
+--- /dev/null
++++ b/xla/tsl/profiler/utils/xspace_io.cc
+@@ -0,0 +1,205 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/tsl/profiler/utils/xspace_io.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/container/flat_hash_map.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/match.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "riegeli/bytes/fd_reader.h"
++#include "riegeli/bytes/string_reader.h"
++#include "riegeli/records/record_reader.h"
++#include "tsl/platform/path.h"
++#include "tsl/profiler/protobuf/xplane.pb.h"
++#include "xla/tsl/platform/env.h"
++#include "xla/tsl/profiler/utils/file_system_utils.h"
++#include "xla/tsl/profiler/utils/xplane_utils.h"
++#include "xla/tsl/profiler/utils/xspace_chunker.h"
++
++namespace tsl {
++namespace profiler {
++namespace {
++
++constexpr absl::string_view kXPlanePbSuffix = "xplane.pb";
++constexpr absl::string_view kXPlaneRiegeliSuffix = "xplane.riegeli";
++
++template <typename ReaderT>
++absl::Status ReadRiegeliRecords(ReaderT&& reader,
++                                tensorflow::profiler::XSpace* out) {
++  if (!reader.ok()) {
++    return reader.status();
++  }
++  enum class Mode { kUnknown, kNative, kFragment };
++  Mode mode = Mode::kUnknown;
++  XSpaceStreamAssembler assembler(out);
++  absl::flat_hash_map<std::string, int> native_plane_index_by_name;
++
++  std::string record;
++  while (reader.ReadRecord(record)) {
++    const bool is_frag = IsXSpaceFragmentRecord(record);
++    if (mode == Mode::kUnknown) {
++      mode = is_frag ? Mode::kFragment : Mode::kNative;
++    } else if ((mode == Mode::kFragment) != is_frag) {
++      reader.Close();
++      return absl::DataLossError(
++          "Mixed native XSpace and fragment records in one .xplane.riegeli "
++          "file.");
++    }
++
++    if (mode == Mode::kFragment) {
++      uint32_t format_version = 0;
++      const uint8_t* frame_data = nullptr;
++      size_t frame_size = 0;
++      absl::Status parse_st = ParseXSpaceFragmentRecord(
++          record, &format_version, &frame_data, &frame_size);
++      if (!parse_st.ok()) {
++        reader.Close();
++        return parse_st;
++      }
++      absl::Status consume_st =
++          assembler.ConsumeFrame(format_version, frame_data, frame_size);
++      if (!consume_st.ok()) {
++        reader.Close();
++        return consume_st;
++      }
++      continue;
++    }
++
++    if (record.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
++      reader.Close();
++      return absl::ResourceExhaustedError(absl::StrCat(
++          "Native XSpace Riegeli record (", record.size(),
++          " bytes) exceeds protobuf single-message limit (2 GiB)."));
++    }
++    tensorflow::profiler::XSpace chunk;
++    if (!chunk.ParseFromArray(record.data(), static_cast<int>(record.size()))) {
++      reader.Close();
++      return absl::DataLossError(
++          "Failed to parse native XSpace protobuf from .xplane.riegeli "
++          "record.");
++    }
++    for (std::string& e : *chunk.mutable_errors()) {
++      *out->add_errors() = std::move(e);
++    }
++    for (std::string& w : *chunk.mutable_warnings()) {
++      *out->add_warnings() = std::move(w);
++    }
++    for (std::string& h : *chunk.mutable_hostnames()) {
++      *out->add_hostnames() = std::move(h);
++    }
++    if (!chunk.unknown_fields().empty()) {
++      out->mutable_unknown_fields()->MergeFrom(chunk.unknown_fields());
++    }
++    for (tensorflow::profiler::XPlane& plane : *chunk.mutable_planes()) {
++      auto [it, inserted] = native_plane_index_by_name.try_emplace(
++          plane.name(), out->planes_size());
++      if (inserted) {
++        // Whole-plane native record: append directly without MergeXSpace so
++        // original metadata IDs, child-bearing metadata, and unknown fields
++        // remain completely untouched.
++        out->add_planes()->Swap(&plane);
++      } else {
++        // External multi-window native Riegeli file repeating a plane name
++        // across records: merge into the existing plane for compatibility.
++        MergePlanes(plane, out->mutable_planes(it->second));
++      }
++    }
++  }
++  if (!reader.Close()) {
++    return reader.status();
++  }
++  if (mode == Mode::kFragment) {
++    return assembler.Finish();
++  }
++  return absl::OkStatus();
++}
++
++}  // namespace
++
++bool IsXSpaceFile(absl::string_view filename) {
++  return absl::EndsWith(filename, kXPlanePbSuffix) ||
++         absl::EndsWith(filename, kXPlaneRiegeliSuffix);
++}
++
++absl::Status ReadXSpaceFile(const std::string& file_path,
++                            tensorflow::profiler::XSpace* out) {
++  out->Clear();
++  if (absl::EndsWith(file_path, ".riegeli")) {
++    absl::string_view scheme;
++    absl::string_view host_part;
++    absl::string_view path_part;
++    io::ParseURI(file_path, &scheme, &host_part, &path_part);
++    if (scheme.empty()) {
++      riegeli::RecordReader<riegeli::FdReader<>> reader{
++          riegeli::FdReader<>(file_path)};
++      return ReadRiegeliRecords(reader, out);
++    }
++    std::string contents;
++    ABSL_RETURN_IF_ERROR(
++        ReadFileToString(Env::Default(), file_path, &contents));
++    riegeli::RecordReader<riegeli::StringReader<>> reader{
++        riegeli::StringReader<>(std::move(contents))};
++    return ReadRiegeliRecords(reader, out);
++  }
++
++  std::string serialized;
++  ABSL_RETURN_IF_ERROR(
++      ReadFileToString(Env::Default(), file_path, &serialized));
++  if (serialized.size() >
++      static_cast<size_t>(std::numeric_limits<int>::max())) {
++    return absl::ResourceExhaustedError(absl::StrCat(
++        "Serialized XSpace file '", file_path, "' (", serialized.size(),
++        " bytes) exceeds protobuf single-message limit (2 GiB); use "
++        ".xplane.riegeli for multi-GiB profiles."));
++  }
++  if (!out->ParseFromArray(serialized.data(),
++                           static_cast<int>(serialized.size()))) {
++    return absl::DataLossError(absl::StrCat(
++        "Failed to parse XSpace protobuf from file '", file_path, "'."));
++  }
++  return absl::OkStatus();
++}
++
++absl::StatusOr<std::vector<std::string>> FindXSpaceFilesUnderDir(
++    const std::string& logdir) {
++  std::vector<std::string> children;
++  ABSL_RETURN_IF_ERROR(Env::Default()->GetChildren(logdir, &children));
++  if (children.empty()) {
++    return absl::NotFoundError(
++        absl::StrCat("Could not find file under: ", logdir));
++  }
++  std::sort(children.begin(), children.end());
++  std::vector<std::string> paths;
++  for (const std::string& child : children) {
++    if (IsXSpaceFile(child)) {
++      paths.push_back(ProfilerJoinPath(logdir, child));
++    }
++  }
++  return paths;
++}
++
++}  // namespace profiler
++}  // namespace tsl
+diff --git a/xla/tsl/profiler/utils/xspace_io.h b/xla/tsl/profiler/utils/xspace_io.h
+new file mode 100644
+index 00000000..4953c67b
+--- /dev/null
++++ b/xla/tsl/profiler/utils/xspace_io.h
+@@ -0,0 +1,48 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#ifndef XLA_TSL_PROFILER_UTILS_XSPACE_IO_H_
++#define XLA_TSL_PROFILER_UTILS_XSPACE_IO_H_
++
++#include <string>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/string_view.h"
++#include "tsl/profiler/protobuf/xplane.pb.h"
++
++namespace tsl {
++namespace profiler {
++
++// Returns true if `filename` is a serialized XSpace file (`.xplane.pb` or
++// `.xplane.riegeli`), ignoring temporary writer artifacts.
++bool IsXSpaceFile(absl::string_view filename);
++
++// Reads an XSpace file from `file_path`, transparently supporting both raw
++// `.xplane.pb` binary protos and chunked `.xplane.riegeli` streams on local or
++// remote filesystems.
++absl::Status ReadXSpaceFile(const std::string& file_path,
++                            tensorflow::profiler::XSpace* out);
++
++// Returns full paths of all `.xplane.pb` and `.xplane.riegeli` files directly
++// under `logdir`, sorted deterministically by filename.
++absl::StatusOr<std::vector<std::string>> FindXSpaceFilesUnderDir(
++    const std::string& logdir);
++
++}  // namespace profiler
++}  // namespace tsl
++
++#endif  // XLA_TSL_PROFILER_UTILS_XSPACE_IO_H_
