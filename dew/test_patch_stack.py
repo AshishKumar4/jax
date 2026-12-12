@@ -1,12 +1,9 @@
 """The patch stack's choice of the release to carry next, over remotes' refs as git ls-remote lists them, and
 the test files it runs, over a repository of its own."""
 
-import json
 import shutil
 import subprocess
 from pathlib import Path
-
-import pytest
 
 import patch_stack
 
@@ -305,33 +302,3 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     assert run("show", "release/0.12.1.post2:jax/a.py") == "a fixed again\n"
     assert run("show", "release/0.12.1.post2:jax/c.py") == "c\n" and '"0.12.1.post2"' in run(
         "show", "release/0.12.1.post2:jax/version.py")
-
-
-def test_fixes_lists_the_manifests_fixes_by_topic_and_status():
-    """`fixes` lists the manifest's fixes in its topics' order, those of a topic or a status alone where named, and
-    refuses a topic or status the manifest has none of, naming those it has."""
-    manifest = {"topics": [{"topic": "xla", "title": "X"}, {"topic": "pallas", "title": "P"}], "fixes": [
-        {"fix": "b", "topic": "pallas", "status": "carried", "deleted_when": "upstream #2"},
-        {"fix": "a", "topic": "pallas", "status": "retired", "deleted_when": "none stated"},
-        {"fix": "c", "topic": "xla", "status": "carried", "deleted_when": "XLA 1234"}]}
-    assert patch_stack.fixes(manifest) == [
-        "xla carried c: deleted when XLA 1234", "pallas carried b: deleted when upstream #2",
-        "pallas retired a: deleted when none stated"]
-    assert patch_stack.fixes(manifest, topic="pallas", status="carried") == [
-        "pallas carried b: deleted when upstream #2"]
-    with pytest.raises(SystemExit, match="no topic 'mosaic' in the manifest: pallas, xla"):
-        patch_stack.fixes(manifest, topic="mosaic")
-    with pytest.raises(SystemExit, match="no status 'moved'"):
-        patch_stack.fixes(manifest, status="moved")
-
-
-def test_the_manifest_states_every_fix_in_one_of_its_topics():
-    """The stack's own manifest: each fix in one of its topics, with a status and an exit stated."""
-    manifest = json.loads(patch_stack.MANIFEST.read_text())
-    topics = {entry["topic"] for entry in manifest["topics"]}
-    assert len(topics) == len(manifest["topics"])
-    for fix in manifest["fixes"]:
-        assert fix["topic"] in topics, fix["fix"]
-        assert fix["status"] in ("carried", "reworked", "moved", "retired", "withdrawn"), fix["fix"]
-        assert fix["deleted_when"], fix["fix"]
-

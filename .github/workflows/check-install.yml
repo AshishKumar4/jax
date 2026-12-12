@@ -36,6 +36,10 @@ on:
         description: "where set, a URL of a lock file installed with --require-hashes in place of the set (a presigned URL: masked)"
         required: false
         default: ""
+      tests:
+        description: "with `package`, Dew's test node ids run from its archive against the installed set, space-separated, e.g. tests/test_devices.py::test_flags"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -142,3 +146,15 @@ jobs:
           print(sys.version, "free-threaded" if sysconfig.get_config_var("Py_GIL_DISABLED") else "GIL",
                 jax.__version__, jaxlib.__version__, flax.__version__)
           PY
+      - name: Dew's tests
+        # Named node ids of Dew's archive run against the installed set: a pin head's code on a machine whose pins
+        # differ from the one CI runs (an aarch64 cell keeps the build before the one Linux x86_64 moves to).
+        if: env.PACKAGE_SET == 'true' && inputs.tests != ''
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          for id in $TESTS; do
+            [[ "$id" =~ ^tests/[A-Za-z0-9_/]+\.py(::[A-Za-z0-9_]+)*(\[[A-Za-z0-9_.,-]+\])?$ ]] || { echo "::error::tests: $id is no node id"; exit 1; }
+          done
+          root=$(dirname "$(find "$RUNNER_TEMP/archive" -maxdepth 2 -name pyproject.toml | head -1)")
+          cd "$root" && python -m pytest -q -p no:cacheprovider -n auto $TESTS
