@@ -52,8 +52,12 @@ sed -i "s/^_release_version: str | None = .*/_release_version: str | None = None
 grep -q "^_release_version: str | None = None$" jax/version.py
 # Pass these after the checkout's CI preset so it cannot select an HTTP cache. Bazel itself keys
 # dependent actions by their inputs, command and platform, also when two machines use the same disk.
+# The cache, shared by every build of every machine, kept under 20 GB by Bazel's own collection, which runs
+# while the server idles: after 30 s, so the pauses between a build's cells collect, not 5 min, which they
+# never reach.
 cache_dir=${DEW_BAZEL_DISK_CACHE-"$HOME/.cache/dew-bazel-disk"}
-cache=(--remote_cache= "--disk_cache=$cache_dir")
+cache=(--remote_cache= "--disk_cache=$cache_dir" --experimental_disk_cache_gc_max_size=20G
+       --experimental_disk_cache_gc_idle_delay=30s)
 # DEW_PLUGIN_TESTS: Bazel test targets run in the same tree before the builds, with the first CUDA's config, each
 # `target` or `target=FILTER` (its cases alone, --test_filter), every one with --keep_going so one pass reports every
 # compile error it reaches; each target's log and Bazel's exit in OUT/tests.tsv (0 passed, 3 a test failed, 1 a
