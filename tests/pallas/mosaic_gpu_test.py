@@ -1060,6 +1060,28 @@ class WarpgroupLoweringRulesTest(jtu.JaxTestCase):
 
     self._lower_for(capability, kernel, jax.ShapeDtypeStruct((128, 64), jnp.float32))
 
+  @parameterized.product(
+      capability=("8.0", "9.0", "10.0"),
+      axis=(0, 1),
+  )
+  def test_partial_reduce_and_lowers_wg(self, capability, axis):
+    layout = {"8.0": plgpu.Layout.MMA_ACC(jnp.float32), "9.0": plgpu.Layout.WGMMA,
+              "10.0": plgpu.Layout.TCGEN05}[capability]
+    out_dim = 64 if axis == 0 else 128
+
+    @_kernel(
+        out_type=jax.ShapeDtypeStruct((out_dim,), jnp.int32),
+        compiler_params=plgpu.CompilerParams(
+            lowering_semantics=plgpu.LoweringSemantics.Warpgroup
+        ),
+    )
+    def kernel(x_ref, o_ref):
+      x = plgpu.load(x_ref, layout=layout, optimized=False)
+      all_pos = lax.reduce_and(x > 0, axes=(axis,))
+      plgpu.store(o_ref, all_pos.astype(jnp.int32), optimized=False)
+
+    self._lower_for(capability, kernel, jax.ShapeDtypeStruct((128, 64), jnp.float32))
+
   def test_partial_reduce_or_axis0_two_warpgroups_allocates_scratch_wg(self):
     # Axis-0 reduction crosses warps in each warpgroup and requires SMEM scratch;
     # verify both 2-warpgroup lowering and the resource estimator's scratch request.
@@ -7677,16 +7699,16 @@ class PallasCallWGTest(
 
       np.testing.assert_array_equal(bool_kernel(x), x + 1.0 if fill else x - 1.0)
 
-  @parameterized.parameters((0,), (1,))
+  @parameterized.parameters(0, 1)
   @run_on_sm80
-  def test_partial_reduce_or_wg(self, axes):
+  def test_partial_reduce_or_wg(self, axis):
     layout = plgpu.Layout.MMA_ACC(jnp.float32)
 
     @self.kernel(out_type=jax.ShapeDtypeStruct((64,), jnp.int32))
     def kernel(x_ref, o_ref):
       x = plgpu.load(x_ref, layout=layout, optimized=False)
       plgpu.store(
-          o_ref, lax.reduce_or(x > 0, axes=axes).astype(jnp.int32),
+          o_ref, lax.reduce_or(x > 0, axes=(axis,)).astype(jnp.int32),
           optimized=False,
       )
 
@@ -7696,8 +7718,35 @@ class PallasCallWGTest(
     x[:, 0] = -1.0
     x[1, 37] = 1.0
     np.testing.assert_array_equal(
-        kernel(jnp.asarray(x)), np.any(x > 0, axis=axes).astype(np.int32)
+        kernel(jnp.asarray(x)), np.any(x > 0, axis=axis).astype(np.int32)
     )
+
+  @parameterized.parameters(0, 1)
+  @run_on_sm80
+  def test_partial_reduce_and_wg(self, axis):
+    # AND's identity is 1: a column or row of all-true values stays true, one
+    # false value among trues makes it false, across the warps that hold it.
+    layout = plgpu.Layout.MMA_ACC(jnp.float32)
+
+    @self.kernel(out_type=jax.ShapeDtypeStruct((64,), jnp.int32))
+    def kernel(x_ref, o_ref):
+      x = plgpu.load(x_ref, layout=layout, optimized=False)
+      plgpu.store(
+          o_ref, lax.reduce_and(x > 0, axes=(axis,)).astype(jnp.int32),
+          optimized=False,
+      )
+
+    rng = np.random.default_rng(2)
+    x = rng.uniform(0.02, 1.0, (64, 64)).astype(np.float32)
+    # One false value in each of three rows the warps hold apart (0, 21, 60):
+    # their rows and columns reduce false, every other one true.
+    x[0, 63] = -1.0
+    x[21, 10] = -1.0
+    x[60, 37] = -1.0
+    result = np.asarray(kernel(jnp.asarray(x)))
+    expected = np.all(x > 0, axis=axis).astype(np.int32)
+    self.assertTrue(expected.any() and not expected.all())
+    np.testing.assert_array_equal(result, expected)
 
   @run_on_sm80
   def test_multi_axis_partial_reduce_or_wg(self):

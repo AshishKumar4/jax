@@ -3932,14 +3932,28 @@ def _reduce_pred_lowering_rule_wg(
     op: Literal["or", "and"], ctx: LoweringRuleContext, x, *, axes
 ):
   """A predicate reduction over every axis or some, by the vector dialect's
-  OR or AND, which the dialect's reduction lowers as any other kind."""
+  OR or AND, which the dialect's reduction lowers as any other kind. A partial
+  one reduces the predicates as int32: across warps its values meet in shared
+  memory, which a reduction exchanges in words of 8 bits or more."""
   [x_aval] = ctx.avals_in
+  [out_aval] = ctx.avals_out
   _check_reduce_pred(op, x_aval, axes, whole=False)
   if not axes:  # A scalar's: itself.
     return _ensure_ir_value(x, x_aval.dtype)
   kind, identity = ((vector_dialect.CombiningKind.OR, 0) if op == "or"
                     else (vector_dialect.CombiningKind.AND, 1))
-  return _reduce_lowering_rule_wg(ctx, kind, identity, x, axes)
+  if set(axes) == set(range(x_aval.ndim)):
+    return _reduce_lowering_rule_wg(ctx, kind, identity, x, axes)
+  i32 = ir.IntegerType.get_signless(32)
+  words = arith_dialect.extui(
+      ir.VectorType.get(x_aval.shape, i32), _ensure_ir_value(x, x_aval.dtype))
+  reduced = _reduce_lowering_rule_wg(
+      ctx.replace(avals_in=[x_aval.update(dtype=jnp.int32)],
+                  avals_out=[out_aval.update(dtype=jnp.int32)]),
+      kind, identity, words, axes)
+  zeros = vector_dialect.broadcast(
+      ir.VectorType.get(out_aval.shape, i32), _ensure_ir_value(0, jnp.int32))
+  return arith_dialect.cmpi(arith_dialect.CmpIPredicate.ne, reduced, zeros)
 
 
 register_lowering_rule(lax.reduce_or_p, mgpu.LoweringSemantics.Warpgroup)(
