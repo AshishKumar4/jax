@@ -629,7 +629,7 @@ class ProfilerTest(unittest.TestCase):
       session2._raw_session = failing_fdo
       try:
         with self.assertRaisesRegex(RuntimeError, "fdo collection failed"):
-          jax.profiler.stop_and_get_fdo_profile()
+          profiler.stop_and_get_fdo_profile()  # Not in jax.profiler's API.
       finally:
         if orig_raw2 is not None:
           orig_raw2.stop_and_get_profile_data()

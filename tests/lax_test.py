@@ -1730,17 +1730,20 @@ class LaxTest(jtu.JaxTestCase):
     with self.assertRaisesRegex(TypeError, "complex preferred_element_type"):
       lax.dot(lhs, rhs, precision="F32_F32_F32",
               preferred_element_type=np.float32)
-    # Traced under x64 and run outside it, a complex128 dot computes in
-    # complex128, both parts: each operand's real and imaginary parts differ
-    # from 1 by 2**-40, which a float32 product rounds away.
+    # Traced under x64 and run outside it on arrays made under it, a
+    # complex128 dot computes in complex128, both parts: each operand's real
+    # and imaginary parts differ from 1 by 2**-40, which a float32 product
+    # rounds away. (A NumPy complex128 argument given outside x64 is read as
+    # complex64, as any is, and the program refuses it.)
     eps = 2.0 ** -40
     wide = (np.full((3, 4), 1 + eps + (1 - eps) * 1j, np.complex128),
             np.full((4, 3), 1 - eps + (1 + eps) * 1j, np.complex128))
     with jax.enable_x64(True):
+      placed = jax.device_put(wide)
       traced = jax.jit(lambda a, b: lax.dot(
           a, b, precision="F64_F64_F64",
-          preferred_element_type=np.complex128)).trace(*wide)
-    found = np.asarray(traced.lower().compile()(*wide))
+          preferred_element_type=np.complex128)).trace(*placed)
+    found = np.asarray(traced.lower().compile()(*placed))
     self.assertEqual(found.dtype, np.complex128)
     np.testing.assert_allclose(found, np.matmul(*wide), rtol=1e-15, atol=0)
 
@@ -6306,8 +6309,12 @@ class RaggedTest(jtu.JaxTestCase):
   def test_ragged_dot_computes_at_its_named_algorithm(self, preset, dtype,
                                                       rtol):
     # CHLO's ragged_dot carries no dot algorithm: a named one reaches the
-    # decomposition's dot_general, which computes at it on every platform (a
-    # TF32 pass alone, dropping its x3, would miss float32 by 1e-3).
+    # decomposition's dot_general, which computes at it (a TF32 pass alone,
+    # dropping its x3, would miss float32 by 1e-3) where the platform takes
+    # it: dot_general refuses a TF32 algorithm on the CPU.
+    if (preset == lax.DotAlgorithmPreset.TF32_TF32_F32_X3
+        and jtu.test_device_matches(["cpu"])):
+      self.skipTest("dot_general refuses TF32 algorithms on CPU")
     rng = jtu.rand_default(self.rng())
     x, y = rng((16, 4), dtype), rng((2, 4, 3), dtype)
     sizes = jnp.array([7, 9], jnp.int32)

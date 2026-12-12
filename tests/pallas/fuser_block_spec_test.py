@@ -18,6 +18,7 @@ import itertools
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax import ad_checkpoint
 from jax import lax
 from jax._src import config
 from jax._src import core
@@ -4055,7 +4056,7 @@ class PullBlockSpecHOPTest(jtu.JaxTestCase):
       if wrapper == 'custom_vjp3':
         # remat_transform creates CustomVJPTraced with nested empty fwd_consts
         # in_avals[1]=((), ()); leaf counting must not miscount or crash usage.
-        policy = jax.ad_checkpoint.checkpoint_policies.everything_saveable
+        policy = ad_checkpoint.checkpoint_policies.everything_saveable
         _, remat_act = remat_transform(policy, act, x, custom_vjp_rules=True)
         r_kfn, _, _ = block_spec_lib.pull_block_spec(remat_act, bs, grid_len=1)(
             x
@@ -5985,7 +5986,7 @@ class PushBlockSpecTest(parameterized.TestCase):
         scaled_add.defvjp(
             lambda u: (scaled_add(u), (fc + 1.0,)), lambda _, g: (g,)
         )
-        policy = jax.ad_checkpoint.checkpoint_policies.everything_saveable
+        policy = ad_checkpoint.checkpoint_policies.everything_saveable
         _, remat_fn = remat_transform(
             policy, scaled_add, x, custom_vjp_rules=True
         )

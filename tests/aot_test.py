@@ -78,7 +78,10 @@ class JaxAotTest(jtu.JaxTestCase):
     x = jnp.arange(8, dtype=jnp.float32)
     compiled = f.lower(x).compile()
     serialized, in_tree, out_tree = serialize(compiled)
-    loaded = deserialize_and_load(serialized, in_tree, out_tree)(x)
+    # Loaded onto the device it was compiled for: unnamed, every device of the
+    # backend, which a single-device program does not shard over.
+    loaded = deserialize_and_load(serialized, in_tree, out_tree,
+                                  execution_devices=[x.device])(x)
     fresh = compiled(x)
     for got, want in zip(loaded, fresh):
       self.assertIs(jax.typeof(got).layout, AutoLayout)
