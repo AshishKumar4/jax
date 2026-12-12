@@ -704,18 +704,21 @@ index 7adbba6a..d9c47956 100644
          "@com_google_absl//absl/time",
          "@com_google_googletest//:gtest_main",
 diff --git a/xla/tsl/profiler/utils/xplane_utils.cc b/xla/tsl/profiler/utils/xplane_utils.cc
-index 0ea3d5ca..575a81cf 100644
+index 0ea3d5ca..0c60ecdc 100644
 --- a/xla/tsl/profiler/utils/xplane_utils.cc
 +++ b/xla/tsl/profiler/utils/xplane_utils.cc
-@@ -15,6 +15,7 @@ limitations under the License.
+@@ -15,7 +15,10 @@ limitations under the License.
  #include "xla/tsl/profiler/utils/xplane_utils.h"
  
  #include <algorithm>
 +#include <cstddef>
  #include <cstdint>
++#include <deque>
++#include <functional>
  #include <limits>
  #include <memory>
-@@ -27,8 +28,10 @@ limitations under the License.
+ #include <optional>
+@@ -27,11 +30,14 @@ limitations under the License.
  #include "absl/algorithm/container.h"
  #include "absl/container/flat_hash_map.h"
  #include "absl/container/flat_hash_set.h"
@@ -726,40 +729,164 @@ index 0ea3d5ca..575a81cf 100644
  #include "absl/strings/match.h"
  #include "absl/strings/str_cat.h"
  #include "absl/strings/string_view.h"
-@@ -338,7 +341,10 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
++#include "absl/types/span.h"
+ #include "tsl/platform/fingerprint.h"
+ #include "tsl/platform/protobuf.h"
+ #include "tsl/profiler/lib/context_types.h"
+@@ -293,10 +299,14 @@ struct EventMetadataKey {
+   absl::string_view display_name;
+   absl::string_view metadata;
+   const tsl::protobuf::RepeatedPtrField<XStat>* stats;
++  // Its children's IDs in the plane the key is used for: entries that share
++  // the rest but reference distinct child subgraphs are distinct.
++  absl::Span<const int64_t> children;
+ 
+   template <typename H>
+   friend H AbslHashValue(H h, const EventMetadataKey& key) {
+-    h = H::combine(std::move(h), key.name, key.display_name, key.stats->size());
++    h = H::combine(std::move(h), key.name, key.display_name, key.stats->size(),
++                   key.children);
+     for (const XStat& stat : *key.stats) {
+       // `key.metadata` and string/bytes stat values (e.g. serialized HLO
+       // protos) are only compared by operator==, to avoid hashing large values
+@@ -310,7 +320,7 @@ struct EventMetadataKey {
+ 
+   friend bool operator==(const EventMetadataKey& a, const EventMetadataKey& b) {
+     return a.name == b.name && a.display_name == b.display_name &&
+-           a.metadata == b.metadata &&
++           a.metadata == b.metadata && a.children == b.children &&
+            absl::c_equal(*a.stats, *b.stats, StatsAreEqual);
+   }
+ };
+@@ -318,9 +328,10 @@ struct EventMetadataKey {
+ // Fills `event_map`, which translates the event metadata IDs of `from_plane`
+ // into IDs of `to_plane`. `stat_map` must already be complete.
+ //
+-// Named event metadata is only reused if its name, display_name, metadata, and
+-// stats (remapped with `stat_map`) all match, so that events never pick up the
+-// attributes or stats of other events that merely share their name. All other
++// Named event metadata is only reused if its name, display_name, metadata,
++// stats (remapped with `stat_map`) and children (each reused in turn) all
++// match, so that events never pick up the attributes, stats or children of
++// other events that merely share their name. All other
+ // entries, including all unnamed ones, are moved into `to_plane` under new
+ // sequential IDs, in ascending order of their source IDs, with their stats and
+ // children remapped to the IDs of `to_plane`. Both maps are walked in key order
+@@ -334,6 +345,7 @@ struct EventMetadataKey {
+ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+                            XPlane* to_plane, MetadataIdMap* event_map) {
+   auto& to_metadata = *to_plane->mutable_event_metadata();
++  auto& from_metadata = *from_plane->mutable_event_metadata();
+   // The keys point into `to_metadata`, whose elements have stable addresses.
    absl::flat_hash_map<EventMetadataKey, int64_t> to_by_key;
    int64_t next_id = 1;
-   for (const auto& [id, metadata] : tsl::KeySortedRange(to_metadata)) {
--    if (!metadata.name().empty()) {
-+    // Only childless entries are deduplicated by key; entries with children can
-+    // share name/display_name/metadata/stats while referencing distinct child
-+    // subgraphs whose IDs are only known after remapping.
-+    if (!metadata.name().empty() && metadata.child_id().empty()) {
+@@ -341,40 +353,87 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+     if (!metadata.name().empty()) {
        to_by_key.try_emplace(
            EventMetadataKey{metadata.name(), metadata.display_name(),
-                            metadata.metadata(), &metadata.stats()},
-@@ -352,8 +358,9 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+-                           metadata.metadata(), &metadata.stats()},
++                           metadata.metadata(), &metadata.stats(),
++                           metadata.child_id()},
+           id);
+     }
+     next_id = std::max(next_id, id + 1);
+   }
+-  std::vector<int64_t> copied_ids;
+-  for (auto& [from_id, from_meta] :
+-       tsl::KeySortedRange(*from_plane->mutable_event_metadata())) {
++  for (auto& [from_id, from_meta] : from_metadata) {
      for (XStat& stat : *from_meta.mutable_stats()) {
        RemapStat(&stat, stat_map);
      }
 -    const bool named = !from_meta.name().empty();
 -    if (named) {
-+    const bool dedup_eligible =
-+        !from_meta.name().empty() && from_meta.child_id().empty();
-+    if (dedup_eligible) {
-       if (auto it = to_by_key.find(
-               EventMetadataKey{from_meta.name(), from_meta.display_name(),
-                                from_meta.metadata(), &from_meta.stats()});
-@@ -365,7 +372,7 @@ void BuildEventMetadataMap(const MetadataIdMap& stat_map, XPlane* from_plane,
+-      if (auto it = to_by_key.find(
+-              EventMetadataKey{from_meta.name(), from_meta.display_name(),
+-                               from_meta.metadata(), &from_meta.stats()});
+-          it != to_by_key.end()) {
+-        (*event_map)[from_id] = it->second;
+-        continue;
++  }
++  // Which `to_metadata` entry each named entry of `from_plane` is, decided
++  // children first: an entry is one of `to_plane`'s only if every child of it
++  // is, its children compared by the IDs they take in `to_plane` (so a record
++  // of a sliced plane, carrying its own copy of a parent and its children,
++  // merges back into one entry, and same-named entries over distinct children
++  // stay distinct). A child the walk is still within (a cycle) is no
++  // `to_plane` entry, nor is one `from_plane` does not hold.
++  absl::flat_hash_map<int64_t, int64_t> found;
++  // An entry equal to an earlier one of `from_plane` that `to_plane` lacks is
++  // that one (`alias`); the children of such keys are held in `held`.
++  absl::flat_hash_map<EventMetadataKey, int64_t> first_by_key;
++  absl::flat_hash_map<int64_t, int64_t> alias;
++  std::deque<std::vector<int64_t>> held;
++  absl::flat_hash_set<int64_t> decided, within;
++  std::function<void(int64_t)> decide = [&](int64_t from_id) {
++    if (decided.contains(from_id) || !within.insert(from_id).second) return;
++    auto meta = from_metadata.find(from_id);
++    if (meta != from_metadata.end() && !meta->second.name().empty()) {
++      std::vector<int64_t> children;
++      bool all_found = true;
++      for (int64_t child : meta->second.child_id()) {
++        decide(child);
++        auto it = found.find(child);
++        if (it == found.end()) {
++          all_found = false;
++          break;
++        }
++        children.push_back(it->second);
+       }
++      if (all_found) {
++        const XEventMetadata& from_meta = meta->second;
++        EventMetadataKey key{from_meta.name(), from_meta.display_name(),
++                             from_meta.metadata(), &from_meta.stats(),
++                             children};
++        if (auto it = to_by_key.find(key); it != to_by_key.end()) {
++          found[from_id] = it->second;
++        } else if (auto first = first_by_key.find(key);
++                   first != first_by_key.end()) {
++          alias[from_id] = first->second;
++        } else {
++          key.children = held.emplace_back(std::move(children));
++          first_by_key.emplace(key, from_id);
++        }
++      }
++    }
++    within.erase(from_id);
++    decided.insert(from_id);
++  };
++  for (const auto& [from_id, unused] : tsl::KeySortedRange(from_metadata)) {
++    decide(from_id);
++  }
++  std::vector<int64_t> copied_ids;
++  for (auto& [from_id, from_meta] : tsl::KeySortedRange(from_metadata)) {
++    if (auto it = found.find(from_id); it != found.end()) {
++      (*event_map)[from_id] = it->second;
++      continue;
+     }
++    if (alias.contains(from_id)) continue;
      XEventMetadata& metadata = to_metadata[next_id];
      metadata = std::move(from_meta);
      metadata.set_id(next_id);
 -    if (named) {
-+    if (dedup_eligible) {
-       to_by_key.try_emplace(
-           EventMetadataKey{metadata.name(), metadata.display_name(),
-                            metadata.metadata(), &metadata.stats()},
-@@ -1200,5 +1207,232 @@ void MergeXSpace(std::unique_ptr<XSpace> from, XSpace* to) {
+-      to_by_key.try_emplace(
+-          EventMetadataKey{metadata.name(), metadata.display_name(),
+-                           metadata.metadata(), &metadata.stats()},
+-          next_id);
+-    }
+     (*event_map)[from_id] = next_id;
+     copied_ids.push_back(next_id);
+     ++next_id;
+   }
++  // An alias's first is always copied: it found no `to_plane` entry and is no
++  // alias itself.
++  for (const auto& [from_id, first] : alias) {
++    (*event_map)[from_id] = event_map->at(first);
++  }
+   // Children can only be remapped once `event_map` is complete, as they may
+   // reference event metadata that is copied after their parent.
+   for (int64_t id : copied_ids) {
+@@ -1200,5 +1259,232 @@ void MergeXSpace(std::unique_ptr<XSpace> from, XSpace* to) {
    MergeXSpace(from.get(), to);
  }
  
