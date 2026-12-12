@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/BUILD b/xla/backends/gpu/BUILD
-index 67ba3293..b034421e 100644
+index 0e533fcf..83e64fe6 100644
 --- a/xla/backends/gpu/BUILD
 +++ b/xla/backends/gpu/BUILD
 @@ -380,6 +380,7 @@ cc_library(
@@ -10,7 +10,7 @@ index 67ba3293..b034421e 100644
          "@com_google_protobuf//:protobuf",
          "@llvm-project//llvm:AsmParser",
          "@llvm-project//llvm:Core",
-@@ -586,6 +587,33 @@ xla_test(
+@@ -588,6 +589,33 @@ xla_test(
      ],
  )
  
@@ -44,11 +44,45 @@ index 67ba3293..b034421e 100644
  xla_test(
      name = "gpu_compiler_legacy_hlo_runner_test",
      srcs = ["gpu_compiler_legacy_hlo_runner_test.cc"],
+diff --git a/xla/backends/gpu/executable/gpu_executable.proto b/xla/backends/gpu/executable/gpu_executable.proto
+index 67c67c0e..2017f710 100644
+--- a/xla/backends/gpu/executable/gpu_executable.proto
++++ b/xla/backends/gpu/executable/gpu_executable.proto
+@@ -28,6 +28,17 @@ import "xla/stream_executor/device_description.proto";
+ import "xla/xla.proto";
+ import "xla/xla_data.proto";
+ 
++// xla::MemoryLimitStop: where a compile under its device memory limit stopped,
++// and the device bytes it reached there.
++message MemoryLimitStopProto {
++  enum Stage {
++    ENTRY_ARGUMENTS = 0;
++    BUFFER_ASSIGNMENT = 1;
++  }
++  Stage stage = 1;
++  int64 device_bytes = 2;
++}
++
+ // Serialized representation of a GPU executable, used for AOT compilation.
+ //
+ // There's a legacy and a new version of this proto, see
+@@ -127,5 +138,11 @@ message GpuExecutableProto {
+   // serialized before this field was introduced (cl/989587532).
+   optional xla.GpuTopologyProto gpu_topology = 17;
+ 
++  // Where its compile stopped at its device memory limit
++  // (xla_gpu_memory_limit_early_exit_bytes): it holds no code and does not
++  // run. Unset for an executable that finished. Numbered apart from upstream's
++  // next ids, which a fork's field would meet.
++  optional MemoryLimitStopProto memory_limit_stop = 100001;
++
+   reserved 7;
+ }
 diff --git a/xla/backends/gpu/gpu_compiler.cc b/xla/backends/gpu/gpu_compiler.cc
-index 7eb5e3de..9053dde9 100644
+index ce413a66..eecd740d 100644
 --- a/xla/backends/gpu/gpu_compiler.cc
 +++ b/xla/backends/gpu/gpu_compiler.cc
-@@ -2338,6 +2338,18 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
+@@ -2359,6 +2359,18 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
      const CompileOptions& options) {
    const DebugOptions debug_opts = module->config().debug_options();
@@ -67,7 +101,7 @@ index 7eb5e3de..9053dde9 100644
    ABSL_RETURN_IF_ERROR(LoadAutotuneResultsFromFile(debug_opts));
  
    std::unique_ptr<CompilationStats> compilation_stats;
-@@ -2834,6 +2846,57 @@ GpuCompiler::CompileToBackendResult(
+@@ -2855,6 +2867,57 @@ GpuCompiler::CompileToBackendResult(
                                     std::move(compile_module_results)};
  }
  
@@ -125,7 +159,7 @@ index 7eb5e3de..9053dde9 100644
  absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
      const CompileOptions& options) {
-@@ -2862,6 +2925,12 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+@@ -2883,6 +2946,12 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
                          InferGpuTopology(module->config(), stream_exec, options,
                                           debug_opts, platform_id_));
  
@@ -138,7 +172,7 @@ index 7eb5e3de..9053dde9 100644
    BinaryMap dnn_compiled_graphs;
    ABSL_RETURN_IF_ERROR(RunCudnnCompilerPasses(module.get(), stream_exec,
                                                gpu_topology.gpu_target_config(),
-@@ -2981,7 +3050,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
+@@ -3002,7 +3071,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
            std::move(buffer_allocations_debug_summary),
            /*gpu_topology=*/gpu_topology,
            /*expose_buffer_assignment_proto=*/embed_debug_info &&
@@ -418,10 +452,10 @@ index 00000000..7cd794f6
 +}  // namespace
 +}  // namespace xla::gpu
 diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
-index 709740a2..41944c9b 100644
+index 28d7cd65..6101fca3 100644
 --- a/xla/backends/gpu/runtime/BUILD
 +++ b/xla/backends/gpu/runtime/BUILD
-@@ -6731,6 +6731,7 @@ cc_library(
+@@ -6911,6 +6911,7 @@ cc_library(
          "//xla/client:executable_build_options",
          "//xla/core/collectives:clique_key",
          "//xla/hlo/ir:hlo",
@@ -430,7 +464,7 @@ index 709740a2..41944c9b 100644
          "//xla/runtime:device_id",
          "//xla/runtime:hang_watchdog",
 diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc b/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc
-index 8af45cf4..1f0f7f32 100644
+index 8b2e52eb..5063bd35 100644
 --- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc
 +++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.cc
 @@ -207,7 +207,16 @@ GpuAotCompilationResult::GetCompiledMemoryStats() const {
@@ -451,7 +485,7 @@ index 8af45cf4..1f0f7f32 100644
 +
  }  // namespace xla::gpu
 diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
-index 9605d013..7fa807e5 100644
+index 12a1927e..95f24895 100644
 --- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
 +++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
 @@ -17,6 +17,7 @@ limitations under the License.
@@ -471,7 +505,7 @@ index 9605d013..7fa807e5 100644
   private:
    const GpuExecutableProto& GetExecutableProto() const;
 diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
-index 5b94f5f0..e32157a0 100644
+index 35933ea6..a8fd7f9a 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable.cc
 @@ -17,6 +17,7 @@ limitations under the License.
@@ -482,7 +516,7 @@ index 5b94f5f0..e32157a0 100644
  #include <cstdint>
  #include <deque>
  #include <memory>
-@@ -81,6 +82,8 @@ limitations under the License.
+@@ -87,6 +88,8 @@ limitations under the License.
  #include "xla/hlo/ir/hlo_input_output_alias_config.h"
  #include "xla/hlo/ir/hlo_instruction.h"
  #include "xla/hlo/ir/hlo_opcode.h"
@@ -491,7 +525,7 @@ index 5b94f5f0..e32157a0 100644
  #include "xla/pjrt/proto/compile_options.pb.h"
  #include "xla/runtime/device_id.h"
  #include "xla/runtime/hang_watchdog.h"
-@@ -107,6 +110,8 @@ limitations under the License.
+@@ -111,6 +114,8 @@ limitations under the License.
  #include "xla/service/shaped_slice.h"
  #include "xla/service/stream_pool.h"
  #include "xla/service/xla_debug_info_manager.h"
@@ -500,7 +534,7 @@ index 5b94f5f0..e32157a0 100644
  #include "xla/shape.h"
  #include "xla/shape_tree.h"
  #include "xla/shape_util.h"
-@@ -537,24 +542,30 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
+@@ -593,36 +598,43 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
    // thunk passes (which operate on SequentialThunk).
    auto seq_thunk = std::make_unique<SequentialThunk>(
        Thunk::ThunkInfo(), std::move(params.executable->thunks()));
@@ -518,10 +552,17 @@ index 5b94f5f0..e32157a0 100644
 -      params.gpu_topology.has_value()
 -          ? std::max<int64_t>(params.gpu_topology->slice_size(), 0)
 -          : module_config_metadata->slice_size;
--  ABSL_RETURN_IF_ERROR(RunThunkPasses(
--      params.debug_options, params.device_description, seq_thunk.get(),
--      params.debug_module.get(), module_output_slices, allocator,
--      devices_per_host, slice_size));
+-  // Ensure thunk passes observe explicit launch ordering if either load-time
+-  // or module-config debug options enable it (e.g., in GpuExecutable::FromProto
+-  // when compiled with launch ordering and loaded with default flags).
+-  const bool explicit_launch_ordering =
+-      params.debug_options.xla_gpu_experimental_explicit_launch_ordering() ||
+-      module_config_metadata->debug_options
+-          .xla_gpu_experimental_explicit_launch_ordering();
+-  DebugOptions thunk_pass_debug_options = params.debug_options;
+-  if (explicit_launch_ordering) {
+-    thunk_pass_debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
+-        true);
 +  // An executable stopped at its memory limit holds no code: no pass runs on
 +  // it, nor are its outputs sliced (one stopped at its entry arguments has no
 +  // buffer assignment of them).
@@ -541,15 +582,32 @@ index 5b94f5f0..e32157a0 100644
 +        params.gpu_topology.has_value()
 +            ? std::max<int64_t>(params.gpu_topology->slice_size(), 0)
 +            : module_config_metadata->slice_size;
++    // Ensure thunk passes observe explicit launch ordering if either load-time
++    // or module-config debug options enable it (e.g., in
++    // GpuExecutable::FromProto when compiled with launch ordering and loaded
++    // with default flags).
++    const bool explicit_launch_ordering =
++        params.debug_options.xla_gpu_experimental_explicit_launch_ordering() ||
++        module_config_metadata->debug_options
++            .xla_gpu_experimental_explicit_launch_ordering();
++    DebugOptions thunk_pass_debug_options = params.debug_options;
++    if (explicit_launch_ordering) {
++      thunk_pass_debug_options
++          .set_xla_gpu_experimental_explicit_launch_ordering(true);
++    }
 +    ABSL_RETURN_IF_ERROR(RunThunkPasses(
-+        params.debug_options, params.device_description, seq_thunk.get(),
++        thunk_pass_debug_options, params.device_description, seq_thunk.get(),
 +        params.debug_module.get(), module_output_slices, allocator,
 +        devices_per_host, slice_size));
-+  }
+   }
+-  ABSL_RETURN_IF_ERROR(RunThunkPasses(
+-      thunk_pass_debug_options, params.device_description, seq_thunk.get(),
+-      params.debug_module.get(), module_output_slices, allocator,
+-      devices_per_host, slice_size));
    // Extract modified thunks back into a ThunkExecutor.
    auto executor =
        std::make_unique<ThunkExecutor>(std::move(seq_thunk->thunks()));
-@@ -583,7 +594,7 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
+@@ -668,7 +680,7 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
        params.expose_buffer_assignment_proto,
        std::move(params.buffer_allocations_debug_summary),
        collective_use_minimal_resource, std::move(params.gpu_topology),
@@ -558,7 +616,7 @@ index 5b94f5f0..e32157a0 100644
  }
  
  // Implementation note: HLO profiling is always enabled for GPU executables,
-@@ -606,6 +617,7 @@ GpuExecutable::GpuExecutable(
+@@ -691,6 +703,7 @@ GpuExecutable::GpuExecutable(
      std::string buffer_allocations_debug_summary,
      bool collective_use_minimal_resource,
      std::optional<GpuTopology> gpu_topology,
@@ -566,7 +624,7 @@ index 5b94f5f0..e32157a0 100644
      ModuleConfigMetadata module_config_metadata)
      : HloModuleExecutable(std::move(debug_module)),
        binary_(std::move(binary)),
-@@ -655,7 +667,8 @@ GpuExecutable::GpuExecutable(
+@@ -740,7 +753,8 @@ GpuExecutable::GpuExecutable(
        buffer_allocations_debug_summary_(
            std::move(buffer_allocations_debug_summary)),
        collective_use_minimal_resource_(collective_use_minimal_resource),
@@ -576,7 +634,7 @@ index 5b94f5f0..e32157a0 100644
    if (has_module() && enable_debug_info_manager_) {
      XlaDebugInfoManager::Get()->RegisterModule(shared_module(),
                                                 buffer_assignment_proto_);
-@@ -1473,6 +1486,7 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
+@@ -1591,6 +1605,7 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
          param_no};
    };
  
@@ -584,7 +642,7 @@ index 5b94f5f0..e32157a0 100644
    ABSL_ASSIGN_OR_RETURN(
        std::unique_ptr<GpuExecutableBufferAllocator::ExecutionScope>
            allocation_scope,
-@@ -1652,6 +1666,21 @@ const BufferAssignmentProto* GpuExecutable::buffer_assignment_proto() const {
+@@ -1770,6 +1785,21 @@ const BufferAssignmentProto* GpuExecutable::buffer_assignment_proto() const {
    return expose_buffer_assignment_proto_ ? &buffer_assignment_proto_ : nullptr;
  }
  
@@ -606,7 +664,7 @@ index 5b94f5f0..e32157a0 100644
  absl::Status GpuExecutable::ExecuteThunks(
      const BufferAllocations& buffer_allocations,
      const ServiceExecutableRunOptions* run_options,
-@@ -1706,6 +1735,92 @@ int64_t GpuExecutable::SizeOfGeneratedCodeInBytes() const {
+@@ -1824,6 +1854,92 @@ int64_t GpuExecutable::SizeOfGeneratedCodeInBytes() const {
    return size;
  }
  
@@ -699,7 +757,7 @@ index 5b94f5f0..e32157a0 100644
  absl::StatusOr<absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>>
  GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
    const HloInstruction* root =
-@@ -1830,10 +1945,26 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
+@@ -1948,10 +2064,26 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
  
    *proto.mutable_buffer_assignment() = buffer_assignment_proto_;
    proto.set_buffer_allocations_debug_summary(buffer_allocations_debug_summary_);
@@ -726,7 +784,7 @@ index 5b94f5f0..e32157a0 100644
    }
  
    proto.mutable_output_info_map()->Reserve(output_info_.size());
-@@ -1912,6 +2043,10 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+@@ -2025,6 +2157,10 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
      std::shared_ptr<HloModule> debug_module) {
    Params params;
    params.debug_options = std::move(debug_options);
@@ -738,7 +796,7 @@ index 5b94f5f0..e32157a0 100644
        params.debug_options.xla_gpu_executable_embed_debug_info();
    const std::string& binary = proto.binary();
 diff --git a/xla/backends/gpu/runtime/gpu_executable.h b/xla/backends/gpu/runtime/gpu_executable.h
-index 9a91921b..87c048cf 100644
+index 323433dd..1d0dbd92 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.h
 +++ b/xla/backends/gpu/runtime/gpu_executable.h
 @@ -147,11 +147,18 @@ class GpuExecutable : public HloModuleExecutable {
@@ -821,7 +879,7 @@ index 9a91921b..87c048cf 100644
  }  // namespace xla
  
 diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
-index 1d605239..51e5973d 100644
+index d99df11f..7cf88ecb 100644
 --- a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
 +++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
 @@ -3397,6 +3397,23 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
@@ -863,10 +921,10 @@ index 3dad4a15..8060d40d 100644
  
  absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
 diff --git a/xla/debug_options_flags.cc b/xla/debug_options_flags.cc
-index c6dcebe4..ed91f014 100644
+index ff10f28a..e57defd7 100644
 --- a/xla/debug_options_flags.cc
 +++ b/xla/debug_options_flags.cc
-@@ -583,6 +583,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
+@@ -584,6 +584,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
    opts.set_xla_early_exit_with_layouts(false);
    opts.set_xla_gpu_experimental_early_exit(
        DebugOptions::EARLY_EXIT_POINT_UNSET);
@@ -874,7 +932,7 @@ index c6dcebe4..ed91f014 100644
    opts.set_xla_gpu_experimental_all_fusions_with_triton(false);
    opts.set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
    opts.set_xla_gpu_ragged_all_to_all_mode(
-@@ -4339,6 +4340,15 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
+@@ -4356,6 +4357,15 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
          debug_options->xla_gpu_print_compilation_stats(),
          "Prints statistics about the HLO passes: how many times each pass was "
          "run, and how long it took."));
@@ -891,10 +949,10 @@ index c6dcebe4..ed91f014 100644
          tsl::Flag("xla_gpu_enable_pdl",
                    bool_setter_for(&DebugOptions::set_xla_gpu_enable_pdl),
 diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.cc b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
-index d571a95b..7d9c7093 100644
+index 67d272c6..c68d68f5 100644
 --- a/xla/pjrt/c_api_client/pjrt_c_api_client.cc
 +++ b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
-@@ -2604,6 +2604,12 @@ absl::StatusOr<CompiledMemoryStats> PjRtCApiExecutable::GetCompiledMemoryStats()
+@@ -2603,6 +2603,12 @@ absl::StatusOr<CompiledMemoryStats> PjRtCApiExecutable::GetCompiledMemoryStats()
    }
    stats.serialized_buffer_assignment =
        metadata.compiled_memory_stats().serialized_buffer_assignment();
@@ -908,10 +966,10 @@ index d571a95b..7d9c7093 100644
  }
  
 diff --git a/xla/pjrt/common_pjrt_client.cc b/xla/pjrt/common_pjrt_client.cc
-index 2d65d8ab..b6b65fa8 100644
+index 09cb5623..e3b58ea9 100644
 --- a/xla/pjrt/common_pjrt_client.cc
 +++ b/xla/pjrt/common_pjrt_client.cc
-@@ -3897,6 +3897,23 @@ RecvCallback WrapRecvCallbackForMajorToMinorLayout(
+@@ -3988,6 +3988,23 @@ RecvCallback WrapRecvCallbackForMajorToMinorLayout(
  
  }  // namespace
  
@@ -935,7 +993,7 @@ index 2d65d8ab..b6b65fa8 100644
  absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
      ExecuteLaunchArgs& launch_args,
      absl::Span<PjRtBuffer* const> argument_handles, xla::RunId run_id,
-@@ -3935,6 +3952,8 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
+@@ -4026,6 +4043,8 @@ absl::Status CommonPjRtLoadedExecutable::ExecutePrepare(
    launch_args.extra_deps.reserve(argument_handles.size());
    launch_args.control_deps.reserve(argument_handles.size());
  
@@ -945,7 +1003,7 @@ index 2d65d8ab..b6b65fa8 100644
    ABSL_RETURN_IF_ERROR(CommonPjRtClient::PrepareArguments(
        options, argument_handles, ParametersThatMayBeDonated(),
 diff --git a/xla/pjrt/common_pjrt_client.h b/xla/pjrt/common_pjrt_client.h
-index 32c7cbb8..521eb053 100644
+index 62ed079f..7892debb 100644
 --- a/xla/pjrt/common_pjrt_client.h
 +++ b/xla/pjrt/common_pjrt_client.h
 @@ -29,6 +29,7 @@ limitations under the License.
@@ -956,7 +1014,7 @@ index 32c7cbb8..521eb053 100644
  #include "absl/base/nullability.h"
  #include "absl/base/thread_annotations.h"
  #include "absl/container/flat_hash_map.h"
-@@ -1028,6 +1029,13 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
+@@ -1026,6 +1027,13 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
  
    ~CommonPjRtLoadedExecutable() override { Delete(); }
  
@@ -970,7 +1028,7 @@ index 32c7cbb8..521eb053 100644
    CommonPjRtClient* client() const override { return client_; }
  
    absl::Span<PjRtDevice* const> addressable_devices() const override {
-@@ -1344,6 +1352,9 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
+@@ -1342,6 +1350,9 @@ class CommonPjRtLoadedExecutable : public PjRtLoadedExecutable {
    bool dump_hlo_snapshots_ = false;
  
    tsl::AsyncValueRef<PjRtExecutable> executable_;
@@ -1006,10 +1064,10 @@ index fb1f76ff..25848834 100644
  
    CompiledMemoryStatsProto ToProto() const;
 diff --git a/xla/pjrt/pjrt_client.cc b/xla/pjrt/pjrt_client.cc
-index 819d7e21..64af5a81 100644
+index 3caf7c75..af518cff 100644
 --- a/xla/pjrt/pjrt_client.cc
 +++ b/xla/pjrt/pjrt_client.cc
-@@ -299,7 +299,10 @@ std::string CompiledMemoryStats::DebugString() const {
+@@ -298,7 +298,10 @@ std::string CompiledMemoryStats::DebugString() const {
        output_size_in_bytes, alias_size_in_bytes, temp_size_in_bytes,
        host_generated_code_size_in_bytes, host_argument_size_in_bytes,
        host_output_size_in_bytes, host_alias_size_in_bytes,
@@ -1139,7 +1197,7 @@ index 231e7039..de8e9cdf 100644
  }
  
 diff --git a/xla/pjrt/pjrt_executable.h b/xla/pjrt/pjrt_executable.h
-index 414d1cad..7de8dc22 100644
+index 43a0333a..611e944a 100644
 --- a/xla/pjrt/pjrt_executable.h
 +++ b/xla/pjrt/pjrt_executable.h
 @@ -176,6 +176,11 @@ struct CompileOptions {
@@ -1199,10 +1257,10 @@ index 3429008d..8a5c6b9e 100644
  
    // Next ID: 16
 diff --git a/xla/pjrt/se/stream_executor_executable.cc b/xla/pjrt/se/stream_executor_executable.cc
-index 8e3fdf93..a5572d7d 100644
+index 4a7c8f44..f8b99a61 100644
 --- a/xla/pjrt/se/stream_executor_executable.cc
 +++ b/xla/pjrt/se/stream_executor_executable.cc
-@@ -69,6 +69,21 @@ namespace xla {
+@@ -71,6 +71,21 @@ namespace xla {
  namespace {
  constexpr absl::string_view kPjRtStreamExecutorClientName =
      "PjRtStreamExecutorClient";
@@ -1224,7 +1282,7 @@ index 8e3fdf93..a5572d7d 100644
  }  // namespace
  
  absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
-@@ -85,6 +100,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+@@ -87,6 +102,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
      return result;
    }
    std::string serialized;
@@ -1232,7 +1290,7 @@ index 8e3fdf93..a5572d7d 100644
    if (std::holds_alternative<std::unique_ptr<CompiledModule>>(executables_)) {
      const auto& aot_executable =
          std::get<std::unique_ptr<CompiledModule>>(executables_);
-@@ -92,6 +108,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+@@ -94,6 +110,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
        return absl::InternalError("No local executable");
      }
      ABSL_ASSIGN_OR_RETURN(serialized, aot_executable->SerializeAsString());
@@ -1240,7 +1298,7 @@ index 8e3fdf93..a5572d7d 100644
    } else {
      const auto& local_executable =
          std::get<std::shared_ptr<LocalExecutable>>(executables_);
-@@ -99,6 +116,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+@@ -101,6 +118,7 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
        return absl::InternalError("No local executable");
      }
      Executable* built_executable = local_executable->executable();
@@ -1248,7 +1306,7 @@ index 8e3fdf93..a5572d7d 100644
      CHECK(local_client_ != nullptr);
      ABSL_ASSIGN_OR_RETURN(
          std::unique_ptr<CompiledModule> aot_result,
-@@ -113,8 +131,10 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
+@@ -115,8 +133,10 @@ absl::StatusOr<std::string> StreamExecutorExecutable::SerializeExecutable()
    }
    ExecutableAndOptionsProto proto;
    *proto.mutable_serialized_executable() = std::move(serialized);
@@ -1260,7 +1318,7 @@ index 8e3fdf93..a5572d7d 100644
    *proto.mutable_pjrt_client_name() = kPjRtStreamExecutorClientName;
    std::string result;
    ABSL_RETURN_IF_ERROR(WriteSplitExecutableAndOptions(
-@@ -233,6 +253,8 @@ StreamExecutorExecutable::GetCompiledMemoryStats() const {
+@@ -235,6 +255,8 @@ StreamExecutorExecutable::GetCompiledMemoryStats() const {
        local_exec->executable()->GetAllocations(), /*assignment=*/nullptr);
    memory_stats.generated_code_size_in_bytes =
        SizeOfGeneratedCodeInBytesLocked();
@@ -1362,45 +1420,11 @@ index ea914fbc..a07a45da 100644
    // Dumping helpers.
    void set_hlo_proto(std::unique_ptr<xla::HloProto> hlo_proto) {
      // Despite the mutex lock, this function is NOT thread-safe.
-diff --git a/xla/service/gpu/gpu_executable.proto b/xla/service/gpu/gpu_executable.proto
-index 5b1c40b7..66787783 100644
---- a/xla/service/gpu/gpu_executable.proto
-+++ b/xla/service/gpu/gpu_executable.proto
-@@ -28,6 +28,17 @@ import "xla/stream_executor/device_description.proto";
- import "xla/xla.proto";
- import "xla/xla_data.proto";
- 
-+// xla::MemoryLimitStop: where a compile under its device memory limit stopped,
-+// and the device bytes it reached there.
-+message MemoryLimitStopProto {
-+  enum Stage {
-+    ENTRY_ARGUMENTS = 0;
-+    BUFFER_ASSIGNMENT = 1;
-+  }
-+  Stage stage = 1;
-+  int64 device_bytes = 2;
-+}
-+
- // Serialized representation of a GPU executable, used for AOT compilation.
- //
- // There's a legacy and a new version of this proto, see
-@@ -127,5 +138,11 @@ message GpuExecutableProto {
-   // serialized before this field was introduced (cl/989587532).
-   optional xla.GpuTopologyProto gpu_topology = 17;
- 
-+  // Where its compile stopped at its device memory limit
-+  // (xla_gpu_memory_limit_early_exit_bytes): it holds no code and does not
-+  // run. Unset for an executable that finished. Numbered apart from upstream's
-+  // next ids, which a fork's field would meet.
-+  optional MemoryLimitStopProto memory_limit_stop = 100001;
-+
-   reserved 7;
- }
 diff --git a/xla/xla.proto b/xla/xla.proto
-index 09e41339..fa8bf874 100644
+index 354e4550..dece8d9d 100644
 --- a/xla/xla.proto
 +++ b/xla/xla.proto
-@@ -1928,6 +1928,18 @@ message DebugOptions {
+@@ -1932,6 +1932,18 @@ message DebugOptions {
    // xla_early_exit_with_layouts.
    optional EarlyExitPoint xla_gpu_experimental_early_exit = 549;
  

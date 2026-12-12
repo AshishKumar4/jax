@@ -90,16 +90,16 @@ index 00000000..05c64700
 +     tt.return %res : tensor<128x128xf32>
 + }
 diff --git a/third_party/triton/common/series b/third_party/triton/common/series
-index 15d8a288..1ce38049 100644
+index 68c0a9af..901a7afb 100644
 --- a/third_party/triton/common/series
 +++ b/third_party/triton/common/series
-@@ -46,3 +46,4 @@ llvm_cl1035071347.patch
- layer_norm_tutorial_rtol.patch
- llvm_cl1037836829.patch
+@@ -49,3 +49,4 @@ llvm_cl1039505088.patch
+ llvm_cl1040216775.patch
+ llvm_cl1040711431.patch
  pipeliner_multiuse_load.patch
 +combine_float_dot_add_reassoc.patch
 diff --git a/xla/backends/gpu/codegen/triton/BUILD b/xla/backends/gpu/codegen/triton/BUILD
-index 5857f750..98b4d17d 100644
+index e599a412..7cbdc1f3 100644
 --- a/xla/backends/gpu/codegen/triton/BUILD
 +++ b/xla/backends/gpu/codegen/triton/BUILD
 @@ -244,10 +244,16 @@ xla_cc_test(

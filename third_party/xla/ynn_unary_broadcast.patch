@@ -11,7 +11,7 @@ index 0d978ffd..335f2b80 100644
 +    "ynn_unary_broadcast.patch",
 +])
 diff --git a/third_party/xnnpack/workspace.bzl b/third_party/xnnpack/workspace.bzl
-index e7ae9b4f..cec4ac21 100644
+index d6ec804b..01a9d8a8 100644
 --- a/third_party/xnnpack/workspace.bzl
 +++ b/third_party/xnnpack/workspace.bzl
 @@ -21,6 +21,7 @@ def repo():
@@ -19,9 +19,9 @@ index e7ae9b4f..cec4ac21 100644
      tf_http_archive(
          name = "XNNPACK",
 +        patch_file = ["//third_party/xnnpack:ynn_unary_broadcast.patch"],
-         sha256 = "bbb7db43cf58155881d17beac756c7f853fa10707fe1205ee2d41eff631c362e",
-         strip_prefix = "XNNPACK-794835be6cf35c27a8c8a47266a1b6226aaf2be8",
-         urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/794835be6cf35c27a8c8a47266a1b6226aaf2be8.zip"),
+         sha256 = "76c99f0016f994f2f92711fe0b90b6567afa31609b2b9a76189a1c729d91172d",
+         strip_prefix = "XNNPACK-e445d90a182e292084e1dc6c6e6d28d4b8a133cb",
+         urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/e445d90a182e292084e1dc6c6e6d28d4b8a133cb.zip"),
 diff --git a/third_party/xnnpack/ynn_unary_broadcast.patch b/third_party/xnnpack/ynn_unary_broadcast.patch
 new file mode 100644
 index 00000000..802b467a

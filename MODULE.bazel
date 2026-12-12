@@ -48,9 +48,9 @@ archive_override(
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
-    integrity = "sha256-Dd+n7leMnA4rTAkzH2vgLwYYhHP90iNjB/VLS5e0sBA=",
-    strip_prefix = "xla-2c6e89b2879476c2f085e044fa1b80e5aca4ac77",
-    urls = ["https://github.com/openxla/xla/archive/2c6e89b2879476c2f085e044fa1b80e5aca4ac77.tar.gz"],
+    integrity = "sha256-wsqF/VDsKaZR+kbM67CvA7jxN6QCZdyvCKig4nCH7gg=",
+    strip_prefix = "xla-4816cb78777b6f51c56cd2a6de83ca86c7b4f25a",
+    urls = ["https://github.com/openxla/xla/archive/4816cb78777b6f51c56cd2a6de83ca86c7b4f25a.tar.gz"],
     patch_strip = 1,
     patches = [
         # Triton's pipeliner gives a load used twice, raw by a local_alloc a wgmma reads and in registers, one
