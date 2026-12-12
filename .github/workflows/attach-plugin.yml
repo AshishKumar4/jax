@@ -1,6 +1,7 @@
 # A build node's plugin wheels attached to plugin-VERSION from where the node left them, the GPU outputs bucket, each
 # by a presigned URL, so no byte of them passes through the machine that asks (dew-ops' dewops.node.attach): the
-# release made where there is none, then each file fetched, checked against its sha256, attached without replacing
+# release checked to name the commit the wheels were built from (dew/release_commit.sh; no attach makes one), then
+# each file fetched, checked against its sha256, attached without replacing
 # an asset of other bytes and read back anonymously, by the one attach Dew's fixture store runs too
 # (AshishKumar4/dew-fixtures' .github/actions/attach, pinned by its commit). A machine's wheels a GitHub runner
 # builds attach through build-plugin.yml's own job.
@@ -12,6 +13,9 @@ on:
     inputs:
       version:
         description: "the wheels' version, e.g. 0.12.0.1.post111; the release is plugin-VERSION"
+        required: true
+      commit:
+        description: "the commit the wheels were built from (40 hex), which plugin-VERSION must name"
         required: true
       assets:
         description: 'a JSON list of {"url": presigned URL, "sha256": its SHA-256, "asset": the asset name}'
@@ -31,17 +35,19 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
+      COMMIT: ${{ inputs.commit }}
     steps:
-      - name: The release, made where there is none
+      - uses: actions/checkout@v4
+        with:
+          path: dew
+          sparse-checkout: dew
+          persist-credentials: false
+      - name: The release, made at the commit its wheels were built from
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]] || { echo "::error::version"; exit 1; }
-          release="plugin-$VERSION"
-          # One that another attach made meanwhile stands: a create refused is read again, not a failure.
-          gh release view "$release" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
-            gh release create "$release" -R "$GITHUB_REPOSITORY" --title "$release" --notes \
-              "Dew's JAX $VERSION: its jaxlib, CUDA plugins and PJRT plugins for each machine, and their debug symbols." ||
-            gh release view "$release" -R "$GITHUB_REPOSITORY" > /dev/null
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit: 40 hex"; exit 1; }
+          RELEASE="plugin-$VERSION" COMMIT=$COMMIT bash dew/dew/release_commit.sh
 
   attach:
     needs: release
@@ -66,14 +72,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-          REQUESTED: ${{ inputs.files }}
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){2,3}\.post[0-9]+$ ]]
-          # This route is only for rechecking existing, already bound assets, not creating a release.
+          # This route is only for rechecking existing, already bound assets, not creating a release: each asked
+          # asset (`assets`: its name and sha256, read from the event's file with its URL left out) one the
+          # release's verified manifest binds.
+          requested=$(jq -c '.inputs.assets | fromjson | map({asset, sha256})' "$GITHUB_EVENT_PATH")
           gh release download "plugin-$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "release-manifest-$VERSION.json"
-          jq -e --arg version "$VERSION" --argjson requested "$REQUESTED" '
-            .version==$version and (.assets as $verified | all($requested[]; . as $r | any($verified[]; .name==$r.name and .sha256==$r.sha256)))' "release-manifest-$VERSION.json" >/dev/null
+          jq -e --arg version "$VERSION" --argjson requested "$requested" '
+            .version==$version and (.assets as $verified | all($requested[]; . as $r | any($verified[]; .name==$r.asset and .sha256==$r.sha256)))' "release-manifest-$VERSION.json" >/dev/null
       - uses: AshishKumar4/dew-fixtures/.github/actions/attach@8e865e552d82dbf06fdad3d5d54f362b6fed3f62
         with:
           url: ${{ matrix.url }}

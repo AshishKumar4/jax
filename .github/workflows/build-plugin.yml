@@ -117,16 +117,20 @@ jobs:
     env:
       RELEASE: ${{ inputs.release }}
       VERSION: ${{ inputs.version }}
+      COMMIT: ${{ needs.part1.outputs.commit }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: The release, made where there is none
+      - uses: actions/checkout@v4
+        with:
+          path: dew
+          sparse-checkout: dew
+          persist-credentials: false
+      - name: The release, made at the commit its wheels were built from
         run: |
           set -euo pipefail
           [[ "$RELEASE" =~ ^plugin-[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]] || { echo "::error::release"; exit 1; }
-          gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
-            gh release create "$RELEASE" -R "$GITHUB_REPOSITORY" --title "$RELEASE" --notes \
-              "Dew's JAX ${RELEASE#plugin-}: its jaxlib, CUDA plugins and PJRT plugins for each machine, and their debug symbols." ||
-            gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" > /dev/null
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the build states no commit"; exit 1; }
+          RELEASE=$RELEASE COMMIT=$COMMIT bash dew/dew/release_commit.sh
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: >-

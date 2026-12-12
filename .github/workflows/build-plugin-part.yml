@@ -50,6 +50,9 @@ on:
         value: ${{ jobs.build.outputs.state }}
       disk:
         value: ${{ jobs.build.outputs.disk }}
+      commit:
+        description: "the commit the part built, which its release's tag must name"
+        value: ${{ jobs.build.outputs.commit }}
 
 permissions:
   contents: read
@@ -68,6 +71,7 @@ jobs:
       made: ${{ steps.made.outputs.artifact-id }}
       state: ${{ steps.state.outputs.artifact-id }}
       disk: ${{ steps.disk.outputs.artifact-id }}
+      commit: ${{ steps.source.outputs.commit }}
     env:
       REF: ${{ inputs.ref }}
       VERSION: ${{ inputs.version }}
@@ -112,6 +116,9 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: The commit built
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Restore earlier part's finished wheels and debug symbols
         if: inputs.state != ''
         env:
