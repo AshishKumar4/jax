@@ -11,7 +11,7 @@ on:
         description: "the jax commit whose XLA (MODULE.bazel's override and patches) is tested, 40 hex"
         required: true
       targets:
-        description: "the XLA test targets, space-separated, e.g. //xla/hlo/transforms/simplifiers:algebraic_simplifier_test"
+        description: "the XLA test targets, space-separated, e.g. //xla/hlo/transforms/simplifiers:algebraic_simplifier_test; an xla_test as <name>_cpu"
         required: true
 
 permissions:
