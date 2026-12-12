@@ -1,0 +1,69 @@
+diff --git a/xla/backends/gpu/core/autotuner/native_emitter.cc b/xla/backends/gpu/core/autotuner/native_emitter.cc
+index d937986c..9c9f6425 100644
+--- a/xla/backends/gpu/core/autotuner/native_emitter.cc
++++ b/xla/backends/gpu/core/autotuner/native_emitter.cc
+@@ -123,7 +123,9 @@ NativeEmitterBackend::GetSupportedConfigs(const HloInstruction& instr) {
+ 
+ absl::StatusOr<std::unique_ptr<BackendConfig>>
+ NativeEmitterBackend::GetDefaultConfig(const HloInstruction& instr) {
+-  if (IsGenericTritonFusion(instr)) {
++  // The native emitter emits fusions alone: a config for another instruction
++  // (a custom call another backend refused) is one ApplyConfig cannot apply.
++  if (instr.opcode() != HloOpcode::kFusion || IsGenericTritonFusion(instr)) {
+     return absl::InvalidArgumentError(absl::StrCat(
+         "NativeEmitterBackend: unsupported instruction: ", instr.name()));
+   }
+@@ -152,7 +154,7 @@ absl::Status NativeEmitterBackend::ApplyConfig(HloInstruction& instr,
+   if (!config.has_native_emitter()) {
+     return absl::InvalidArgumentError("Expected NativeEmitterBackendConfig.");
+   }
+-  if (IsGenericTritonFusion(instr)) {
++  if (instr.opcode() != HloOpcode::kFusion || IsGenericTritonFusion(instr)) {
+     return absl::InvalidArgumentError(absl::StrCat(
+         "NativeEmitterBackend: unsupported instruction: ", instr.name()));
+   }
+diff --git a/xla/backends/gpu/core/autotuner/native_emitter_test.cc b/xla/backends/gpu/core/autotuner/native_emitter_test.cc
+index 23c4fe37..6979c3a4 100644
+--- a/xla/backends/gpu/core/autotuner/native_emitter_test.cc
++++ b/xla/backends/gpu/core/autotuner/native_emitter_test.cc
+@@ -318,6 +318,40 @@ TEST_F(NativeEmitterBackendTest, RefusesDefaultAndApplyConfigForTritonFusions) {
+                   .has_block_level_fusion_config());
+ }
+ 
++TEST_F(NativeEmitterBackendTest,
++       RefusesDefaultAndApplyConfigForAnInstructionNotAFusion) {
++  // A convolution's custom call, which a deviceless compile's cuDNN backend
++  // once refused to the next backend: the native emitter gives it no config
++  // and applies none to it, rather than cast it to a fusion.
++  // The convolution cudnn_test.cc verifies (kCudnnCustomCallHlo).
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
++    HloModule module
++    ENTRY %main {
++      %arg0 = f32[3,56,56,16]{2,1,0,3} parameter(0)
++      %arg1 = f32[3,3,3,64]{2,1,0,3} parameter(1)
++      %cudnn-conv = (f32[54,54,16,64]{1,0,3,2}, u8[0]{0})
++        custom-call(%arg0, %arg1), custom_call_target="__cudnn$convForward",
++        window={size=3x3}, dim_labels=f01b_i01o->01bf,
++        backend_config={"cudnn_conv_backend_config":{"activation_mode":"kNone",
++          "conv_result_scale":1,"side_input_scale":0,"leakyrelu_alpha":0}}
++      ROOT %get-tuple-element = f32[54,54,16,64]{1,0,3,2}
++        get-tuple-element(%cudnn-conv), index=0
++    })hlo"));
++  const HloInstruction* call =
++      module->entry_computation()->root_instruction()->operand(0);
++  EXPECT_THAT(backend_.GetDefaultConfig(*call),
++              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
++                                     HasSubstr("unsupported instruction")));
++  BackendConfig config;
++  config.mutable_native_emitter();
++  EXPECT_THAT(
++      backend_.ApplyConfig(
++          *module->entry_computation()->root_instruction()->mutable_operand(0),
++          config),
++      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
++                             HasSubstr("unsupported instruction")));
++}
++
+ TEST_F(NativeEmitterBackendTest, ApplyConfig) {
+   ASSERT_OK_AND_ASSIGN(auto reduction_module,
+                        ParseAndReturnVerifiedModule(kReductionFusionHlo));

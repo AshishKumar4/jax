@@ -221,6 +221,21 @@ archive_override(
         # from the updated buffer: no copy into the stack (Dew row 14452). Delete when upstream's dynamic-slice
         # fusion captures a saved result that is also read.
         "//third_party:xla/dynamic_slice_fusion_read_back.patch",
+        # A convolution compiled with no algorithm (algo_id -1, which a compile without its GPU keeps) runs
+        # the first deterministic engine cuDNN's heuristics give it that takes no workspace; refused where none
+        # exists. Delete when upstream's runtime resolves an unresolved convolution.
+        "//third_party:xla/cudnn_conv_default_engine.patch",
+        # A cuDNN convolution compiled without its GPU keeps no algorithm, as upstream's default is, instead of
+        # being refused there: the refusal fell to the native emitter, whose Cast of the call to a fusion
+        # aborted every compile-ahead of a convolution (Dew row 16088). With the GPU, its plan resolves at
+        # compile as cudnn_conv_resolved_at_compile.patch has it. Delete with that patch.
+        "//third_party:xla/cudnn_conv_deviceless_default.patch",
+        # The native emitter emits fusions alone: no default config for, and no config applied to, an
+        # instruction that is no fusion (Dew row 16088's abort). Delete when upstream's does so.
+        "//third_party:xla/native_emitter_refuses_non_fusions.patch",
+        # dot_algorithm_strength_reduction.patch's tests stating what it does: X6's products multiplied in f32,
+        # F16_F16_F32 supported, a bf16 vector's exact products (Dew row 16437). Delete with that patch.
+        "//third_party:xla/dot_algorithm_strength_reduction_tests.patch",
     ],
 )
 

@@ -1,0 +1,118 @@
+diff --git a/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc b/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
+index 0c9179e0..981d8b0b 100644
+--- a/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
++++ b/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
+@@ -105,19 +105,21 @@ ENTRY main {
+   EXPECT_EQ(result.GetAsDouble({1}), 1.0078125);
+ }
+ 
+-// A one-row bf16 dot under an explicit BF16_BF16_F32 algorithm: its products
+-// exact in f32 and summed there, whatever its output type, where each was
+-// rounded to bf16 before the sum, far from float64.
+-TEST_F(DotStrengthReductionTest, OneRowBf16DotUnderAnAlgorithmSumsExactProducts) {
++// A bf16 vector-matrix dot under an explicit BF16_BF16_F32 algorithm, which
++// the strength reduction rewrites (a one-row matrix it leaves to the GEMM): its
++// products exact in f32 and summed there, whatever its output type, where each
++// was rounded to bf16 before the sum, far from float64.
++TEST_F(DotStrengthReductionTest,
++       Bf16VectorDotUnderAnAlgorithmSumsExactProducts) {
+   for (const char* output : {"bf16", "f32"}) {
+     SCOPED_TRACE(output);
+     ASSERT_OK_AND_ASSIGN(
+         auto module, ParseAndReturnVerifiedModule(absl::StrReplaceAll(R"(
+-HloModule one_row
++HloModule vector
+ ENTRY main {
+-  lhs = bf16[1,2] parameter(0)
++  lhs = bf16[2] parameter(0)
+   rhs = bf16[2,2] parameter(1)
+-  ROOT dot = OUT[1,2] dot(lhs, rhs), lhs_contracting_dims={1},
++  ROOT dot = OUT[2] dot(lhs, rhs), lhs_contracting_dims={0},
+       rhs_contracting_dims={0}, algorithm=dot_bf16_bf16_f32
+ })",
+                                                                {{"OUT", output}})));
+@@ -129,7 +131,7 @@ ENTRY main {
+ 
+     ASSERT_OK_AND_ASSIGN(
+         auto lhs,
+-        LiteralUtil::CreateR2<float>({{1.0078125f, 1.f}}).Convert(BF16));
++        LiteralUtil::CreateR1<float>({1.0078125f, 1.f}).Convert(BF16));
+     ASSERT_OK_AND_ASSIGN(
+         auto rhs,
+         LiteralUtil::CreateR2<float>({{1.0078125f, 1.f}, {-1.015625f, 0.f}})
+@@ -137,8 +139,8 @@ ENTRY main {
+     ASSERT_OK_AND_ASSIGN(Literal result,
+                          HloEvaluator().Evaluate(*module, {&lhs, &rhs}));
+     // (1 + 2^-7)^2 - (1 + 2^-6) = 2^-14; each product rounded to bf16, 0.
+-    EXPECT_EQ(result.GetAsDouble({0, 0}), 0x1p-14);
+-    EXPECT_EQ(result.GetAsDouble({0, 1}), 1.0078125);
++    EXPECT_EQ(result.GetAsDouble({0}), 0x1p-14);
++    EXPECT_EQ(result.GetAsDouble({1}), 1.0078125);
+   }
+ }
+ 
+@@ -328,13 +330,15 @@ ENTRY entry {
+   EXPECT_TRUE(changed);
+   CHECK_OK(module->Verify());
+ 
++  // X6's six products of its operands' bf16 parts, each multiplied in f32,
++  // where it is exact, and summed there.
+   const char* filecheck_pattern = R"(
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
+ // CHECK: f32[32,70]{{[^ ]*}} reduce
+ )";
+ 
+@@ -360,13 +364,15 @@ ENTRY entry {
+   EXPECT_TRUE(changed);
+   CHECK_OK(module->Verify());
+ 
++  // X6's six products of its operands' bf16 parts, each multiplied in f32,
++  // where it is exact, and summed there.
+   const char* filecheck_pattern = R"(
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
+-// CHECK: bf16{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
++// CHECK: f32{{[^ ]*}} multiply
+ // CHECK: f32[3000]{0} reduce
+ )";
+ 
+@@ -496,15 +502,17 @@ ENTRY entry {
+ 
+ TEST_F(DotStrengthReductionTest,
+        DotWithAlgorithmUnsupportedByStrengthReductionIsNotRewritten) {
++  // BF16_BF16_FP8X3, for which the strength reduction has no multiply
++  // (StrengthReduceAlgorithmSupports): the dot is left as it is.
+   const std::string& hlo_string = R"(
+ HloModule m
+ 
+ ENTRY entry {
+-  p0 = f16[10,1000]{1,0} parameter(0)
+-  p1 = f16[10,1000,2000]{2,1,0} parameter(1)
++  p0 = f32[10,1000]{1,0} parameter(0)
++  p1 = f32[10,1000,2000]{2,1,0} parameter(1)
+   ROOT dot = f32[2000]{0} dot(p0, p1),
+     lhs_contracting_dims={0,1}, rhs_contracting_dims={0,1},
+-    algorithm=dot_f16_f16_f32
++    algorithm=dot_bf16_bf16_fp8x3
+ })";
+   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+   DotStrengthReduction pass{
