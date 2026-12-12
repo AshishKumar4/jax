@@ -1,12 +1,9 @@
 """The patch stack's choice of the release to carry next, over remotes' refs as git ls-remote lists them, and
 the test files it runs, over a repository of its own."""
 
-import hashlib
 import json
-import re
 import shutil
 import subprocess
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -40,36 +37,6 @@ def test_a_patch_release_is_carried_onto_and_one_with_a_stack_is_not(monkeypatch
     assert patch_stack.following() == ""
     remotes[patch_stack.UPSTREAM] += listing("refs/tags/jax-v0.12.1")
     assert patch_stack.following() == "0.12.0.1 0.12.1"
-
-
-def wheel(directory, name: str, version: str):
-    """A wheel of `name` at `version` holding its metadata alone, as `index` reads it."""
-    import zipfile
-
-    path = directory / f"{name}-{version}-py3-none-any.whl"
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr(f"{name}-{version}.dist-info/METADATA",
-                         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\nRequires-Python: >=3.10\n")
-    return path
-
-
-def test_each_package_has_its_own_pages_and_the_root_lists_every_one(tmp_path):
-    """The index holds Dew's builds of several packages (JAX's, Qwix's): each package's files and pages are its
-    own (packages/<name>/, simple/<name>/), and the root page lists every package the index holds, so one's
-    publish never drops another's (Main, 2026-10-28: qwix 0.1.8.post1 joins jax)."""
-    site = tmp_path / "site"
-    jax = wheel(tmp_path, "jax", "0.12.0.1.post31")
-    patch_stack.index(tmp_path / "jax.json", site, [wheel(tmp_path, "jax", "0.12.0.1"), jax])
-    qwix = wheel(tmp_path, "qwix", "0.1.8.post1")
-    patch_stack.index(tmp_path / "qwix.json", site, [wheel(tmp_path, "qwix", "0.1.8"), qwix], package="qwix",
-                      projects=["jax"])
-    assert (site / "packages" / "qwix" / qwix.name).read_bytes() == qwix.read_bytes()
-    assert f'href="../../packages/qwix/{qwix.name}#sha256=' in (site / "simple" / "qwix" / "index.html").read_text()
-    assert "qwix" not in (site / "simple" / "jax" / "index.html").read_text()
-    root = (site / "simple" / "index.html").read_text()
-    assert '<a href="jax/">jax</a>' in root and '<a href="qwix/">qwix</a>' in root
-    patch_stack.index(tmp_path / "jax.json", site, [], projects=["qwix"])
-    assert '<a href="qwix/">qwix</a>' in (site / "simple" / "index.html").read_text()
 
 
 def test_the_stacks_tests_are_the_test_files_it_adds_or_changes_over_its_release(tmp_path, monkeypatch):
@@ -151,89 +118,6 @@ def test_a_stacks_native_change_is_any_a_build_reads_an_xla_patch_among_them(tmp
     assert patch_stack.release_identity.native_tree('HEAD')==old
     commit({"third_party/xla/early_exit.patch": "the patch", "MODULE.bazel": "lists it"})
     assert patch_stack.release_identity.native_tree('HEAD')!=old
-
-
-
-
-def test_a_releases_source_distribution_is_indexed_beside_its_wheels(tmp_path):
-    """A release's source distribution is indexed beside its wheels: an installer that finds the package on this
-    index looks for its files here alone (uv's first-index rule), so a Python no wheel fits builds it from the
-    sdist (2026-12-02: fasttext-numpy2-wheel indexed without its sdist failed every Python 3.13 and 3.14 Linux
-    environment). Its link states its digest and its Requires-Python, read from its PKG-INFO, and no metadata
-    file, which a source distribution may leave to its build; its version is read off its name as PEP 625 forms
-    it, a project name's underscores among its fields."""
-    import io
-    import tarfile
-
-    sdist = tmp_path / "fasttext_numpy2_wheel-0.9.2.tar.gz"
-    info = b"Metadata-Version: 2.1\nName: fasttext-numpy2-wheel\nVersion: 0.9.2\nRequires-Python: >=3.8\n"
-    with tarfile.open(sdist, "w:gz") as archive:
-        member = tarfile.TarInfo("fasttext_numpy2_wheel-0.9.2/PKG-INFO")
-        member.size = len(info)
-        archive.addfile(member, io.BytesIO(info))
-    built = wheel(tmp_path, "fasttext_numpy2_wheel", "0.9.2")
-    site = tmp_path / "site"
-    patch_stack.index(tmp_path / "fasttext.json", site, [built, sdist], package="fasttext-numpy2-wheel")
-    page = (site / "simple" / "fasttext-numpy2-wheel" / "index.html").read_text()
-    (link,) = [line for line in page.splitlines() if sdist.name + "</a>" in line]
-    assert f"#sha256={hashlib.sha256(sdist.read_bytes()).hexdigest()}" in link
-    assert 'data-requires-python="&gt;=3.8"' in link and "metadata" not in link
-    assert "data-core-metadata" in next(line for line in page.splitlines() if built.name + "</a>" in line)
-    stored = site / "packages" / "fasttext-numpy2-wheel"
-    assert (stored / sdist.name).read_bytes() == sdist.read_bytes()
-    assert not (stored / f"{sdist.name}.metadata").exists() and (stored / f"{built.name}.metadata").exists()
-
-
-def test_a_build_is_refused_where_the_index_lacks_its_base_release(tmp_path):
-    """A fork's build (0.1.8.post1) is indexed only beside its base release's own wheel (0.1.8), listed already or
-    indexed with it: an installer that finds the package on this index looks for every version here (uv's
-    first-index rule), so a lock pinning the base would stop resolving (Main, 2026-10-28: qwix 0.1.8.post1 alone
-    broke every environment main's lock built)."""
-    site = tmp_path / "site"
-    qwix = wheel(tmp_path, "qwix", "0.1.8.post1")
-    try:
-        patch_stack.index(tmp_path / "qwix.json", site, [qwix], package="qwix")
-    except SystemExit as refused:
-        assert "0.1.8" in str(refused) and not (tmp_path / "qwix.json").exists()
-    else:
-        raise AssertionError("a build without its base release was indexed")
-    patch_stack.index(tmp_path / "qwix.json", site, [wheel(tmp_path, "qwix", "0.1.8")], package="qwix")
-    patch_stack.index(tmp_path / "qwix.json", site, [qwix], package="qwix")
-    assert qwix.name in (site / "simple" / "qwix" / "index.html").read_text()
-
-
-
-
-def test_a_build_on_an_unreleased_upstream_commit_is_indexed_saying_so_without_a_base_release(tmp_path):
-    """A build on an upstream commit (0.12.2.post3, patch-stack's publish `base`) has its page say beside it that
-    it is built on that commit, not on a released 0.12.2, whatever upstream has done since; while upstream proves it
-    has released no 0.12.2 (`unreleased`) the build needs no wheel of 0.12.2, which no index holds for a lock to pin.
-    The waiver is the build's alone: another release's build beside it still needs its release's wheel, a run that
-    yanks it or names it again runs, and once upstream releases 0.12.2 a build on the commit needs 0.12.2's wheel,
-    its note kept."""
-    site, base = tmp_path / "site", "afba2e5757" + "0" * 30
-    manifest = tmp_path / "jaxlib.json"
-    post3, post4 = wheel(tmp_path, "jaxlib", "0.12.2.post3"), wheel(tmp_path, "jaxlib", "0.12.2.post4")
-    bases = {"0.12.2.post3": base, "0.12.2.post4": base}
-
-    def refused(*files: Path, **given) -> str:
-        try:
-            patch_stack.index(manifest, site, list(files), package="jaxlib", **given)
-        except SystemExit as said:
-            return str(said)
-        raise AssertionError("a build without its release's own wheel was indexed")
-
-    assert "0.12.1" in refused(post3, wheel(tmp_path, "jaxlib", "0.12.1.post6"), bases=bases,
-                               unreleased={"0.12.2"})
-    patch_stack.index(manifest, site, [post3], package="jaxlib", bases=bases, unreleased={"0.12.2"})
-    page = (site / "simple" / "jaxlib" / "index.html").read_text()
-    assert f">{post3.name}</a> built on upstream jax-ml/jax commit {base}, not on a released 0.12.2<br>" in page
-    patch_stack.index(manifest, site, [post3], yank=[post3.name], reason="a bad base build", package="jaxlib")
-    assert 'data-yanked="a bad base build"' in (site / "simple" / "jaxlib" / "index.html").read_text()
-    assert "0.12.2" in refused(post4, bases=bases)
-    patch_stack.index(manifest, site, [post4, wheel(tmp_path, "jaxlib", "0.12.2")], package="jaxlib", bases=bases)
-    assert f">{post4.name}</a> built on upstream jax-ml/jax commit {base}" in (
-        site / "simple" / "jaxlib" / "index.html").read_text()
 
 
 GH = """#!/usr/bin/env python3
@@ -421,107 +305,6 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     assert run("show", "release/0.12.1.post2:jax/a.py") == "a fixed again\n"
     assert run("show", "release/0.12.1.post2:jax/c.py") == "c\n" and '"0.12.1.post2"' in run(
         "show", "release/0.12.1.post2:jax/version.py")
-
-
-def test_a_release_is_indexed_only_as_mains_locks_pin_it_byte_for_byte(tmp_path):
-    """What patch-stack's index takes of a staged release: the wheels Dew's main pins (`pinned` of its locks), each
-    whose sha256 the pin allows; a pinned wheel whose bytes differ is refused, and nothing is indexed where main
-    pins no jax of the release (its pin head has not landed) (Main, 2026-11-15: post98 and post99 were indexed
-    before any Dew test ran on them)."""
-    jax = wheel(tmp_path, "jax", "0.12.0.1.post101")
-    jaxlib = wheel(tmp_path, "jaxlib", "0.12.0.1.post101")
-    unpinned = wheel(tmp_path, "jax_cuda13_plugin", "0.12.0.1.post101")
-
-    def digest(path: Path) -> str:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-
-    lock = (f"jax[cuda12]==0.12.0.1.post101 ; sys_platform == 'linux' \\\n"
-            f"    --hash=sha256:{digest(jax)}\n    # via dewml\n"
-            f"jaxlib==0.12.0.1.post101 \\\n    --hash=sha256:{'0' * 64} \\\n    --hash=sha256:{digest(jaxlib)}\n"
-            f"numpy==2.3.0 \\\n    --hash=sha256:{'1' * 64}\n")
-    pins = patch_stack.pinned([lock])
-    assert set(pins) == {"jax==0.12.0.1.post101", "jaxlib==0.12.0.1.post101"}
-    assert patch_stack.indexable(pins, [jax, jaxlib, unpinned], "0.12.0.1.post101") == [jax, jaxlib]
-    other = tmp_path / "other"
-    other.mkdir()
-    changed = wheel(other, "jaxlib", "0.12.0.1.post101")
-    with zipfile.ZipFile(changed, "a") as archive:
-        archive.writestr("changed", "bytes")
-    with pytest.raises(SystemExit):
-        patch_stack.indexable(pins, [jax, changed], "0.12.0.1.post101")
-    with pytest.raises(SystemExit):
-        patch_stack.indexable(pins, [jax], "0.12.0.1.post102")
-    # Indexed as it lands: the jax version main pins while any project and version it pins is on no page of the
-    # index (a version only a longer one's prefix matches is not one); its jax listed and its jaxlib not, a release
-    # indexed partway, still asked; all listed, not asked again.
-    def page(name: str) -> str:
-        return f'<a href="https://x/{name}#sha256=0">{name}</a><br>\n'
-
-    jaxed = page("jax-0.12.0.1.post10-py3-none-any.whl")
-    assert patch_stack.unindexed(pins, {"jax": jaxed}) == ["0.12.0.1.post101"]
-    jaxed += page("jax-0.12.0.1.post101-py3-none-any.whl")
-    assert patch_stack.unindexed(pins, {"jax": jaxed}) == ["0.12.0.1.post101"]
-    whole = {"jax": jaxed, "jaxlib": page("jaxlib-0.12.0.1.post101-cp312-cp312-manylinux_2_27_x86_64.whl")}
-    assert patch_stack.unindexed(pins, whole) == []
-
-
-
-def test_a_staging_index_states_each_wheels_core_metadata_where_it_lies_beside_it(tmp_path):
-    """A staging page (`staged`) states a file's core metadata (PEP 658 and 714) where it lies beside it: an indexed
-    file's at /packages (its manifest's digest), a release's wheel's as its release's FILE.metadata asset (GitHub's
-    sha256 of it); a wheel with none beside it is linked without, which an installer reads from the wheel itself."""
-    manifests = {"jaxlib": {"jaxlib-0.12.0.1-cp312-cp312-manylinux_2_27_x86_64.whl": {
-        "sha256": "1" * 64, "metadata_sha256": "2" * 64, "requires_python": ">=3.12"}}}
-    url = "https://github.com/AshishKumar4/jax/releases/download/plugin-0.12.0.1.post101"
-    held, bare = (f"jaxlib-0.12.0.1.post101-cp312-cp312-manylinux_2_27_{machine}.whl"
-                  for machine in ("x86_64", "aarch64"))
-    assets = [{"name": name, "digest": "sha256:" + digit * 64, "browser_download_url": f"{url}/{name}"}
-              for name, digit in ((held, "3"), (f"{held}.metadata", "4"), (bare, "5"))]
-    prefix = patch_stack.staged(tmp_path, "0.12.0.1.post101", "https://pypi.dewml.dev", manifests, assets)[-1]
-    links = {found[1]: found[0] for found in re.findall(r'(<a href="[^"]*/([^/"#]+)#[^>]*>)',
-                                                        (tmp_path / prefix / "jaxlib" / "index.html").read_text())}
-    indexed = links["jaxlib-0.12.0.1-cp312-cp312-manylinux_2_27_x86_64.whl"]
-    assert 'data-core-metadata="sha256=' + "2" * 64 + '"' in indexed
-    assert 'data-core-metadata="sha256=' + "4" * 64 + '"' in links[held]
-    assert "data-core-metadata" not in links[bare] and "data-dist-info-metadata" not in links[bare]
-    assert f"{held}.metadata" not in links
-
-
-def test_a_staging_index_lists_the_forks_projects_alone_every_file_hashed(tmp_path):
-    """A release's staging simple index (`staged`): the fork's own projects alone, each with the files the index lists
-    of it (linked absolutely, their yanks kept) and the release's staged wheels at their GitHub assets with GitHub's
-    sha256, every machine's (a lock resolving from it hashes them all: uv #10308); every other package left to /simple
-    (a later release or yank there is seen); its path named by its content, so a rendering of other pages never lands
-    under one a lock names; a non-wheel asset left out; an asset GitHub states no sha256 of refused."""
-    manifests = {"jaxlib": {"jaxlib-0.12.0.1-cp312-cp312-manylinux_2_27_x86_64.whl": {
-        "sha256": "1" * 64, "metadata_sha256": "2" * 64, "requires_python": ">=3.12", "yanked": "why"}},
-        "dewml": {"dewml-0.2.0-py3-none-any.whl": {"sha256": "7" * 64, "metadata_sha256": "8" * 64,
-                                                    "requires_python": ">=3.12"}}}
-    url = "https://github.com/AshishKumar4/jax/releases/download"
-    assets = [{"name": f"jaxlib-0.12.0.1.post101-cp312-cp312-manylinux_2_27_{machine}.whl",
-               "digest": f"sha256:{d * 64}",
-               "browser_download_url": f"{url}/plugin-0.12.0.1.post101/jaxlib-{machine}.whl"}
-              for machine, d in (("x86_64", "3"), ("aarch64", "4"))]
-    assets += [{"name": "debug-x86_64.tar.gz", "digest": "sha256:" + "5" * 64, "browser_download_url": f"{url}/d"},
-               {"name": "jax-0.12.0.1.post101-py3-none-any.whl", "digest": "sha256:" + "6" * 64,
-                "browser_download_url": f"{url}/jax-0.12.0.1.post101/jax.whl"}]
-    written = patch_stack.staged(tmp_path, "0.12.0.1.post101", "https://pypi.dewml.dev", manifests, assets)
-    prefix = written[-1]
-    assert prefix.startswith("staging/0.12.0.1.post101/") and prefix.endswith("/simple/")
-    simple = tmp_path / prefix
-    jaxlib = (simple / "jaxlib" / "index.html").read_text()
-    assert 'href="https://pypi.dewml.dev/packages/jaxlib/jaxlib-0.12.0.1-cp312' in jaxlib
-    assert 'data-yanked="why"' in jaxlib
-    assert "#sha256=" + "3" * 64 in jaxlib and "#sha256=" + "4" * 64 in jaxlib and "debug" not in jaxlib
-    root = (simple / "index.html").read_text()
-    assert 'href="jax/"' in root and 'href="jaxlib/"' in root and "dewml" not in root
-    assert not (simple / "dewml").exists()
-    again = patch_stack.staged(tmp_path / "again", "0.12.0.1.post101", "https://pypi.dewml.dev", manifests, assets)
-    other = patch_stack.staged(tmp_path / "other", "0.12.0.1.post101", "https://pypi.dewml.dev", {}, assets)
-    assert again[-1] == prefix and other[-1] != prefix
-    with pytest.raises(SystemExit):
-        patch_stack.staged(tmp_path, "0.12.0.1.post102", "https://pypi.dewml.dev", manifests,
-                           [{**assets[0], "digest": None}])
 
 
 def test_fixes_lists_the_manifests_fixes_by_topic_and_status():

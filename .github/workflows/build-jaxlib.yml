@@ -4,8 +4,8 @@
 # the release's Linux natives were built), in up to three parts (build-jaxlib-part.yml: each carries the last's
 # Bazel disk cache, so a cold build longer than one job finishes), then attached to the release beside the Linux
 # wheels with their core metadata (attach-plugin.yml's FILE.metadata) and checksums, by a job that runs nothing built
-# and alone may write the release. A release's staging index then lists them as it lists the Linux ones
-# (patch_stack.py's `staged`).
+# and alone may write the release. A release's staging index (AshishKumar4/dew-wheels) then lists them as it lists
+# the Linux ones.
 name: build jaxlib
 run-name: build jaxlib ${{ inputs.version }} ${{ inputs.runner }}
 

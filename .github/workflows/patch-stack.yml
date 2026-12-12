@@ -1,20 +1,16 @@
-# The fixes Dew carries on JAX (dew/patch_stack.py), moved onto each new JAX release and published to
-# Dew's package index, https://pypi.dewml.dev/simple. Every six hours it looks for a release upstream has
-# tagged that this fork carries no stack for; it rebases the newest stack onto it, dropping the fixes the
-# release already has, runs the stack's tests and pushes the result as a candidate (candidate/vNEW), opening
-# an issue that asks for its whole-stack review (bible §2): it never moves the stack branch nor publishes. A
-# conflict, a red test or a release that holds every fix says so in that issue. Run by hand with `publish`
-# once a stack is reviewed, it publishes its release's one approved artifact set: the jax wheel, tested
-# installed and out of its source tree, and, where the stack carries native patches, the CUDA and PJRT
-# plugins of every supported Python and machine its plugin release (plugin-VERSION) holds, all or none (a
-# file the index lists already is kept as it is). With `test`, it tests a candidate's ref; with `yank`, it
-# marks wheels the index lists yanked (PEP 592), so an installer resolving a range passes them over.
+# The fixes Dew carries on JAX (dew/patch_stack.py), moved onto each new JAX release and staged on the fork's
+# GitHub releases, which Dew's package index (AshishKumar4/dew-wheels) lists once Dew's pin moves to them; nothing
+# here writes that index. Every six hours it looks for a release upstream has tagged that this fork carries no
+# stack for, and hands that pair (or a `rehearse` pair) to the fleet composer as a compose request: it never moves
+# the stack branch nor publishes. Run by hand with `publish` once a stack is reviewed, it stages its release's one
+# approved artifact set: the jax wheel, tested installed and out of its source tree, on its release (jax-VERSION),
+# beside the CUDA and PJRT plugins of every supported Python and machine its plugin release (plugin-VERSION) holds.
+# With `test`, it tests a candidate's ref.
 #
 # Code it fetched or built (the stack, its tests, their dependencies, jax's build backend) runs only in jobs that hold
-# no write token, no storage key and no Git credential (`test`, `carry`, `assemble`); what they made reaches the jobs
-# that write (`candidate` pushes a Git bundle, `issue` opens an issue naming the run, `index` publishes files) as
-# artifacts, and those jobs run nothing of it (Dew ledger 6204). Inputs reach a shell as environment variables, each
-# checked against its form.
+# no write token and no Git credential (`test`, `carry`, `assemble`); what they made reaches the one job that writes
+# (`stage`, which uploads to a release) as artifacts, and it runs nothing of it (Dew ledger 6204). Inputs reach a
+# shell as environment variables, each checked against its form.
 name: patch stack
 
 on:
@@ -31,12 +27,6 @@ on:
       test:
         description: "a candidate stack's ref to test, its release's stock jaxlib beside it, e.g. release/0.12.0.1.post44-candidate (no push, no publish)"
         required: false
-      yank:
-        description: "mark these wheels yanked, instead of looking for a new release, e.g. \"jax-0.12.0.post7-py3-none-any.whl\""
-        required: false
-      reason:
-        description: "why the wheels in `yank` are yanked, shown by installers"
-        required: false
       token:
         description: "a token the run's name carries, by which a dispatcher (dew/release.sh) finds its own run"
         required: false
@@ -49,24 +39,14 @@ on:
       machines:
         description: "with `publish`, the machines whose native wheels it ships (default: every one, \"x86_64 aarch64\"); a machine left out keeps its earlier plugins, which a later publish of the same release adds beside"
         required: false
-      index:
-        description: "index a published release's staged wheels, e.g. 0.12.0.1.post101: only those `pins` names, byte for byte, once the pin head that uses them has passed Dew's train (instead of looking for a new release)"
-        required: false
-      pins:
-        description: "with `index`, what Dew's main pins of them: `patch_stack.py pinned` of its locks at the published commit"
-        required: false
-      staging:
-        description: "write a staged release's staging simple index, e.g. 0.12.0.1.post101 (one publish writes it after staging)"
-        required: false
 
 run-name: ${{ inputs.token && format('patch stack {0}', inputs.token) || 'patch stack' }}
 
 permissions:
   contents: read
 
-# The index's writers' one queue, each waiting its turn: a run asked while another is pending waits behind it,
-# never cancelling it (GitHub's default keeps one pending run a group; review: an automatic index of one version
-# displaced a hand's pending operation on another).
+# One queue, each run waiting its turn: a run asked while another is pending waits behind it, never cancelling it
+# (GitHub's default keeps one pending run a group; review: a scheduled run displaced a hand's pending operation).
 concurrency:
   group: patch-stack
   queue: max
@@ -146,7 +126,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: The release to carry
         id: next
-        if: inputs.publish == '' && inputs.yank == '' && inputs.index == '' && inputs.staging == ''
+        if: inputs.publish == ''
         env:
           REHEARSE: ${{ inputs.rehearse }}
         run: |
@@ -295,12 +275,10 @@ jobs:
             native/
           if-no-files-found: error
 
-  # A published release's wheels staged on GitHub releases, never indexed at publish: jax's own on jax-<version>
-  # (the stock release's own wheels, which the index must list beside a build of it, are indexed ahead through
-  # publish-package's upstream path: `index` refuses a build whose base the index lacks)
-  # (its native wheels are on plugin-<version> already). Dew's pin head locks them from there (constraints.txt's
-  # --find-links), its train runs them, and only once it has landed are they indexed (`index`), byte for byte
-  # (Main, 2026-11-15: the workflow indexed post98 and post99 before any Dew test ran on them, and post99's jaxlib
+  # A published release's wheels staged on GitHub releases, never indexed here: jax's own on jax-<version> (its
+  # native wheels are on plugin-<version> already). Dew's pin head locks them through a staging index of
+  # AshishKumar4/dew-wheels, its train runs them, and only once it has landed does dew-wheels index them, byte for
+  # byte (Main, 2026-11-15: post98 and post99 were indexed before any Dew test ran on them, and post99's jaxlib
   # crashed CPU processes for four hours of fresh installs).
   stage:
     needs: [carry, assemble]
@@ -328,7 +306,7 @@ jobs:
           commit=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/heads/release/$version" | cut -f1)
           [ -n "$commit" ] || { echo "::error::no release/$version branch"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          notes="jax $version, staged: Dew's pin head locks it from here, and it is indexed once that head has passed Dew's train (patch-stack's index)."
+          notes="jax $version, staged: Dew's pin head locks it from here, and Dew's index lists it once that head has passed Dew's train."
           if [ -n "$BASE" ]; then
             # Said plainly, so no one reads the version as a build of a released $RELEASE; the index reads the
             # last line (`Base:`) and states it on its page. Once upstream releases it, the line is rebased onto
@@ -368,176 +346,3 @@ jobs:
             gh release upload "jax-$version" --repo "$GITHUB_REPOSITORY" "$wheel"
             echo "staged $name on jax-$version; its native wheels are on their plugin release"
           fi
-
-  # A staged release's staging simple index, pypi.dewml.dev/staging/<version>/<digest>/simple/, beside /simple and never
-  # part of it: the fork's own projects alone (every other package resolves from /simple, its authority), each with
-  # /simple's files of it at /packages and the release's staged wheels at their GitHub assets with GitHub's sha256, so a pin head's lock names every machine's file with its hash (a find-links
-  # page gives uv the one wheel it picks: uv #10308) while installs, which read /simple, get nothing until the head
-  # has landed (`index`). Written once: a page a lock may name is never rewritten (a page there with other bytes is
-  # refused).
-  staging:
-    needs: [carry, stage]
-    if: always() && needs.carry.result == 'success' && (needs.stage.result == 'success' || inputs.staging != '')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      VERSION: ${{ inputs.staging || needs.stage.outputs.version }}
-      BUCKET: ${{ secrets.R2_BUCKET }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-      INDEX: https://pypi.dewml.dev
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: dew
-          persist-credentials: false
-      - name: Write the staging index
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+\.post[0-9]+$ ]] || { echo "::error::staging: a release's version"; exit 1; }
-          mkdir -p manifests assets
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/jax-$VERSION" > "assets/jax.json"
-          # Its native wheels from the plugin release whose native code the stack holds, as assemble chose it
-          # (`patch_stack.py plugins`): its own version's, or an earlier one's for a release of Python fixes alone,
-          # which may be staged and not yet indexed (review).
-          git clone -q --filter=blob:none --branch "release/$VERSION" "https://github.com/$GITHUB_REPOSITORY.git" jax
-          plugins=$(cd jax && python3 ../dew/dew/patch_stack.py plugins "$VERSION")
-          test -n "$plugins" || { echo 'no verified native cohort for this release' >&2; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$plugins" > "assets/plugin.json"
-          # The index's projects as its root lists them; none where it has no root yet (review).
-          if aws s3 cp --endpoint-url "$R2" "s3://$BUCKET/simple/index.html" root.html > /dev/null 2> root.txt; then
-            projects=$(sed -n 's|.*<a href="\([^/"]*\)/">.*|\1|p' root.html)
-          elif grep -q "(404)" root.txt; then
-            projects=
-          else
-            cat root.txt; exit 1
-          fi
-          for project in $projects; do
-            aws s3 cp --endpoint-url "$R2" "s3://$BUCKET/packages/$project/manifest.json" "manifests/$project.json" > /dev/null
-          done
-          pages=$(python3 dew/dew/patch_stack.py staged site "$VERSION" "$INDEX" manifests assets/*.json)
-          # Each page once: R2 refuses a second put of a key (If-None-Match: *); one there already must hold these
-          # bytes, else the staging index another lock may name would change under it.
-          for page in $pages; do
-            for key in "$page" "${page}index.html"; do
-              if ! aws s3api put-object --endpoint-url "$R2" --bucket "$BUCKET" --key "$key" \
-                  --body "site/${page}index.html" --content-type text/html --if-none-match '*' > /dev/null 2> put.txt; then
-                grep -q PreconditionFailed put.txt || { cat put.txt; exit 1; }
-                aws s3 cp --endpoint-url "$R2" "s3://$BUCKET/$key" held.html > /dev/null
-                cmp -s held.html "site/${page}index.html" || { echo "::error::$key holds another page"; exit 1; }
-                echo "kept $key: the same page"
-              fi
-            done
-          done
-          echo "staging index: $INDEX/$(tail -1 <<< "$pages")"
-
-  index:
-    needs: [carry]
-    if: always() && needs.carry.result == 'success' && needs.carry.outputs.release == '' && (inputs.yank != '' || inputs.index != '')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      YANK: ${{ inputs.yank }}
-      REASON: ${{ inputs.reason }}
-      BUCKET: ${{ secrets.R2_BUCKET }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-      CUDAS: "12 13"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: dew
-          persist-credentials: false
-      - name: The index's storage is configured
-        run: |
-          for name in BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
-            [ -n "${!name}" ] || { echo "::error::the R2 secrets (R2_BUCKET, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY) are not set"; exit 1; }
-          done
-      # The release's staged wheels, into a directory of their own (no file of them lands on this job's scripts):
-      # those main's locks pin, byte for byte, sorted as assemble's artifact was (dist/ jax, native/ the rest).
-      - name: The staged wheels main pins
-        if: inputs.index != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.index }}
-          PINS: ${{ inputs.pins }}
-        run: |
-          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+\.post[0-9]+$ ]] || { echo "::error::index: a release's version"; exit 1; }
-          printf '%s' "$PINS" > pins.json
-          mkdir -p staged incoming/dist incoming/native
-          gh release download "jax-$VERSION" --repo "$GITHUB_REPOSITORY" --dir staged --pattern "*.whl"
-          # Each native version main pins, from its plugin release, where one exists (a stock version has none).
-          for pinned in $(python3 -c 'import json; print(" ".join(json.load(open("pins.json"))))'); do
-            case $pinned in jax==*) continue ;; esac
-            tag=plugin-${pinned#*==}
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir staged --pattern "*.whl" --skip-existing
-            fi
-          done
-          chosen=$(python3 dew/dew/patch_stack.py indexable pins.json "$VERSION" staged/*.whl)
-          for wheel in $chosen; do
-            case $(basename "$wheel") in jax-*) mv "$wheel" incoming/dist/ ;; *) mv "$wheel" incoming/native/ ;; esac
-          done
-          # Built on an unreleased upstream's commit (publish's `base`, its release's notes' `Base:` line): every
-          # project's page states it beside each wheel (dew/index.sh's BASE).
-          # Each build version chosen, its own release's notes' `Base:` commit where it was built on one (a native
-          # set reused from an earlier build keeps that build's; a plugin release with no jax release of its own
-          # records none, and its builds need their release's wheels), stated on its page whatever upstream has done
-          # since. Then each such release asked once whether upstream has released it (`released`), its builds waived
-          # its own wheel on `unreleased` alone; doubt stops the run.
-          bases=() unreleased=()
-          for version in $(ls incoming/dist incoming/native | sed -n 's/^[^-]*-\([0-9.]*\.post[0-9]*\)-.*\.whl$/\1/p' | sort -u); do
-            if ! body=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/jax-$version" --jq .body 2> lookup.err); then
-              grep -q "HTTP 404" lookup.err || { cat lookup.err; echo "::error::jax-$version's release could not be read"; exit 1; }
-              continue
-            fi
-            base=$(printf '%s\n' "$body" | sed -n 's/^ *Base: \([0-9a-f]\{40\}\)\r\{0,1\}$/\1/p')
-            [ -z "$base" ] || bases+=("$version=$base")
-          done
-          for release in $(printf '%s\n' "${bases[@]}" | sed -n 's/^\([0-9.]*\)\.post[0-9]*=.*$/\1/p' | sort -u); do
-            answer=$(python3 dew/dew/patch_stack.py released "$release") || answer=unknown
-            case $answer in
-              unreleased) unreleased+=("$release") ;;
-              released) echo "upstream has released $release: its builds' pages name their commits, and they need $release's own wheels" ;;
-              *) echo "::error::whether upstream has released $release could not be read"; exit 1 ;;
-            esac
-          done
-          { echo "BASES=${bases[*]}"; echo "UNRELEASED=${unreleased[*]}"; } >> "$GITHUB_ENV"
-          echo "indexing, as main pins them:"; ls incoming/dist incoming/native
-      - name: Index them
-        run: |
-          # jax (its wheels, or only the files `yank` names), then each native project, every one through
-          # dew/index.sh, which reads each wheel's name and metadata and runs nothing of it.
-          shopt -s nullglob
-          # Each project yanks the files of `yank` that are its own (a wheel's name starts with its project's,
-          # dashes as underscores): a yank reaches jaxlib and the CUDA plugins as it does jax (2026-11-15: a jaxlib
-          # that crashed CPU processes could not be yanked, `yank` reached jax alone).
-          asked=$YANK
-          own() {
-            local prefix=${1//-/_}- name
-            for name in $asked; do
-              if [[ $name == "$prefix"[0-9]* ]]; then printf '%s ' "$name"; fi
-            done
-          }
-          # jax where it has wheels or files to yank: a run that yanks only native files indexes no jax.
-          jax=(incoming/dist/*.whl)
-          yanked=$(own jax)
-          if [ ${#jax[@]} -gt 0 ] || [ -n "$yanked" ]; then
-            YANK=$yanked PACKAGE=jax bash dew/dew/index.sh site "${jax[@]}"
-          fi
-          for project in jaxlib $(for cuda in $CUDAS; do printf 'jax-cuda%s-pjrt jax-cuda%s-plugin ' "$cuda" "$cuda"; done); do
-            wheels=(incoming/native/"${project//-/_}"-*.whl)
-            yanked=$(own "$project")
-            if [ ${#wheels[@]} -gt 0 ]; then
-              YANK=$yanked bash dew/dew/index.sh site "${wheels[@]}"
-            elif [ -n "$yanked" ]; then
-              YANK=$yanked PACKAGE=$project bash dew/dew/index.sh site
-            fi
-          done

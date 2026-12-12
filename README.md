@@ -50,7 +50,8 @@ Mosaic GPU families' tests skip. Their gate is Dew's: a pin moves only on a whol
 checks `docs/installation.md` names under "Bumping JAX", and Dew's daily GPU tier runs every test a GPU can take
 on an A100 and an H100.
 
-Each stack's wheel is published to Dew's package index, beside the release's own:
+Each stack's wheels are staged on the fork's GitHub releases. Dew's package index, built from
+AshishKumar4/dew-wheels, lists them beside the release's own once Dew's pin moves to them:
 
 ```
 pip install dewml --extra-index-url https://pypi.dewml.dev/simple

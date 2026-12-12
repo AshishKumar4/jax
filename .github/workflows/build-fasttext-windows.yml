@@ -9,7 +9,7 @@
 # signed pointer-sized integer (CL's /D takes # for =). Flags alone: no file of the sdist is changed. Each wheel is
 # installed and its extension run (a supervised model trained and its prediction read) before anything leaves the
 # build; `attach` puts the tested wheels, and their sha256 list, on the release fasttext-numpy2-wheel-0.9.2-win,
-# which publish-package indexes beside PyPI's own files of 0.9.2 (`upstream`), replacing none of them.
+# which Dew's index (AshishKumar4/dew-wheels) lists beside PyPI's own files of 0.9.2, replacing none of them.
 name: build fasttext windows
 
 on:

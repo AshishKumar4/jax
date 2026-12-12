@@ -84,7 +84,7 @@ jobs:
           token: ${{ github.token }}
 
   # Each wheel's core metadata (PEP 658), FILE.metadata beside it on the release, read from the attached wheel
-  # itself: a release's staging index (patch_stack.py's `staged`) states it, so a lock resolving from that index
+  # itself: a release's staging index (AshishKumar4/dew-wheels) states it, so a lock resolving from that index
   # reads each wheel's METADATA alone and fetches no wheel (Dew's train 1273: 35 locks at once, each fetching
   # every staged wheel of every machine, were refused by GitHub's releases). One already beside its wheel stands,
   # and none is ever replaced. Run whatever the attach's outcome, so an ask of no assets ('[]') writes a release's

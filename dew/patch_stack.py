@@ -6,8 +6,7 @@ release to the next.
     python dew/patch_stack.py tests RELEASE     # the stack's own test files, in a clone holding jax-vRELEASE
     python dew/patch_stack.py plugins VERSION   # the plugin release the stack at VERSION ships beside its jax
     python dew/patch_stack.py fixes [--topic T] [--status S]   # the fixes the stack carries, by its manifest
-    python dew/patch_stack.py index MANIFEST SITE FILE...   # the package index, FILEs added to MANIFEST
-    python dew/patch_stack.py index MANIFEST SITE --yank FILE... --reason WHY   # FILEs yanked (PEP 592)
+    python dew/patch_stack.py released RELEASE  # whether upstream has released RELEASE
 
 `next` reads the releases upstream has tagged (jax-vX.Y.Z) and the stacks this fork carries
 (vX.Y.Z-cache-key-pool-fingerprints) and prints the newest stack's release and the newest release, where
@@ -51,17 +50,13 @@ where neither is, and its plugins are to be built (dew/build_plugin.sh).
 from __future__ import annotations
 
 import argparse
-import hashlib
-import html
 import json
 import os
 import re
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
-import zipfile
 from pathlib import Path
 
 import release_identity
@@ -349,163 +344,13 @@ def following() -> str:
     return f"{stacks[-1]} {newest}"
 
 
-SDIST = ".tar.gz"
-"""A source distribution's suffix (PEP 625): NAME-VERSION.tar.gz."""
-
-
-def metadata(file: Path) -> bytes:
-    """A distribution's core metadata: a wheel's .dist-info/METADATA (PEP 658), a source distribution's PKG-INFO
-    (its top folder's, PEP 643)."""
-    if file.name.endswith(SDIST):
-        with tarfile.open(file) as archive:
-            (name,) = [member.name for member in archive.getmembers()
-                       if member.name.count("/") == 1 and member.name.endswith("/PKG-INFO")]
-            found = archive.extractfile(name)
-            assert found is not None
-            return found.read()
-    with zipfile.ZipFile(file) as archive:
-        (name,) = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
-        return archive.read(name)
-
-
-def version_of(name: str) -> str:
-    """The version a distribution's file name states: a wheel's second field (PEP 427), a source distribution's
-    last (PEP 625)."""
-    return name.removesuffix(SDIST).rsplit("-", 1)[1] if name.endswith(SDIST) else name.split("-")[1]
-
-
-def index(manifest: Path, site: Path, files: list[Path], yank: list[str] = (), reason: str = "",
-          package: str = "jax", projects: list[str] = (), bases: dict[str, str] | None = None,
-          unreleased: set[str] = frozenset()) -> None:
-    """The index's pages under `site` for `package`, PEP 503's simple API: simple/<package>/index.html, each
-    file linked with its digest, its Requires-Python and its metadata's digest (PEP 658, the metadata beside it
-    as FILE.metadata), and simple/index.html, which lists `package` and the index's other `projects`, so one
-    package's publish keeps the others listed. `manifest` keeps every file of `package` the index has listed, so
-    a run adds its own to them; a file it lists already is never replaced, as an installer may hold its
-    digest. Each new FILE is copied, with its metadata, under site/packages/<package> and named on stdout.
-
-    Each file named in `yank`, one the manifest lists, is marked yanked for `reason` (PEP 592's
-    data-yanked): an installer resolving a range passes it over, and one pinned to exactly it still gets it.
-
-    `bases` names, for each build version (X.postN) of `files` built on an upstream jax-ml/jax commit (patch-stack's
-    publish `base`, its release's notes' `Base:` line), that commit: its page says so beside each of its files, so
-    no one reads X.postN as a build of a released X, whatever upstream has done since. Such a build of a release
-    upstream has proven unreleased (`unreleased`: `released`'s answer) needs no wheel of X here, as no index anywhere
-    holds one for a lock to pin; every other build among `files` needs its release's."""
-    listed = json.loads(manifest.read_text()) if manifest.is_file() else {}
-    unlisted = sorted(set(yank) - set(listed))
-    if unlisted:
-        raise SystemExit(f"cannot yank {', '.join(unlisted)}: the index does not list it")
-    for name in yank:
-        listed[name]["yanked"] = reason
-    # A build (X.postN) beside its base release's own wheel (X): an installer that finds the package here looks
-    # for every version here (uv's first-index rule), so a lock pinning X stops resolving without it (Main,
-    # 2026-10-28: qwix 0.1.8.post1 alone broke every environment main's lock built).
-    # Checked for the builds this run adds alone: each listed one was when it was added, and a run that yanks or
-    # adds another's must not stop on it (review: a yank of a base build's wheel could not run).
-    bases = bases or {}
-    incoming = {version_of(file.name) for file in files if file.name not in listed}
-    versions = {version_of(name) for name in listed} | incoming
-
-    def waived(version: str) -> bool:
-        """Whether build `version` is on a commit of a release upstream has proven unreleased."""
-        return version in bases and version.split(".post")[0] in unreleased
-
-    bare = sorted({version.split(".post")[0] for version in incoming if ".post" in version and not waived(version)}
-                  - versions)
-    if bare:
-        raise SystemExit(f"cannot index {package}'s builds of {', '.join(bare)}: the index lacks those releases' "
-                         "own wheels, which an installer finding the package here then cannot resolve; index "
-                         "them with it")
-    packages = site / "packages" / package
-    packages.mkdir(parents=True, exist_ok=True)
-    for file in files:
-        if file.name in listed:
-            print(f"kept {file.name}: listed already", file=sys.stderr)
-            continue
-        print(file.name)
-        (packages / file.name).write_bytes(file.read_bytes())
-        core = metadata(file)
-        python = next((line.split(":", 1)[1].strip() for line in core.decode().splitlines()
-                       if line.startswith("Requires-Python:")), "")
-        # A wheel's metadata served beside it (PEP 658); a source distribution's PKG-INFO may leave fields to its
-        # build (PEP 643), so none is served for it, an installer building it reading its own.
-        sdist = file.name.endswith(SDIST)
-        if not sdist:
-            (packages / f"{file.name}.metadata").write_bytes(core)
-        listed[file.name] = {"sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
-                             **({} if sdist else {"metadata_sha256": hashlib.sha256(core).hexdigest()}),
-                             "requires_python": python,
-                             **({"base": bases[version]} if (version := version_of(file.name)) in bases
-                                else {})}
-    manifest.write_text(json.dumps(listed, indent=1, sort_keys=True) + "\n")
-    links = "".join(
-        f'<a href="../../packages/{package}/{name}#sha256={entry["sha256"]}"'
-        f' data-requires-python="{html.escape(entry["requires_python"])}"'
-        + (f' data-dist-info-metadata="sha256={entry["metadata_sha256"]}"'
-           f' data-core-metadata="sha256={entry["metadata_sha256"]}"' if "metadata_sha256" in entry else "")
-        + (f' data-yanked="{html.escape(entry["yanked"])}"' if "yanked" in entry else "")
-        + f'>{name}</a>'
-        + (f' built on upstream jax-ml/jax commit {entry["base"]}, not on a released '
-           f'{version_of(name).split(".post")[0]}' if "base" in entry else "")
-        + '<br>\n'
-        for name, entry in sorted(listed.items()))
-    (site / "simple" / package).mkdir(parents=True, exist_ok=True)
-    root(site, [package, *projects])
-    (site / "simple" / package / "index.html").write_text(PAGE.format(title=f"Links for {package}", body=links))
-
-
-PAGE = ('<!DOCTYPE html>\n<html><head><meta name="pypi:repository-version" content="1.1">'
-        "<title>{title}</title></head>\n<body><h1>{title}</h1>\n{body}</body></html>\n")
-"""A page of PEP 503's simple API (PEP 629's repository version 1.1: PEP 658's and 714's metadata attributes)."""
-
-
-STAGED = ("jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt", "jax-cuda13-plugin", "jax-cuda13-pjrt")
-"""The projects a release stages on its GitHub releases before Dew's index lists them (`indexable`)."""
-
-
-def canonical(name: str) -> str:
-    """A project's name as PEP 503 normalizes it."""
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
-def pinned(locks: list[str]) -> dict[str, set[str]]:
-    """What Dew's locks (`uv pip compile --generate-hashes` files, given as their text) pin of STAGED: each
-    `project==version` (its name normalized, its extras dropped), the sha256 of every file the locks allow for it
-    (every machine's and Python's)."""
-    pins: dict[str, set[str]] = {}
-    for text in locks:
-        for block in re.split(r"\n(?=[^\s#-])", text):
-            found = re.match(r"([A-Za-z0-9_.-]+)(?:\[[^]]*\])?==([^\s;\\]+)", block)
-            if found and canonical(found[1]) in STAGED:
-                pins.setdefault(f"{canonical(found[1])}=={found[2]}", set()).update(
-                    re.findall(r"--hash=sha256:([0-9a-f]{64})", block))
-    return pins
-
-
-def unindexed(pins: dict[str, set[str]], pages: dict[str, str]) -> list[str]:
-    """The jax versions Dew's main pins (`pinned`) whose release the index holds not whole: some project and version
-    main pins (jax, jaxlib or a CUDA plugin) of which its project's page (`pages`, each project's HTML, none where
-    the index has no page for it) lists no wheel. A release whose pin head has passed its train, to be indexed
-    (`indexable`) as it lands, never by a hand that remembers (2026-11-17: main pinned post104, then post106, and
-    the site's build failed to resolve each until a hand indexed it); one whose index stopped partway, its jax
-    listed and a plugin not, among them (review)."""
-    missing = False
-    for pin in pins:
-        project, _, version = pin.partition("==")
-        prefix = f"{project.replace('-', '_')}-{version}-"
-        listed = re.findall(r">([^<]+\.whl)<", pages.get(project, ""))
-        missing = missing or not any(name.startswith(prefix) for name in listed)
-    return sorted(pin.partition("==")[2] for pin in pins if pin.startswith("jax==")) if missing else []
-
-
 def released(release: str) -> str:
     """`released` where upstream has released `release` (jax-ml/jax holds its tag, or PyPI a jax of it), `unreleased`
     where both prove it has not (git's exit 2 for no such ref, PyPI's 404), and `unknown` where either cannot be
     reached (any other error fails the command, which its callers read as unknown): a failed lookup proves nothing,
-    and a build on a commit is waived its release's own wheel on proof alone (review: a lookup's failure read as an
-    absent release would let a base build shadow a released stock one). Its caller reads the word, never an exit
-    status, which an uncaught error shares."""
+    and a publish builds on an upstream commit only on proof that its release is unreleased (review: a lookup's
+    failure read as an absent release would let a base build shadow a released stock one). Its caller reads the word,
+    never an exit status, which an uncaught error shares."""
     import urllib.error
     import urllib.request
 
@@ -524,99 +369,6 @@ def released(release: str) -> str:
     return "unreleased" if tag.returncode == 2 else "unknown"
 
 
-def indexable(pins: dict[str, set[str]], wheels: list[Path], version: str) -> list[Path]:
-    """Of a release's staged `wheels`, those Dew's main pins (`pinned`), byte for byte, to be indexed: a wheel of a
-    pinned project and version whose sha256 the pin does not allow is refused (the bytes differ from what main's train
-    ran), as is a set in which main pins no jax of `version` (a pin head that uses the release has not landed); a
-    wheel main does not pin is left unindexed."""
-    if f"jax=={version}" not in pins:
-        raise SystemExit(f"main's locks pin no jax=={version}: its pin head has not landed, so nothing is indexed")
-    chosen = []
-    for wheel in wheels:
-        project, wheel_version = wheel.name.split("-")[:2]
-        pin = f"{canonical(project)}=={wheel_version}"
-        # A wheel's file name holds its project as the wheel spec normalizes it (lowercase, underscores), which the
-        # index step's per-project globs read; another spelling is refused, never left out unsaid (review).
-        if pin in pins and project != canonical(project).replace("-", "_"):
-            raise SystemExit(f"{wheel.name}: its project is not spelled as a wheel's file name normalizes it")
-        if pin not in pins:
-            continue
-        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-        if digest not in pins[pin]:
-            raise SystemExit(f"{wheel.name}'s sha256 {digest} is none main's locks pin for {pin}: refused")
-        chosen.append(wheel)
-    return chosen
-
-
-def staged(site: Path, version: str, base: str, manifests: dict[str, dict], assets: list[dict]) -> list[str]:
-    """A staging simple index of release `version`, under site/staging/<version>/<digest>/simple/: the fork's own
-    projects (STAGED) alone, each with the files Dew's index lists of it (`manifests`, as index() keeps them: linked
-    absolutely at `base`, their yanks kept) and the release's staged wheels of it (`assets`: GitHub's {name, digest,
-    browser_download_url} of each, from `gh api releases/tags/<tag>`, linked at the asset with GitHub's sha256). A
-    lock of the pin head that uses the release resolves those from it, every file of every machine hashed (a
-    find-links page gives uv the one wheel it picks: uv #10308), and every other package from /simple, which stays its
-    authority (a later release or yank there is seen: Main, 2026-11-16); installs read /simple, which gets nothing
-    until that head has landed (`indexable`). `<digest>` names the pages' content, so a page is never rewritten under
-    a path a lock names. The pages written, relative to `site`."""
-    pages: dict[str, list[str]] = {}
-    for project, listed in manifests.items():
-        if project not in STAGED:
-            continue
-        pages[project] = [
-            f'<a href="{base}/packages/{project}/{name}#sha256={entry["sha256"]}"'
-            f' data-requires-python="{html.escape(entry["requires_python"])}"'
-            + core_metadata(entry.get("metadata_sha256"))
-            + (f' data-yanked="{html.escape(entry["yanked"])}"' if "yanked" in entry else "")
-            + f'>{name}</a><br>\n' for name, entry in sorted(listed.items())]
-    # A wheel's core metadata, where its release holds it beside it (attach-plugin.yml's FILE.metadata).
-    beside = {found["name"].removesuffix(".metadata"): found.get("digest") or "" for found in assets
-              if found["name"].endswith(".whl.metadata")}
-    for asset in sorted(assets, key=lambda found: found["name"]):
-        name = asset["name"]
-        if not name.endswith(".whl"):
-            continue
-        digest = asset.get("digest") or ""
-        if not digest.startswith("sha256:"):
-            raise SystemExit(f"{name}: GitHub states no sha256 of it, so no page can name its digest")
-        project = canonical(name.split("-")[0])
-        if project not in STAGED or name in manifests.get(project, {}):
-            continue
-        held = beside.get(name, "")
-        pages.setdefault(project, []).append(
-            f'<a href="{asset["browser_download_url"]}#sha256={digest.removeprefix("sha256:")}"'
-            + core_metadata(held.removeprefix("sha256:") if held.startswith("sha256:") else None)
-            + f'>{name}</a><br>\n')
-    rendered = {project: PAGE.format(title=f"Links for {project}", body="".join(links))
-                for project, links in sorted(pages.items())}
-    rendered[""] = PAGE.format(title="Simple index",
-                               body="".join(f'<a href="{name}/">{name}</a><br>\n' for name in sorted(pages)))
-    digest = hashlib.sha256("".join(f"{name}\0{page}\0" for name, page in sorted(rendered.items())).encode())
-    prefix = f"staging/{version}/{digest.hexdigest()[:16]}/simple/"
-    written = []
-    for project, page in rendered.items():
-        (site / prefix / project).mkdir(parents=True, exist_ok=True)
-        (site / prefix / project / "index.html").write_text(page)
-        written.append(prefix + (f"{project}/" if project else ""))
-    return sorted(written, key=lambda page: (page == prefix, page))
-
-
-def core_metadata(digest: str | None) -> str:
-    """A link's PEP 658 and 714 attributes for a wheel whose core metadata lies beside it as FILE.metadata, of
-    sha256 `digest`; none where it has none, which an installer then reads from the wheel itself: a lock of a
-    staging index without them fetched every staged wheel of every machine from GitHub's releases, and 35 at
-    once were refused (Dew's train 1273)."""
-    if digest is None:
-        return ""
-    return f' data-dist-info-metadata="sha256={digest}" data-core-metadata="sha256={digest}"'
-
-
-def root(site: Path, projects: list[str]) -> None:
-    """The index's root page, site/simple/index.html, listing each of `projects`."""
-    (site / "simple").mkdir(parents=True, exist_ok=True)
-    listing = "".join(f'<a href="{name}/">{name}</a><br>\n' for name in sorted(set(projects)))
-    (site / "simple" / "index.html").write_text(PAGE.format(title="Simple index", body=listing))
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(prog="patch_stack.py")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -631,39 +383,9 @@ def main() -> int:
     listing = commands.add_parser("fixes", help="the fixes the stack carries, by its manifest")
     listing.add_argument("--topic")
     listing.add_argument("--status")
-    indexing = commands.add_parser("index")
-    indexing.add_argument("manifest", type=Path)
-    indexing.add_argument("site", type=Path)
-    indexing.add_argument("files", type=Path, nargs="*")
-    indexing.add_argument("--yank", nargs="+", default=[], metavar="FILE", help="the listed files to mark yanked")
-    indexing.add_argument("--reason", default="", help="why they are yanked, shown by installers")
-    indexing.add_argument("--package", default="jax", help="the package the files and the manifest are of")
-    indexing.add_argument("--projects", nargs="*", default=[], help="the index's other packages, for its root")
-    indexing.add_argument("--bases", nargs="*", default=[], metavar="VERSION=COMMIT",
-                          help="each build version built on an upstream commit, and the commit")
-    indexing.add_argument("--unreleased", nargs="*", default=[], metavar="RELEASE",
-                          help="the releases upstream has proven unreleased (`released`)")
     commands.add_parser("released", help="say `released` where upstream has released RELEASE (its tag or PyPI's "
                         "jax), `unreleased` where both prove it has not, `unknown` where either cannot be read"
                         ).add_argument("release")
-    pinning = commands.add_parser("pinned", help="what Dew's locks pin of the staged projects, for `indexable`")
-    pinning.add_argument("locks", type=Path, nargs="+")
-    missing = commands.add_parser("unindexed", help="the jax versions main pins whose release the index lacks")
-    missing.add_argument("pins", type=Path, help="`pinned`'s output")
-    missing.add_argument("pages", type=Path, help="a directory of <project>.html, the index's page of each")
-    choosing = commands.add_parser("indexable", help="the staged wheels main pins, byte for byte")
-    choosing.add_argument("pins", type=Path, help="`pinned`'s output")
-    choosing.add_argument("version", help="the release's jax version, e.g. 0.12.0.1.post101")
-    choosing.add_argument("wheels", type=Path, nargs="*")
-    staging = commands.add_parser("staged", help="a release's staging simple index, beside /simple")
-    staging.add_argument("site", type=Path)
-    staging.add_argument("version")
-    staging.add_argument("base", help="the index's address, e.g. https://pypi.dewml.dev")
-    staging.add_argument("manifests", type=Path, help="a directory of <project>.json, each project's manifest")
-    staging.add_argument("assets", type=Path, nargs="+", help="each release's `gh api releases/tags/<tag>` JSON")
-    rooting = commands.add_parser("root")
-    rooting.add_argument("site", type=Path)
-    rooting.add_argument("--projects", nargs="*", default=[], help="every package the root lists")
     args = parser.parse_args()
     if args.command == "next":
         print(following())
@@ -676,31 +398,6 @@ def main() -> int:
         return 0
     if args.command == "fixes":
         print("\n".join(fixes(json.loads(MANIFEST.read_text()), args.topic, args.status)))
-        return 0
-    if args.command == "pinned":
-        print(json.dumps({pin: sorted(digests) for pin, digests in sorted(pinned([lock.read_text() for lock in
-                                                                                  args.locks]).items())}))
-        return 0
-    if args.command == "unindexed":
-        pins = {pin: set(digests) for pin, digests in json.loads(args.pins.read_text()).items()}
-        pages = {path.stem: path.read_text() for path in sorted(args.pages.glob("*.html"))}
-        print("\n".join(unindexed(pins, pages)))
-        return 0
-    if args.command == "indexable":
-        pins = {pin: set(digests) for pin, digests in json.loads(args.pins.read_text()).items()}
-        print("\n".join(str(wheel) for wheel in indexable(pins, args.wheels, args.version)))
-        return 0
-    if args.command == "staged":
-        manifests = {path.stem: json.loads(path.read_text()) for path in sorted(args.manifests.glob("*.json"))}
-        assets = [asset for path in args.assets for asset in json.loads(path.read_text())["assets"]]
-        print("\n".join(staged(args.site, args.version, args.base, manifests, assets)))
-        return 0
-    if args.command == "root":
-        root(args.site, args.projects)
-        return 0
-    if args.command == "index":
-        index(args.manifest, args.site, args.files, args.yank, args.reason, args.package, args.projects,
-              dict(pair.split("=", 1) for pair in args.bases), set(args.unreleased))
         return 0
     if args.command == "released":
         print(released(args.release))
