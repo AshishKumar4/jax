@@ -1,0 +1,52 @@
+# The XLA unit tests behind a release's XLA patches, run on demand at a jax commit (dew/xla_unit.sh): the XLA that
+# commit builds, by XLA's own Bazel under its CPU configuration, the named test targets alone. A release's natives
+# compile its patches; this runs their tests, which no native build does.
+name: xla unit
+run-name: xla unit ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "the jax commit whose XLA (MODULE.bazel's override and patches) is tested, 40 hex"
+        required: true
+      targets:
+        description: "the XLA test targets, space-separated, e.g. //xla/hlo/transforms/simplifiers:algebraic_simplifier_test"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      REF: ${{ inputs.ref }}
+      TARGETS: ${{ inputs.targets }}
+    steps:
+      - name: The inputs, by their forms
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref: 40 hex"; exit 1; }
+          for target in $TARGETS; do
+            [[ "$target" =~ ^//xla/[A-Za-z0-9_/]+:[A-Za-z0-9_]+$ ]] || { echo "::error::$target is no XLA target"; exit 1; }
+          done
+      - uses: actions/checkout@v4
+        with:
+          path: dew
+          sparse-checkout: dew
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: jax
+          persist-credentials: false
+      - name: The XLA unit tests
+        # Bazel's output under /mnt, the runner's larger disk; Bazel itself by the runner's bazelisk.
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/xla-unit && sudo chown "$USER" /mnt/xla-unit
+          export TEST_TMPDIR=/mnt/xla-unit/tmp
+          echo "startup --output_user_root=/mnt/xla-unit/bazel" > ~/.bazelrc
+          bash dew/dew/xla_unit.sh jax /mnt/xla-unit $TARGETS
