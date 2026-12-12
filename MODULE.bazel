@@ -236,6 +236,16 @@ archive_override(
         # dot_algorithm_strength_reduction.patch's tests stating what it does: X6's products multiplied in f32,
         # F16_F16_F32 supported, a bf16 vector's exact products (Dew row 16437). Delete with that patch.
         "//third_party:xla/dot_algorithm_strength_reduction_tests.patch",
+        # Every symmetric-memory ragged-all-to-all barriered on its communicator's single counter, so two in
+        # flight at once on one rank (an async one's span holding another's) left that rank's count behind its
+        # peers' and every rank's next barrier waited for ever (Dew row 16534). Each thunk barriers on its own
+        # signal window and counter. Delete when upstream's barriers are per collective.
+        "//third_party:xla/ragged_all_to_all_thunk_barrier.patch",
+        # A captured while, conditional or dynamic slice fusion waits for the open async work of every stream an
+        # async start nested in it uses, as stream FIFO orders that start as a thunk; a captured scan ran a
+        # ragged-all-to-all beside the enclosing one still in flight (Dew row 16534). Delete when upstream's
+        # command buffer emitter orders nested async starts after their stream's open work.
+        "//third_party:xla/command_buffer_nested_async_order.patch",
     ],
 )
 

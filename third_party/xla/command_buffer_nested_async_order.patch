@@ -1,0 +1,156 @@
+diff --git a/xla/backends/gpu/runtime/command_buffer_cmd_emitter.cc b/xla/backends/gpu/runtime/command_buffer_cmd_emitter.cc
+index 4e2db0b5..fe7fdbd3 100644
+--- a/xla/backends/gpu/runtime/command_buffer_cmd_emitter.cc
++++ b/xla/backends/gpu/runtime/command_buffer_cmd_emitter.cc
+@@ -102,6 +102,57 @@ struct ConversionContext {
+     }
+     commands.Append(command);
+   }
++
++  // Appends a command whose nested thunk sequences (while condition and body,
++  // conditional branches, dynamic slice fusion) are recorded in a fresh
++  // context. As thunks, an async start nested in them runs on the same stream
++  // as this context's async work on that stream, so stream FIFO orders it after
++  // that work even while it is still in flight; e.g. a ragged all-to-all in a
++  // loop body runs after an enclosing ragged all-to-all that has not yet been
++  // joined. A fresh context cannot see this context's stream frontiers, so in
++  // kLHS the whole command waits for them instead. That is coarser than stream
++  // FIFO (body commands before the nested start wait too), and a child graph
++  // node cannot express anything finer.
++  void AppendNested(CommandSequence& commands, Command* command,
++                    const ConvertToCommandsOptions& options) {
++    if (options.synchronization_mode ==
++        CommandExecutor::SynchronizationMode::kLHS) {
++      std::vector<ExecutionStreamId> streams;
++      absl::flat_hash_set<ExecutionStreamId> seen;
++      AddNestedAsyncStreams(*command, streams, seen);
++      for (ExecutionStreamId stream : streams) {
++        auto it = async_stream_frontiers.find(stream);
++        if (it != async_stream_frontiers.end() &&
++            &it->second != current_frontier) {
++          current_frontier->insert(current_frontier->end(), it->second.begin(),
++                                   it->second.end());
++        }
++      }
++    }
++    Append(commands, command, options);
++  }
++
++  // Appends to `streams`, once each in walk order, the execution stream of
++  // every async start nested in `thunk`. DynamicSliceFusionV2Thunk hides its
++  // embedded thunks from Thunk::Walk, so they are inspected explicitly.
++  static void AddNestedAsyncStreams(
++      Thunk& thunk, std::vector<ExecutionStreamId>& streams,
++      absl::flat_hash_set<ExecutionStreamId>& seen) {
++    thunk.Walk([&](Thunk* nested) {
++      if (nested->kind() == Thunk::Kind::kAsyncStart) {
++        ExecutionStreamId stream =
++            static_cast<AsyncStartThunk*>(nested)->execution_stream_id();
++        if (seen.insert(stream).second) {
++          streams.push_back(stream);
++        }
++      } else if (nested->kind() == Thunk::Kind::kDynamicSliceFusion) {
++        for (const std::unique_ptr<Thunk>& embedded :
++             static_cast<DynamicSliceFusionV2Thunk*>(nested)->thunks()) {
++          AddNestedAsyncStreams(*embedded, streams, seen);
++        }
++      }
++    });
++  }
+ };
+ 
+ // A thunk with its concurrent region id in the case where inherited
+@@ -228,7 +279,7 @@ static absl::Status AppendCommands(ConversionContext& ctx,
+       auto& conditional_thunk = static_cast<ConditionalThunk&>(thunk);
+       ABSL_RETURN_IF_ERROR(
+           SetOrUpdateCommandBufferBranchExecutors(conditional_thunk, options));
+-      ctx.Append(cmd_sequence, &conditional_thunk, options);
++      ctx.AppendNested(cmd_sequence, &conditional_thunk, options);
+       return absl::OkStatus();
+     }
+     case Thunk::Kind::kAsyncDone: {
+@@ -260,7 +311,7 @@ static absl::Status AppendCommands(ConversionContext& ctx,
+       auto& while_thunk = static_cast<WhileThunk&>(thunk);
+       ABSL_RETURN_IF_ERROR(
+           SetOrUpdateCommandBufferExecutors(while_thunk, options));
+-      ctx.Append(cmd_sequence, &while_thunk, options);
++      ctx.AppendNested(cmd_sequence, &while_thunk, options);
+       return absl::OkStatus();
+     }
+     case Thunk::Kind::kDynamicSliceFusion: {
+@@ -272,7 +323,7 @@ static absl::Status AppendCommands(ConversionContext& ctx,
+       ABSL_RETURN_IF_ERROR(
+           dynamic_slice_fusion_thunk.SetOrUpdateCommandBufferExecutor(
+               std::move(cmds)));
+-      ctx.Append(cmd_sequence, &dynamic_slice_fusion_thunk, options);
++      ctx.AppendNested(cmd_sequence, &dynamic_slice_fusion_thunk, options);
+       return absl::OkStatus();
+     }
+     // Sequential thunk does not have any special semantics and we simply inline
+diff --git a/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc b/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc
+index 67c70658..c37db693 100644
+--- a/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc
++++ b/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc
+@@ -1509,5 +1509,62 @@ TEST_F(AsyncCommandBufferCmdEmitterTest,
+   EXPECT_TRUE(HappensBefore(commands, "main_a", "after"));
+ }
+ 
++// An async collective in flight across a while loop whose body starts another
++// async collective on the same stream: as thunks, stream FIFO runs the nested
++// one after the enclosing one, and a captured loop must keep that order (two
++// ragged all-to-alls barrier on one counter per communicator, so running them
++// concurrently deadlocks every rank). A loop without nested async work keeps
++// overlapping the enclosing collective.
++TEST_F(AsyncCommandBufferCmdEmitterTest,
++       WhileWithNestedAsyncWaitsForSameStreamAsync) {
++  BufferAllocation pred_alloc(/*index=*/1, /*size=*/sizeof(bool), /*color=*/0);
++  BufferAllocation::Slice pred(&pred_alloc, /*offset=*/0,
++                               /*size=*/sizeof(bool));
++  auto make_while = [&](absl::string_view name, ThunkSequence body,
++                        absl::string_view cond_name, int64_t cond_slot) {
++    ThunkSequence cond;
++    Kernel(cond, cond_name, cond_slot);
++    return std::make_unique<WhileThunk>(
++        NextThunkInfo(name), pred, std::move(cond), std::move(body),
++        /*trip_count=*/std::nullopt, /*devices_per_host=*/1);
++  };
++
++  ThunkSequence thunks;
++  Kernel(thunks, "before", 0);
++  ThunkSequence outer_body;
++  Kernel(outer_body, "outer_async", 1);
++  AsyncStartThunk* outer =
++      Start(thunks, CommunicationStreamId(0), std::move(outer_body));
++
++  ThunkSequence plain_body;
++  Kernel(plain_body, "plain_body", 2);
++  thunks.push_back(
++      make_while("plain_while", std::move(plain_body), "plain_cond", 3));
++
++  ThunkSequence loop_body;
++  ThunkSequence inner_body;
++  Kernel(inner_body, "inner_async", 4);
++  AsyncStartThunk* inner =
++      Start(loop_body, CommunicationStreamId(0), std::move(inner_body));
++  Done(loop_body, inner, "inner_done");
++  Kernel(loop_body, "inner_sync", 5);
++  thunks.push_back(
++      make_while("loop_while", std::move(loop_body), "loop_cond", 6));
++
++  Done(thunks, outer, "outer_done");
++  Kernel(thunks, "after", 7);
++
++  ASSERT_OK_AND_ASSIGN(CommandExecutor commands,
++                       ConvertToCommands(thunks, options_));
++  EXPECT_EQ(commands.size(), 5);
++  EXPECT_TRUE(HappensBefore(commands, "before", "outer_async"));
++  EXPECT_TRUE(HappensBefore(commands, "before", "plain_while"));
++  EXPECT_FALSE(HappensBefore(commands, "outer_async", "plain_while"));
++  EXPECT_FALSE(HappensBefore(commands, "plain_while", "outer_async"));
++  EXPECT_TRUE(HappensBefore(commands, "outer_async", "loop_while"));
++  EXPECT_TRUE(HappensBefore(commands, "plain_while", "loop_while"));
++  EXPECT_TRUE(HappensBefore(commands, "loop_while", "after"));
++}
++
+ }  // namespace
+ }  // namespace xla::gpu
