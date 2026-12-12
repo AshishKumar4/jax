@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence, Iterable
 from functools import partial
 import logging
+import re
+import string
 from typing import Any
 import types
 
@@ -975,9 +977,33 @@ def _name_lowering(ctx, x, *, name):
     _named(op, index, name)
   return [x]
 
-CHECKPOINT_NAME = "checkpoint_name/"
+CHECKPOINT_NAME = "checkpoint_name."
 """The prefix of the frontend attributes naming an op's results: one an op's
-result and name, ``checkpoint_name/<result index>/<name>``, its value empty."""
+result and name, ``checkpoint_name.<result index>.<name>`` (`checkpoint_key`),
+its value empty."""
+
+_KEPT = frozenset(string.ascii_letters + string.digits + "_-")
+
+def checkpoint_key(index: int, name: str) -> str:
+  """The frontend attribute naming result ``index`` of an op ``name``: its
+  name's every character but a letter, a digit, ``_`` or ``-`` written as
+  ``.`` and each of its UTF-8 bytes in two hex digits, so the key is one XLA's
+  HLO parser reads back from the text its printer writes (a key of
+  ``[A-Za-z_][A-Za-z0-9_.-]*``) and one name's key no other's."""
+  escaped = "".join(
+      c if c in _KEPT else "".join(f".{b:02x}" for b in c.encode())
+      for c in name)
+  return f"{CHECKPOINT_NAME}{index}.{escaped}"
+
+def checkpoint_names(keys, index: int) -> tuple[str, ...]:
+  """The names ``keys`` (an op's frontend attributes' keys) give its result
+  ``index`` (`checkpoint_key`'s), sorted."""
+  prefix = f"{CHECKPOINT_NAME}{index}."
+  return tuple(sorted(
+      re.sub(r"(?:\.[0-9a-f]{2})+",
+             lambda m: bytes.fromhex(m.group().replace(".", "")).decode(),
+             key[len(prefix):])
+      for key in keys if key.startswith(prefix)))
 
 def _defining_result(value):
   """The operation defining ``value`` and which of its results it is, through
@@ -1008,7 +1034,7 @@ def _named(op, index, name):
   attributes = (
       {a.name: a.attr for a in ir.DictAttr(op.attributes["mhlo.frontend_attributes"])}
       if "mhlo.frontend_attributes" in op.attributes else {})
-  attributes[f"{CHECKPOINT_NAME}{index}/{name}"] = ir.StringAttr.get("")
+  attributes[checkpoint_key(index, name)] = ir.StringAttr.get("")
   op.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(attributes)
 
 # Lowered in its caller's function, not a cached one of its own, where its

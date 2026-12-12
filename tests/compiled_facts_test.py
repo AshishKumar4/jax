@@ -16,11 +16,14 @@
 assignment and which call argument each entry parameter holds."""
 
 
+import re
+
 from absl.testing import absltest
 import jax
 from jax import lax
 from jax._src import ad_checkpoint
 from jax._src import test_util as jtu
+from jax._src.lib import hlo
 from jax._src.lib.mlir import ir
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
@@ -71,7 +74,7 @@ class CheckpointNameTest(jtu.JaxTestCase):
 
   def named(self, text, name, index=0):
     """The lines of ``text`` (a module, as text) naming result ``index``."""
-    key = f"{ad_checkpoint.CHECKPOINT_NAME}{index}/{name}"
+    key = ad_checkpoint.checkpoint_key(index, name)
     return [line for line in text.splitlines() if key in line]
 
   def test_a_float_value_is_named_on_an_identity_anchor_of_its_own(self):
@@ -84,6 +87,18 @@ class CheckpointNameTest(jtu.JaxTestCase):
     text = jax.jit(lambda x: checkpoint_name(jnp.tanh(x), "q,k/v")
                    ).lower(jnp.ones(4)).as_text()
     self.assertLen(self.named(text, "q,k/v"), 1)
+
+  def test_a_name_reads_back_from_the_hlo_text_xla_writes(self):
+    # XLA's HLO parser reads a frontend attribute's key only as its lexer's
+    # identifier ([A-Za-z_][A-Za-z0-9_.-]*): a name of any characters reads
+    # back, whole, from the text XLA's printer writes of the module.
+    name = "q,k/v .2e é"
+    text = jax.jit(lambda x: checkpoint_name(jnp.tanh(x), name)
+                   ).lower(jnp.ones(4)).as_text(dialect="hlo")
+    reread = hlo.hlo_module_from_text(text).to_string(
+        hlo.HloPrintOptions.short_parsable())
+    keys = re.findall(r"(checkpoint_name\.[A-Za-z0-9_.-]+)=", reread)
+    self.assertEqual(ad_checkpoint.checkpoint_names(keys, 0), (name,))
 
   def test_an_integer_result_of_a_variadic_op_names_that_result_alone(self):
     def f(keys, values):
@@ -99,9 +114,9 @@ class CheckpointNameTest(jtu.JaxTestCase):
       return ir.WalkResult.ADVANCE
 
     module.operation.walk(visit)
-    key = ad_checkpoint.CHECKPOINT_NAME + "{}/values"
-    self.assertEqual(named.get(key.format(1)), ["stablehlo.sort"])
-    self.assertNotIn(key.format(0), named)
+    self.assertEqual(named.get(ad_checkpoint.checkpoint_key(1, "values")),
+                     ["stablehlo.sort"])
+    self.assertNotIn(ad_checkpoint.checkpoint_key(0, "values"), named)
 
   def test_a_name_on_one_of_two_calls_of_one_body_names_that_call_alone(self):
     # Two calls of one jaxpr share a lowered body; XLA inlines each into a
