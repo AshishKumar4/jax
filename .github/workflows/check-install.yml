@@ -157,4 +157,8 @@ jobs:
             [[ "$id" =~ ^tests/[A-Za-z0-9_/]+\.py(::[A-Za-z0-9_]+)*(\[[A-Za-z0-9_.,-]+\])?$ ]] || { echo "::error::tests: $id is no node id"; exit 1; }
           done
           root=$(dirname "$(find "$RUNNER_TEMP/archive" -maxdepth 2 -name pyproject.toml | head -1)")
-          cd "$root" && python -m pytest -q -p no:cacheprovider -n auto $TESTS
+          cd "$root"
+          # The recordings a test reads that git does not hold, fetched anonymously by their pins and checked by
+          # sha256 (tools/fetched_fixtures.py), as Dew's own CI fills them before its tests.
+          python tools/fetched_fixtures.py fetch
+          python -m pytest -q -p no:cacheprovider -n auto $TESTS
