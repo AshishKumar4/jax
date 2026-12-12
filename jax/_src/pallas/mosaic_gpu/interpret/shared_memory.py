@@ -61,8 +61,11 @@ def _to_int(x):
   2. By io_callback at runtime with tuples of jax or NumPy array scalars
   3. By the user at runtime with python integer tuples
   """
-  # NumPy's and Python's first: every callback rebuilds its threads and
-  # locations from NumPy scalars, and `jax.Array`'s check is the slowest.
+  # Python's, NumPy's, then the rest: a thread built from another's IDs is
+  # given Python ints, every callback rebuilds its threads and locations from
+  # NumPy scalars, and `jax.Array`'s check is the slowest.
+  if type(x) is int:
+    return x
   if isinstance(x, (np.ndarray, np.generic)):
     return x.item()
   if isinstance(x, int):
@@ -157,7 +160,17 @@ class Warpgroup:
     self.block_id = _to_int(block_id)
     self.warpgroup_id = _to_int(warpgroup_id)
 
-  def warp(self, warp_id: int) -> Warp:
+  def warp(self, warp_id: int | jax.Array) -> Warp:
+    warp_id = _to_int(warp_id)
+    if (
+        type(warp_id) is int
+        and 0 <= warp_id < mosaic_gpu_core.WarpMesh._NUM_WARPS_PER_WARPGROUP
+        and _concrete(self)
+    ):
+      return _warps_of(
+          self.device_id, self.cluster_id, self.block_id, self.warpgroup_id
+      )[warp_id]
+    # A traced ID (a thread map's body over a `WarpMesh`) builds its own.
     return Warp(
         device_id=self.device_id,
         cluster_id=self.cluster_id,
@@ -166,11 +179,14 @@ class Warpgroup:
         warp_id=warp_id,
     )
 
-  def warps(self) -> list[Warp]:
-    return [
-        self.warp(i)
-        for i in range(mosaic_gpu_core.WarpMesh._NUM_WARPS_PER_WARPGROUP)
-    ]
+  def warps(self) -> tuple[Warp, ...]:
+    ids = (self.device_id, self.cluster_id, self.block_id, self.warpgroup_id)
+    if _concrete(self):
+      return _warps_of(*ids)
+    return tuple(
+        Warp(*ids, warp_id)
+        for warp_id in range(mosaic_gpu_core.WarpMesh._NUM_WARPS_PER_WARPGROUP)
+    )
 
   def warpgroup(self) -> Warpgroup:
     return self
@@ -210,12 +226,10 @@ class Warp:
     self.warp_id = _to_int(warp_id)
 
   def warpgroup(self) -> Warpgroup:
-    return Warpgroup(
-        device_id=self.device_id,
-        cluster_id=self.cluster_id,
-        block_id=self.block_id,
-        warpgroup_id=self.warpgroup_id,
-    )
+    ids = (self.device_id, self.cluster_id, self.block_id, self.warpgroup_id)
+    if _concrete(self):
+      return _warpgroup_of(*ids)
+    return Warpgroup(*ids)
 
   def __repr__(self) -> str:
     return (
@@ -235,6 +249,38 @@ class Warp:
 
 
 Thread = Warpgroup | Warp
+
+
+def _concrete(thread: Thread) -> bool:
+  """Whether `thread`'s warpgroup IDs are Python ints, not tracers (a thread
+  a kernel's trace builds from its thread map's IDs)."""
+  return (
+      type(thread.device_id) is int
+      and type(thread.cluster_id) is int
+      and type(thread.block_id) is int
+      and type(thread.warpgroup_id) is int
+  )
+
+
+# A warpgroup's own and its warps, one object each a process: a barrier's
+# checks look up a warpgroup's threads at each deallocation and wait, and
+# building them was most of a scope's cost. No thread's IDs change once it is
+# built.
+@functools.cache
+def _warpgroup_of(
+    device_id: int, cluster_id: int, block_id: int, warpgroup_id: int
+) -> Warpgroup:
+  return Warpgroup(device_id, cluster_id, block_id, warpgroup_id)
+
+
+@functools.cache
+def _warps_of(
+    device_id: int, cluster_id: int, block_id: int, warpgroup_id: int
+) -> tuple[Warp, ...]:
+  return tuple(
+      Warp(device_id, cluster_id, block_id, warpgroup_id, warp_id)
+      for warp_id in range(mosaic_gpu_core.WarpMesh._NUM_WARPS_PER_WARPGROUP)
+  )
 
 
 class GPULoggingInfo(interpret_utils.LoggingInfo):
@@ -349,10 +395,20 @@ class HostAllocationKey(HostAllocationRequest):
   buffer_id: int
 
   def __eq__(self, other: object) -> bool:
-    return (
-        isinstance(other, HostAllocationKey)
-        and super().__eq__(other)
-        and self.buffer_id == other.buffer_id
+    # The request's fields and the buffer's, compared at once: shared memory
+    # looks a key up at nearly every step of an interpreted kernel.
+    return isinstance(other, HostAllocationKey) and (
+        self.memory_space_id,
+        self.device_id,
+        self.block_id,
+        self.thread_id,
+        self.buffer_id,
+    ) == (
+        other.memory_space_id,
+        other.device_id,
+        other.block_id,
+        other.thread_id,
+        other.buffer_id,
     )
 
   def __iter__(self):
