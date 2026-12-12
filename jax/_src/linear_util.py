@@ -162,19 +162,21 @@ _publishing = threading.Lock()
 
 
 def publish_stores(stores, values) -> None:
-  """`stores` filled from `values` (stores `with_fresh_stores` made, a call
-  of it filled), whole: where another call published first, its values stand
-  (a transformation's auxiliary output is a function of what it traced), so
-  a reader never takes one call's value and another's."""
-  def held(store) -> bool:
-    return bool(store._store if isinstance(store, EqualStore) else store)
+  """`stores` set from `values` (stores `with_fresh_stores` made, a call of
+  it filled), whole: one traced call's values replace what an earlier call
+  published, as a call traced otherwise (a custom_vjp forward at other
+  symbolic zeros) states other auxiliary outputs, and a reader after a call
+  reads that call's; never one store's value from one call and another's from
+  another. Each store's value is replaced in one assignment, never emptied on
+  the way, so a reader concurrent with a publication (a kept pullback beside a
+  memoized retrace) reads the earlier value or the later one."""
+  def held(store) -> Store:
+    return store._store if isinstance(store, EqualStore) else store
 
   with _publishing:
     for store, value in zip(stores, values):
-      if store is None or not held(value):
-        continue
-      if not held(store) or isinstance(store, EqualStore):
-        store.store(value.val)  # An EqualStore checks a second value alike.
+      if store is not None:
+        held(store)._val = held(value)._val
 
 
 class WrappedFun:

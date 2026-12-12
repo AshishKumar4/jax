@@ -21,6 +21,7 @@ import functools
 from functools import partial
 import itertools as it
 import re
+import sys
 import unittest
 import textwrap
 import threading
@@ -43,6 +44,7 @@ from jax._src import config
 from jax._src import core
 from jax._src import hijax
 from jax._src import jaxpr_util
+from jax._src import linear_util as lu
 from jax._src import literals
 from jax._src import custom_derivatives
 from jax._src.lax import eval_jaxpr
@@ -4245,6 +4247,77 @@ class CustomVJPTest(jtu.JaxTestCase):
       return out
 
     g(1.)  # doesn't crash
+
+  def test_a_staged_forward_states_the_residuals_of_the_zeros_it_was_asked_at(self):
+    # A staged custom_vjp's forward, asked at alternating symbolic zeros (the
+    # second ask of each a memoized trace), states the residual tree of the
+    # zeros asked last, never the first trace's.
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+
+    def f_fwd(x, y):
+      res = (x.value,) if y.perturbed else ()
+      return x.value * y.value, res
+
+    def f_bwd(res, ct):
+      return ct, ct
+
+    f.defvjp(f_fwd, f_bwd, symbolic_zeros=True)
+    (eqn,) = jax.make_jaxpr(f)(1., 2.).eqns
+    if "fwd_jaxpr_thunk" not in eqn.params:
+      self.skipTest("custom_vjp3 stages its forward as a jaxpr, no thunk")
+    thunk, out_trees = eqn.params["fwd_jaxpr_thunk"], eqn.params["out_trees"]
+    residuals = {}
+    for zeros in [(True, False), (True, True), (True, False), (True, True)]:
+      thunk.call_wrapped(*zeros)
+      _, res_tree, _ = out_trees()
+      self.assertEqual(residuals.setdefault(zeros, res_tree), res_tree)
+    self.assertNotEqual(residuals[(True, False)], residuals[(True, True)])
+
+  @jtu.thread_unsafe_test()  # sets the interpreter's switch interval
+  def test_a_kept_reader_never_finds_a_memoized_retraces_trees_empty(self):
+    # A pullback kept from a staged custom_vjp reads the published trees while
+    # another thread asks the memoized forward again: each read finds trees,
+    # never a store emptied while a hit republishes it.
+    @jax.custom_vjp
+    def f(x, y):
+      return x * y
+
+    def f_fwd(x, y):
+      return x.value * y.value, (x.value, y.value)
+
+    f.defvjp(f_fwd, lambda res, ct: (ct * res[1], ct * res[0]),
+             symbolic_zeros=True)
+    (eqn,) = jax.make_jaxpr(f)(1., 2.).eqns
+    if "fwd_jaxpr_thunk" not in eqn.params:
+      self.skipTest("custom_vjp3 stages its forward as a jaxpr, no thunk")
+    thunk, out_trees = eqn.params["fwd_jaxpr_thunk"], eqn.params["out_trees"]
+    patterns = [(True, True), (True, False)]
+    for zeros in patterns:
+      thunk.call_wrapped(*zeros)
+    stop, errors = threading.Event(), []
+
+    def ask():
+      while not stop.is_set():
+        for zeros in patterns:
+          thunk.call_wrapped(*zeros)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    asking = threading.Thread(target=ask)
+    asking.start()
+    try:
+      for _ in range(20_000):
+        try:
+          out_trees()
+        except lu.StoreException as e:
+          errors.append(e)
+    finally:
+      stop.set()
+      asking.join()
+      sys.setswitchinterval(interval)
+    self.assertEqual(errors, [])
 
   def test_symbolic_zeros_remat(self):
     @jax.custom_vjp
