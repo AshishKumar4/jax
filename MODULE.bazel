@@ -262,6 +262,10 @@ archive_override(
         # stripes each update across blocks by bytes, up to about 128 a launch. Delete at the rebase onto an XLA
         # holding 2ef79d4a.
         "//third_party:xla/ragged_all_to_all_striped_copies.patch",
+        # Upstream's b3f4251d: the built-in TopK kernel's warps returned before its barrier, so warp 0 could merge
+        # before the others wrote, and a row's offset wrapped past 2^32 elements; a top_k took wrong values. Delete
+        # at the rebase onto an XLA holding b3f4251d.
+        "//third_party:xla/topk_kernel_barrier_and_wide_offsets.patch",
     ],
 )
 
