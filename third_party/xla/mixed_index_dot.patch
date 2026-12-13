@@ -137,15 +137,6 @@ index 1660697d..9a4277be 100644
  #include "xla/hlo/testlib/test.h"
  #include "xla/literal.h"
  #include "xla/primitive_util.h"
-@@ -306,7 +307,7 @@ TEST_P(ScatterDeterminismExpanderTest,
-       operand = f32[3, 3] constant({{0, 0, 0}, {0, 0, 0}, {0, 0, 0}})
-       indices = $0[3, 2] constant({{0, 0}, {1, 1}, {2,2}})
-       updates = f32[3] constant({2, 1, 3})
--      ROOT scatter.48 = f32[3,3] scatter(operand, indices, updates),
-+      ROOT scatter.48 = f32[] scatter(operand, indices, updates),
-         update_window_dims={}, inserted_window_dims={0, 1},
-         scatter_dims_to_operand_dims={0, 1}, index_vector_dim=1,
-         to_apply=scatter_computation
 @@ -333,6 +334,59 @@ TEST_P(ScatterDeterminismExpanderTest,
    EXPECT_EQ(actual_result, expected_result);
  }
