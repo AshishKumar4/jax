@@ -206,6 +206,12 @@ def kernel_hash(module: ir.Module) -> bytes:
       binary=True, enable_debug_info=False, assume_verified=True
   )
   assert isinstance(kernel_text, bytes)
+  return _named(kernel_text)
+
+
+def _named(kernel_text: bytes) -> bytes:
+  """The digest of `kernel_text`, a kernel's bytes with no source location,
+  held against another kernel's text under it."""
   kernel_id = hashlib.sha256(kernel_text).digest()
   # Note that this is technically only a half measure. Someone might load a
   # compiled module with a hash collision from disk. But that's so unlikely with
@@ -263,11 +269,21 @@ class SerializedKernel:
 
 
 def serialized_kernel(
-    module: ir.Module, forward_compatible: bool
+    module: ir.Module, forward_compatible: bool, *, located: bool = True
 ) -> SerializedKernel:
   """`module` as its custom call holds it, the serde pass run over `module`
-  in place (`FWD_COMPAT_IR_VERSION` where `forward_compatible`)."""
+  in place (`FWD_COMPAT_IR_VERSION` where `forward_compatible`).
+
+  A lowering provider's module (`located=False`), made to stand for another
+  process's call of it, has its debug info stripped in place first (an
+  operation an inline Mosaic GPU builder made may still name a file) and is
+  named by its serialized bytes; any other by its operations alone
+  (`kernel_hash`), its serialized bytes keeping their locations.
+  """
   has_communication = _has_communication(module)
+  if not located:
+    passmanager.PassManager.parse(
+        "builtin.module(strip-debuginfo)", module.context).run(module.operation)
   module = _run_serde_pass(
       module,
       serialize=True,
@@ -296,7 +312,7 @@ def serialized_kernel(
   bytecode_buffer = io.BytesIO()
   module.operation.write_bytecode(bytecode_buffer, desired_version=0)
   module_asm = bytecode_buffer.getvalue()
-  kernel_id = kernel_hash(module)
+  kernel_id = kernel_hash(module) if located else _named(module_asm)
 
   if dump_basename_attr is not None:
     module.operation.attributes[dump_basename_attr_name] = dump_basename_attr

@@ -218,8 +218,8 @@ def lower_unpipelined_jaxpr_to_module(
         inputs=inputs,
     )
   assert result.module is not None
-  kernel = mgpu_core.serialized_kernel(result.module,
-                                      request.forward_compatible)
+  kernel = mgpu_core.serialized_kernel(
+      result.module, request.forward_compatible, located=False)
   result = dataclasses.replace(result, serialized=kernel)
   provider.store(request, serialized(result))
   return result
