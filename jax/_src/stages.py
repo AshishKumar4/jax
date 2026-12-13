@@ -380,8 +380,11 @@ def _per_argument(num_leaves: int, num_inputs: int, kept_var_idx, held,
   over as it was traced, then the call's arguments.
   """
   leading = num_inputs - num_leaves
-  rank = {index: r for r, index in enumerate(sorted(kept_var_idx))}
-  return [held[rank[index]] if index in rank else dropped(index)
+  entries = iter(held)
+  for index in range(leading):
+    if index in kept_var_idx:
+      next(entries)  # A kept constant's.
+  return [next(entries) if index in kept_var_idx else dropped(index)
           for index in range(leading, num_inputs)]
 
 
