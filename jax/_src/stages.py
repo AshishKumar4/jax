@@ -369,6 +369,22 @@ def make_args_info(in_tree, in_avals, donate_argnums):
       for i, aval in enumerate(flat_avals)])
 
 
+def _per_argument(num_leaves: int, num_inputs: int, kept_var_idx, held,
+                  dropped):
+  """Each of a call's ``num_leaves`` argument leaves' entry of ``held``, a
+  lowering's or executable's per-input list: its kept inputs in order, then the
+  mutable arrays it closed over. ``dropped(index)`` for an argument it pruned.
+
+  ``num_inputs`` counts its inputs before pruning (``AllArgsInfo``), which
+  ``kept_var_idx`` indexes: the constants hoisted out of the program or closed
+  over as it was traced, then the call's arguments.
+  """
+  leading = num_inputs - num_leaves
+  rank = {index: r for r, index in enumerate(sorted(kept_var_idx))}
+  return [held[rank[index]] if index in rank else dropped(index)
+          for index in range(leading, num_inputs)]
+
+
 class CompiledCallParams(NamedTuple):
   executable: Executable
   no_kwargs: bool
@@ -633,6 +649,14 @@ class Traced(Stage):
             _private_parameters: mlir.LoweringParameters | None = None):
     """Lower to compiler input, returning a ``Lowered`` instance."""
     from jax._src.pjit import _pjit_lower  # pyrefly: ignore[missing-import]
+    if core.trace_state_clean():
+      # Out of every trace, a tracer it closed over escaped the trace that made
+      # it, as a call of it finds; its lowering would take that tracer as a
+      # leading argument no compiled call passes.
+      for const in self._consts:
+        if isinstance(const, core.Tracer):
+          raise core.escaped_tracer_error(
+              const, f"{self.fun_name} closed over it as it was traced.")
     lo = self.lojax
     fin = lo.finalize()
     if _private_parameters is None:
@@ -745,19 +769,12 @@ class Lowered(Stage):
 
   @property
   def in_avals(self):
-    # Including dead args, but not the const_args hoisted ahead of them, which
-    # the lowering's avals, kept indices and args info all lead with.
-    nr_const_args = len(getattr(self._lowering, "const_args", ()))
-    in_avals_ = self._lowering.compile_args["global_in_avals"][nr_const_args:]
-    kept_var_idx = self._lowering.compile_args["kept_var_idx"]
-    non_dce_avals = (
-        self._lowering.compile_args["all_args_info"].in_avals[nr_const_args:])
-    if self.in_tree.num_leaves > len(in_avals_):
-      iter_in_avals = iter(in_avals_)
-      in_avals_ = [
-          next(iter_in_avals) if i + nr_const_args in kept_var_idx
-          else a for i, a in zip(range(self.in_tree.num_leaves), non_dce_avals)]
-    return self.in_tree.unflatten(in_avals_)
+    # Including dead args, but not the constants ahead of them.
+    compile_args = self._lowering.compile_args
+    every = compile_args["all_args_info"].in_avals
+    return self.in_tree.unflatten(_per_argument(
+        self.in_tree.num_leaves, len(every), compile_args["kept_var_idx"],
+        compile_args["global_in_avals"], every.__getitem__))
 
   @property
   def out_info(self):  # PyTree of OutInfo
@@ -934,9 +951,9 @@ class Compiled(Stage):
     of the module needs this map. ``None`` for an executable that states no
     such map (not a ``MeshExecutable`` holding its unloaded executable).
 
-    Its entry parameters are its ordered effects' tokens, then the arguments
-    it keeps (its const args first), then its mutable arrays'; refused
-    (ValueError) where they do not count the module's.
+    Its entry parameters are its ordered effects' tokens, then the inputs it
+    keeps (the constants ahead of the arguments first), then its mutable
+    arrays'; refused (ValueError) where they do not count the module's.
     """
     from jax._src.interpreters import pxla  # pxla imports this module.
 
@@ -948,7 +965,7 @@ class Compiled(Stage):
     tokens = len(unloaded.ordered_effects)
     kept = sorted(unloaded.kept_var_idx)
     mutable = 0 if unloaded.mut is None else len(unloaded.mut.in_mut)
-    consts = len(self._params.const_args)
+    consts = len(unloaded.all_args_info.in_avals) - self.in_tree.num_leaves
     module, = executable.xla_extension_executable().hlo_modules()
     count = len(xc.XlaComputation(module.as_serialized_hlo_module_proto())
                 .program_shape().parameter_shapes())
@@ -963,16 +980,16 @@ class Compiled(Stage):
 
   @property
   def in_avals(self):
-    # Including dead args, but not const_args
-    nr_const_args = len(self._params.const_args)
-    in_avals_ = self._executable.in_avals[nr_const_args:]  # pyrefly: ignore[missing-attribute]
-    if self.in_tree.num_leaves > len(in_avals_):
-      iter_in_avals = iter(in_avals_)
-      non_dce_avals = self._executable._all_args_info.in_avals[nr_const_args:]  # pyrefly: ignore[missing-attribute]
-      in_avals_ = [
-          next(iter_in_avals) if i + nr_const_args in self._executable._kept_var_idx # pyrefly: ignore[missing-attribute]
-          else a for i, a in zip(range(self.in_tree.num_leaves), non_dce_avals)]
-    return self.in_tree.unflatten(in_avals_)
+    # Including dead args, but not the constants ahead of them.
+    every = self._executable._all_args_info.in_avals  # pyrefly: ignore[missing-attribute]
+    return self.in_tree.unflatten(self._per_argument(
+        self._executable.in_avals, every.__getitem__))  # pyrefly: ignore[missing-attribute]
+
+  def _per_argument(self, held, dropped=lambda index: None):
+    executable = self._executable
+    return _per_argument(
+        self.in_tree.num_leaves, len(executable._all_args_info.in_avals),  # pyrefly: ignore[missing-attribute]
+        executable._kept_var_idx, held, dropped)  # pyrefly: ignore[missing-attribute]
 
   @property
   def out_info(self):  # PyTree of jax.ShapeDtypeStruct
@@ -995,14 +1012,8 @@ class Compiled(Stage):
     return self._executable.runtime_executable()
 
   def _input_shardings_flat(self):
-    nr_const_args = len(self._params.const_args)
-    shardings_flat = self._executable._in_shardings[nr_const_args:]  # pyrefly: ignore[missing-attribute]
-    # Some input shardings got DCE'd
-    if self.in_tree.num_leaves > len(shardings_flat):
-      iter_shardings_flat = iter(shardings_flat)
-      shardings_flat = [next(iter_shardings_flat) if i + nr_const_args in self._executable._kept_var_idx  # pyrefly: ignore[missing-attribute]
-                        else None for i in range(self.in_tree.num_leaves)]
-    return shardings_flat
+    # None for an argument it pruned.
+    return self._per_argument(self._executable._in_shardings)  # pyrefly: ignore[missing-attribute]
 
   @property
   def input_shardings(self):  # -> PyTree[sharding.Sharding]
@@ -1016,14 +1027,8 @@ class Compiled(Stage):
     return tree_util.tree_unflatten(self.out_tree, shardings_flat)
 
   def _input_layouts_flat(self):
-    nr_const_args = len(self._params.const_args)
-    layouts_flat = self._executable._xla_in_layouts[nr_const_args:]  # pyrefly: ignore[missing-attribute]
-    # Some input layouts got DCE'd
-    if self.in_tree.num_leaves > len(layouts_flat):
-      iter_layouts_flat = iter(layouts_flat)
-      layouts_flat = [next(iter_layouts_flat) if i + nr_const_args in self._executable._kept_var_idx  # pyrefly: ignore[missing-attribute]
-                      else None for i in range(self.in_tree.num_leaves)]
-    return layouts_flat
+    # None for an argument it pruned.
+    return self._per_argument(self._executable._xla_in_layouts)  # pyrefly: ignore[missing-attribute]
 
   @property
   def input_formats(self):

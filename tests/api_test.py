@@ -1220,6 +1220,65 @@ class JitTest(jtu.BufferDonationTestCase):
     self.assertEqual(lowered.in_avals, ((shaped, shaped), {}))
     self.assertEqual(lowered.in_avals, lowered.compile().in_avals)
 
+  def test_jit_lower_inputs_exclude_closed_over_tracers(self):
+    # Lowered within another trace, a program closing over that trace's value
+    # takes it ahead of its arguments; its inputs are its arguments' alone,
+    # a pruned one too.
+    x = jax.ShapeDtypeStruct((64,), np.float32)
+    shaped = core.ShapedArray((64,), np.float32)
+    read = {}
+
+    def outer(y):
+      def f(x, unused):
+        del unused
+        return x * y.sum()
+      compiled = jit(f).lower(x, x).compile()
+      read.update(lowered=jit(f).lower(x, x).in_avals,
+                  compiled=compiled.in_avals,
+                  shardings=compiled.input_shardings[0],
+                  formats=compiled.input_formats[0])
+      return y
+
+    jax.make_jaxpr(outer)(np.ones(8, np.float32))
+    self.assertEqual(read["lowered"], ((shaped, shaped), {}))
+    self.assertEqual(read["compiled"], ((shaped, shaped), {}))
+    kept, pruned = read["shardings"]
+    self.assertIsNotNone(kept)
+    self.assertIsNone(pruned)
+    self.assertIsNone(read["formats"][1].sharding)
+
+  def test_jit_lower_inputs_exclude_closed_over_refs(self):
+    # A mutable array the program closes over is an input after its arguments.
+    ref = jax.new_ref(jnp.zeros(4, np.float32))
+
+    def f(x):
+      ref[...] += x
+      return x
+
+    lowered = jit(f).lower(jnp.ones(4, np.float32))
+    compiled = lowered.compile()
+    shaped = core.ShapedArray((4,), np.float32)
+    self.assertEqual(lowered.in_avals, ((shaped,), {}))
+    self.assertEqual(compiled.in_avals, ((shaped,), {}))
+    self.assertLen(compiled.input_shardings[0], 1)
+    self.assertLen(compiled.input_formats[0], 1)
+
+  def test_jit_lower_refuses_a_tracer_its_trace_escaped(self):
+    # jit keys its trace by the function and its argument types alone, so a
+    # trace made within another, closing over that one's value, is found again
+    # outside it, where that value has escaped.
+    held = []
+    inner = jit(lambda x: x + held[-1])
+
+    @jit
+    def outer(y):
+      held.append(y)
+      return inner(y)
+
+    outer(1.0)
+    with self.assertRaises(UnexpectedTracerError):
+      inner.lower(1.0)
+
   def test_jit_lower_compile(self):
     def f(x):
       return jnp.sqrt(x ** 2) + 1.

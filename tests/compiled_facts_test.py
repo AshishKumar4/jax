@@ -45,6 +45,20 @@ class CompiledFactsTest(jtu.JaxTestCase):
     arguments = compiled.entry_arguments()
     self.assertEqual([a for a in arguments if a is not None], [0])
 
+  def test_a_closed_over_tracer_holds_no_argument(self):
+    # Compiled within another trace, closing over its value: that value is the
+    # first parameter, the call's one argument the second.
+    read = []
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+
+    def outer(y):
+      f = lambda x: x * y
+      read.append(jax.jit(f).lower(x).compile().entry_arguments())
+      return y
+
+    jax.make_jaxpr(outer)(jnp.ones(4))
+    self.assertEqual(read, [(None, 0)])
+
   @jtu.run_on_devices("cpu")
   def test_the_buffer_assignment_is_xlas_serialized(self):
     compiled = jax.jit(lambda x: x @ x.T).lower(jnp.ones((8, 4))).compile()
