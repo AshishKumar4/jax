@@ -1,0 +1,1311 @@
+diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
+index 6b9c6536..70238bdd 100644
+--- a/xla/pjrt/c/BUILD
++++ b/xla/pjrt/c/BUILD
+@@ -515,6 +515,8 @@ cc_library(
+         "//xla/tsl/framework:allocator",
+         "//xla/tsl/platform:errors",
+         "//xla/tsl/platform:statusor",
++        "//xla/util/split_proto:split_message",
++        "//xla/util/split_proto:split_proto_riegeli_options",
+         "@com_google_absl//absl/base:core_headers",
+         "@com_google_absl//absl/container:flat_hash_map",
+         "@com_google_absl//absl/container:flat_hash_set",
+@@ -534,6 +536,7 @@ cc_library(
+         "@com_google_absl//absl/time",
+         "@com_google_absl//absl/types:span",
+         "@llvm-project//mlir:IR",
++        "@riegeli//riegeli/bytes:string_writer",
+         "@tsl//tsl/profiler/lib:connected_traceme",
+         "@tsl//tsl/profiler/lib:context_types_hdrs",
+         "@tsl//tsl/profiler/lib:traceme",
+diff --git a/xla/pjrt/c/pjrt_c_api_helpers.cc b/xla/pjrt/c/pjrt_c_api_helpers.cc
+index f9bf9abd..77e2aa57 100644
+--- a/xla/pjrt/c/pjrt_c_api_helpers.cc
++++ b/xla/pjrt/c/pjrt_c_api_helpers.cc
+@@ -71,6 +71,8 @@ namespace pjrt {
+ constinit const absl::string_view kHloFormat = "hlo";
+ constinit const absl::string_view kMlirFormat = "mlir";
+ constinit const absl::string_view kHloWithConfigFormat = "hlo_with_config";
++constinit const absl::string_view kHloWithConfigSplitFormat =
++    "hlo_with_config_split";
+ 
+ PJRT_ClientDeleter MakeClientDeleter(const PJRT_Api* api) {
+   return [api](PJRT_Client* client) -> void {
+diff --git a/xla/pjrt/c/pjrt_c_api_helpers.h b/xla/pjrt/c/pjrt_c_api_helpers.h
+index c9099bab..757a5604 100644
+--- a/xla/pjrt/c/pjrt_c_api_helpers.h
++++ b/xla/pjrt/c/pjrt_c_api_helpers.h
+@@ -49,6 +49,9 @@ namespace pjrt {
+ constinit extern const absl::string_view kHloFormat;
+ constinit extern const absl::string_view kMlirFormat;
+ constinit extern const absl::string_view kHloWithConfigFormat;
++// An HloModuleProtoWithConfig as a split proto (ReadSplitProto), for a module
++// past the 2 GiB a serialized proto holds.
++constinit extern const absl::string_view kHloWithConfigSplitFormat;
+ 
+ using PJRT_ClientDeleter = std::function<void(PJRT_Client*)>;
+ 
+diff --git a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
+index 6086685f..f7ecde97 100644
+--- a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
++++ b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
+@@ -19,6 +19,7 @@ limitations under the License.
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -47,6 +48,7 @@ limitations under the License.
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/IR/MLIRContext.h"
+ #include "mlir/IR/OwningOpRef.h"
++#include "riegeli/bytes/string_writer.h"
+ #include "tsl/profiler/lib/connected_traceme.h"
+ #include "tsl/profiler/lib/context_types.h"
+ #include "tsl/profiler/lib/traceme.h"
+@@ -90,6 +92,8 @@ limitations under the License.
+ #include "xla/tsl/platform/errors.h"
+ #include "xla/tsl/platform/statusor.h"
+ #include "xla/util.h"
++#include "xla/util/split_proto/split_message.h"
++#include "xla/util/split_proto/split_proto_riegeli_options.h"
+ #include "xla/xla.pb.h"
+ #include "xla/xla_data.pb.h"
+ 
+@@ -2007,8 +2011,6 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
+     PJRT_Executable_OptimizedProgram_Args* args) {
+   PJRT_RETURN_IF_ERROR(VerifyOptimizedProgramArgs(args));
+   PJRT_Program* program = args->program;
+-  program->format = kHloWithConfigFormat.data();
+-  program->format_size = kHloWithConfigFormat.size();
+   PJRT_ASSIGN_OR_RETURN(std::shared_ptr<xla::HloModule> hlo_module,
+                         GetOptimizedProgramModule(args));
+   // Each distinct backend config once, as in a serialized executable: a large
+@@ -2016,28 +2018,35 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
+   // many sites, past what a proto holds once per site.
+   xla::HloModuleProtoWithConfig proto = hlo_module->ToProtoWithConfig(
+       xla::HloProtoOptions{/*deduplicate_backend_config=*/true});
++  // A module past what a serialized proto holds is a split proto.
++  const size_t proto_bytes = proto.ByteSizeLong();
++  std::string split;
++  absl::string_view format = kHloWithConfigFormat;
++  if (proto_bytes > std::numeric_limits<int>::max()) {
++    PJRT_RETURN_IF_ERROR(xla::WriteSplitMessage(
++        proto, std::make_unique<riegeli::StringWriter<>>(&split),
++        xla::GetSplitProtoRiegeliOptions(xla::SplitProtoCompression::kNone)));
++    format = kHloWithConfigSplitFormat;
++  }
++  program->format = format.data();
++  program->format_size = format.size();
++  const size_t code_size = split.empty() ? proto_bytes : split.size();
+   if (program->code == nullptr) {
+-    program->code_size = proto.ByteSizeLong();
+-    if (program->code_size >= 2ull * 1024 * 1024 * 1024) {
+-      return StatusToPjRtError(xla::ResourceExhausted(
+-          "HLO program serialization would require more than the max "
+-          "supported protobuff size of 2 GiB."));
+-    }
+-    return nullptr;
+-  } else {
+-    if (program->code_size < proto.ByteSizeLong()) {
+-      return StatusToPjRtError(
+-          xla::InvalidArgument("`program->code_size` %d < required bytes %d",
+-                               program->code_size, proto.ByteSizeLong()));
+-    }
+-    bool succeeded = proto.SerializeToArray(program->code, program->code_size);
+-    if (!succeeded) {
+-      return StatusToPjRtError(
+-          xla::ResourceExhausted("HLO program serialization exceeds max "
+-                                 "supported protobuff size of 2 GiB."));
+-    }
++    program->code_size = code_size;
+     return nullptr;
+   }
++  if (program->code_size < code_size) {
++    return StatusToPjRtError(
++        xla::InvalidArgument("`program->code_size` %d < required bytes %d",
++                             program->code_size, code_size));
++  }
++  if (!split.empty()) {
++    std::memcpy(program->code, split.data(), code_size);
++  } else if (!proto.SerializeToArray(program->code, code_size)) {
++    return StatusToPjRtError(
++        xla::Internal("HLO program serialization failed"));
++  }
++  return nullptr;
+ }
+ 
+ PJRT_Error* PJRT_Executable_Fingerprint(
+diff --git a/xla/pjrt/c_api_client/BUILD b/xla/pjrt/c_api_client/BUILD
+index a5892153..2fb96eea 100644
+--- a/xla/pjrt/c_api_client/BUILD
++++ b/xla/pjrt/c_api_client/BUILD
+@@ -122,6 +122,7 @@ cc_library(
+         "//xla/tsl/platform:errors",
+         "//xla/tsl/platform:statusor",
+         "//xla/tsl/protobuf:coordination_service_proto_cc",
++        "//xla/util/split_proto:split_proto_reader",
+         "@com_google_absl//absl/algorithm:container",
+         "@com_google_absl//absl/base",
+         "@com_google_absl//absl/base:core_headers",
+@@ -153,6 +154,7 @@ cc_library(
+         "@riegeli//riegeli/base:any",
+         "@riegeli//riegeli/bytes:read_all",
+         "@riegeli//riegeli/bytes:reader",
++        "@riegeli//riegeli/bytes:string_reader",
+     ],
+ )
+ 
+diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.cc b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
+index ae9b3cf1..81bbbeb9 100644
+--- a/xla/pjrt/c_api_client/pjrt_c_api_client.cc
++++ b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
+@@ -51,6 +51,7 @@ limitations under the License.
+ #include "mlir/IR/OwningOpRef.h"
+ #include "mlir/Pass/PassManager.h"
+ #include "mlir/Support/LogicalResult.h"
++#include "riegeli/bytes/string_reader.h"
+ #include "tsl/platform/casts.h"
+ #include "tsl/platform/fingerprint.h"
+ #include "tsl/profiler/lib/connected_traceme.h"
+@@ -120,6 +121,7 @@ limitations under the License.
+ #include "xla/tsl/platform/statusor.h"
+ #include "xla/tsl/protobuf/coordination_service.pb.h"
+ #include "xla/util.h"
++#include "xla/util/split_proto/split_proto_reader.h"
+ #include "xla/xla.pb.h"
+ #include "xla/xla_data.pb.h"
+ 
+@@ -2937,9 +2939,7 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
+   RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Executable_OptimizedProgram(&args),
+                               c_api);
+ 
+-  constexpr size_t TWO_GIBIBYTES = 2ull * 1024 * 1024 * 1024;
+   const size_t code_size = args.program->code_size;
+-  CHECK(code_size < TWO_GIBIBYTES);
+   std::string code(code_size, ' ');
+   args.program->code = code.data();
+   RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Executable_OptimizedProgram(&args),
+@@ -2947,9 +2947,11 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
+ 
+   absl::string_view program_format(program.format, program.format_size);
+   if (program_format != ::pjrt::kHloWithConfigFormat &&
++      program_format != ::pjrt::kHloWithConfigSplitFormat &&
+       program_format != ::pjrt::kMlirFormat) {
+     return xla::Internal(
+-        "expected program format `hlo_with_config` or `mlir` but got %s",
++        "expected program format `hlo_with_config`, `hlo_with_config_split` "
++        "or `mlir` but got %s",
+         program_format);
+   }
+ 
+@@ -2969,7 +2971,11 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
+   }
+ 
+   HloModuleProtoWithConfig proto;
+-  if (!proto.ParseFromString(code)) {
++  if (program_format == ::pjrt::kHloWithConfigSplitFormat) {
++    // A module past the 2 GiB a serialized proto holds.
++    ABSL_RETURN_IF_ERROR(ReadSplitProto(
++        std::make_unique<riegeli::StringReader<>>(code), proto));
++  } else if (!proto.ParseFromString(code)) {
+     return InvalidArgument("Failed to deserialize HloModuleProtoWithConfig");
+   }
+   return HloModule::CreateFromProtoWithConfig(proto,
+diff --git a/xla/util/split_proto/BUILD b/xla/util/split_proto/BUILD
+index c97b0338..340a1531 100644
+--- a/xla/util/split_proto/BUILD
++++ b/xla/util/split_proto/BUILD
+@@ -69,6 +69,7 @@ cc_library(
+         "//xla/tsl/platform:errors",
+         "@com_google_absl//absl/log",
+         "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:str_format",
+@@ -137,12 +138,58 @@ xla_cc_test(
+     ],
+ )
+ 
++cc_library(
++    name = "split_message",
++    srcs = ["split_message.cc"],
++    hdrs = ["split_message.h"],
++    # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
++    visibility = internal_visibility([
++        "//learning/brain/research/pjrt:__subpackages__",
++        "//xla:__subpackages__",
++        "//xla:friends",
++    ]),
++    deps = [
++        ":split_proto_cc",
++        ":split_proto_write_record",
++        "@com_google_absl//absl/algorithm:container",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@com_google_protobuf//:protobuf",
++        "@riegeli//riegeli/bytes:writer",
++        "@riegeli//riegeli/records:record_writer",
++    ],
++)
++
++xla_cc_test(
++    name = "split_message_test",
++    srcs = ["split_message_test.cc"],
++    deps = [
++        ":split_message",
++        ":split_proto_cc",
++        ":split_proto_reader",
++        ":split_proto_riegeli_options",
++        "//xla/service:hlo_proto_cc",
++        "//xla/service/gpu:gpu_executable_proto_cc",
++        "//xla/tsl/util/proto:parse_text_proto",
++        "//xla/tsl/util/proto:proto_matchers",
++        "@com_google_absl//absl/log:check",
++        "@com_google_absl//absl/status:status_matchers",
++        "@com_google_absl//absl/strings",
++        "@com_google_googletest//:gtest_main",
++        "@riegeli//riegeli/bytes:string_reader",
++        "@riegeli//riegeli/bytes:string_writer",
++    ],
++)
++
+ cc_library(
+     name = "split_gpu_executable_writer",
+     srcs = ["split_gpu_executable_writer.cc"],
+     hdrs = ["split_gpu_executable_writer.h"],
+     # copybara:uncomment compatible_with = ["//buildenv/target:non_prod"],
+     deps = [
++        ":split_message",
+         ":split_proto_cc",
+         ":split_proto_riegeli_options",
+         ":split_proto_write_record",
+diff --git a/xla/util/split_proto/split_gpu_executable_writer.cc b/xla/util/split_proto/split_gpu_executable_writer.cc
+index b3707603..12494d6d 100644
+--- a/xla/util/split_proto/split_gpu_executable_writer.cc
++++ b/xla/util/split_proto/split_gpu_executable_writer.cc
+@@ -34,6 +34,7 @@ limitations under the License.
+ #include "xla/service/hlo_proto_util.h"
+ #include "xla/sort_json.h"
+ #include "xla/tsl/platform/errors.h"
++#include "xla/util/split_proto/split_message.h"
+ #include "xla/util/split_proto/split_proto.pb.h"
+ #include "xla/util/split_proto/split_proto_riegeli_options.h"
+ #include "xla/util/split_proto/split_proto_write_record.h"
+@@ -43,35 +44,20 @@ namespace xla {
+ 
+ namespace {
+ 
+-SplitProtoManifest BuildManifest(int32_t num_of_contants,
+-                                 int32_t num_of_thunk_payloads) {
++// The manifest's records of the executable's two largest strings, asm_text and
++// binary, each written as its bytes.
++SplitProtoManifest BuildManifest() {
+   SplitProtoManifest manifest;
+   *manifest.mutable_result_proto_type() =
+       gpu::GpuExecutableProto::descriptor()->full_name();
+-
+   Record::FieldOverrideRecord* override_asm_text =
+       manifest.add_records()->mutable_field_override_record();
+   override_asm_text->mutable_field_path()->Add()->set_field_number(3);
+   override_asm_text->set_field_type(Record::FieldOverrideRecord::TYPE_STRING);
+-
+   Record::FieldOverrideRecord* override_binary =
+       manifest.add_records()->mutable_field_override_record();
+   override_binary->mutable_field_path()->Add()->set_field_number(4);
+   override_binary->set_field_type(Record::FieldOverrideRecord::TYPE_STRING);
+-
+-  // dnn_compiled_graphs
+-  manifest.add_records()->mutable_proto_merge_record();
+-  // constants may be quite big, so put each of them in a separate record
+-  for (int i = 0; i < num_of_contants; ++i) {
+-    manifest.add_records()->mutable_proto_merge_record();
+-  }
+-  // So are the thunks' payloads: the kernels they carry.
+-  for (int i = 0; i < num_of_thunk_payloads; ++i) {
+-    manifest.add_records()->mutable_proto_merge_record();
+-  }
+-  // The rest of the fields (i.e. the non-offloaded fields)
+-  manifest.add_records()->mutable_proto_merge_record();
+-
+   return manifest;
+ }
+ 
+@@ -170,52 +156,25 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+                                      std::unique_ptr<riegeli::Writer> writer) {
+   riegeli::RecordWriter record_writer(std::move(writer),
+                                       GetGpuSplitProtoOptions());
+-  SplitProtoManifest manifest = BuildManifest(
+-      executable.constants_size(), executable.thunk_payloads_size());
+-  TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-      WriteRecord(record_writer, manifest),
+-      "failed to write manifest in GpuExecutableProto split proto");
+-
+-  TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-      WriteRecord(record_writer, executable.asm_text()),
+-      "failed to serialize asm_text in GpuExecutableProto split proto");
++  std::string asm_text = std::move(*executable.mutable_asm_text());
+   executable.clear_asm_text();
+-  TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-      WriteRecord(record_writer, executable.binary()),
+-      "failed to serialize binary in GpuExecutableProto split proto");
++  std::string binary = std::move(*executable.mutable_binary());
+   executable.clear_binary();
+ 
+-  gpu::GpuExecutableProto dnn_graphs_wrapper;
+-  *dnn_graphs_wrapper.mutable_dnn_compiled_graphs() =
+-      std::move(executable.dnn_compiled_graphs());
++  // The fields that grow with the program in records apart from the rest:
++  // compiled graphs, constants, and thunk payloads (the kernels thunks carry),
++  // each split into records of at most kMaxSplitRecordBytes, so no record
++  // reaches the 2 GiB a proto holds however large the executable.
++  std::vector<gpu::GpuExecutableProto> apart(3);
++  *apart[0].mutable_dnn_compiled_graphs() =
++      std::move(*executable.mutable_dnn_compiled_graphs());
+   executable.clear_dnn_compiled_graphs();
+-  TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-      WriteRecord(record_writer, dnn_graphs_wrapper),
+-      "failed to serialize dnn_compiled_graphs in GpuExecutableProto split "
+-      "proto");
+-
+-  for (gpu::GpuExecutableProto::ConstantInfoProto& constant :
+-       *executable.mutable_constants()) {
+-    gpu::GpuExecutableProto constant_wrapper;
+-    *constant_wrapper.add_constants() = std::move(constant);
+-    TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-        WriteRecord(record_writer, constant_wrapper),
+-        "failed to serialize constant in GpuExecutableProto split proto");
+-  }
++  *apart[1].mutable_constants() = std::move(*executable.mutable_constants());
+   executable.clear_constants();
+-
+-  for (std::string& payload : *executable.mutable_thunk_payloads()) {
+-    gpu::GpuExecutableProto payload_wrapper;
+-    *payload_wrapper.add_thunk_payloads() = std::move(payload);
+-    TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-        WriteRecord(record_writer, payload_wrapper),
+-        "failed to serialize a thunk payload in GpuExecutableProto split "
+-        "proto");
+-  }
++  *apart[2].mutable_thunk_payloads() =
++      std::move(*executable.mutable_thunk_payloads());
+   executable.clear_thunk_payloads();
+ 
+-  // The rest of the fields (i.e. the non-offloaded fields)
+-
+   // Ideally the backend configs would always be normalized when turned into a
+   // string, but doing so now breaks many many tests, so we just do it here.
+   TF_RETURN_WITH_CONTEXT_IF_ERROR(
+@@ -228,11 +187,31 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+         ->mutable_hlo_module()
+         ->clear_id();
+   }
++  // The rest of the fields (i.e. the non-offloaded fields), split the same way.
++  apart.push_back(std::move(executable));
++
++  SplitProtoManifest manifest = BuildManifest();
++  std::vector<SplitRecord> records;
++  for (gpu::GpuExecutableProto& part : apart) {
++    ABSL_ASSIGN_OR_RETURN(std::vector<SplitRecord> part_records,
++                        SplitMessage(part));
++    for (SplitRecord& record : part_records) {
++      *manifest.add_records() = record.record;
++      records.push_back(std::move(record));
++    }
++  }
++  TF_RETURN_WITH_CONTEXT_IF_ERROR(
++      WriteRecord(record_writer, manifest),
++      "failed to write manifest in GpuExecutableProto split proto");
++  TF_RETURN_WITH_CONTEXT_IF_ERROR(
++      WriteRecord(record_writer, asm_text),
++      "failed to serialize asm_text in GpuExecutableProto split proto");
++  TF_RETURN_WITH_CONTEXT_IF_ERROR(
++      WriteRecord(record_writer, binary),
++      "failed to serialize binary in GpuExecutableProto split proto");
+   TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-      WriteRecord(record_writer, executable),
+-      "failed to serialize the rest of the fields in GpuExecutableProto "
+-      "split proto (all fields except asm_text, binary, "
+-      "dnn_compiled_graphs, constants, and thunk_payloads)");
++      WriteSplitRecords(record_writer, records),
++      "failed to serialize the records of GpuExecutableProto split proto");
+ 
+   if (!record_writer.Close()) {
+     return record_writer.status();
+diff --git a/xla/util/split_proto/split_message.cc b/xla/util/split_proto/split_message.cc
+new file mode 100644
+index 00000000..8aae8d39
+--- /dev/null
++++ b/xla/util/split_proto/split_message.cc
+@@ -0,0 +1,413 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/util/split_proto/split_message.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <memory>
++#include <numeric>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/algorithm/container.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
++#include "google/protobuf/descriptor.h"
++#include "google/protobuf/message.h"
++#include "google/protobuf/repeated_ptr_field.h"
++#include "riegeli/bytes/writer.h"
++#include "riegeli/records/record_writer.h"
++#include "xla/util/split_proto/split_proto.pb.h"
++#include "xla/util/split_proto/split_proto_write_record.h"
++
++namespace xla {
++namespace {
++
++using ::google::protobuf::FieldDescriptor;
++using ::google::protobuf::Message;
++using ::google::protobuf::Reflection;
++using FieldPathPart = Record::FieldOverrideRecord::FieldPathPart;
++using FieldPath = std::vector<FieldPathPart>;
++
++// The bytes a field's tag and length add to an element of a repeated field.
++constexpr int64_t kElementOverheadBytes = 16;
++
++FieldPath Extended(const FieldPath& path, const FieldDescriptor* field,
++                   int64_t index = -1) {
++  FieldPath extended = path;
++  FieldPathPart& part = extended.emplace_back();
++  part.set_field_number(field->number());
++  if (index >= 0) {
++    part.set_repeated_field_index(index);
++  }
++  return extended;
++}
++
++// Merges `message` into the message at `path`.
++void AddMergeRecord(std::unique_ptr<Message> message, const FieldPath& path,
++                    std::vector<SplitRecord>& records) {
++  SplitRecord& record = records.emplace_back();
++  if (path.empty()) {
++    record.record.mutable_proto_merge_record();
++  } else {
++    record.record.mutable_nested_proto_merge_record()
++        ->mutable_field_path()
++        ->Assign(path.begin(), path.end());
++  }
++  record.message = std::move(message);
++}
++
++// Sets the string at `path` to `bytes`.
++void AddOverrideRecord(std::string bytes, const FieldPath& path,
++                       std::vector<SplitRecord>& records) {
++  SplitRecord& record = records.emplace_back();
++  Record::FieldOverrideRecord& override_record =
++      *record.record.mutable_field_override_record();
++  override_record.mutable_field_path()->Assign(path.begin(), path.end());
++  override_record.set_field_type(Record::FieldOverrideRecord::TYPE_STRING);
++  record.bytes = std::move(bytes);
++}
++
++// Moves element `index` of the repeated `field` of `from` to the end of
++// `to`'s, a message of the same type.
++void MoveElement(Message& from, const FieldDescriptor* field, int index,
++                 Message& to) {
++  const Reflection* reflection = from.GetReflection();
++  switch (field->cpp_type()) {
++    case FieldDescriptor::CPPTYPE_MESSAGE: {
++      Message* added = reflection->AddMessage(&to, field);
++      added->GetReflection()->Swap(
++          added, reflection->MutableRepeatedMessage(&from, field, index));
++      return;
++    }
++    case FieldDescriptor::CPPTYPE_STRING:
++      reflection->AddString(
++          &to, field,
++          std::move(*reflection
++                         ->MutableRepeatedPtrField<std::string>(&from, field)
++                         ->Mutable(index)));
++      return;
++    case FieldDescriptor::CPPTYPE_INT32:
++      reflection->AddInt32(&to, field,
++                           reflection->GetRepeatedInt32(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_INT64:
++      reflection->AddInt64(&to, field,
++                           reflection->GetRepeatedInt64(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_UINT32:
++      reflection->AddUInt32(&to, field,
++                            reflection->GetRepeatedUInt32(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_UINT64:
++      reflection->AddUInt64(&to, field,
++                            reflection->GetRepeatedUInt64(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_DOUBLE:
++      reflection->AddDouble(&to, field,
++                            reflection->GetRepeatedDouble(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_FLOAT:
++      reflection->AddFloat(&to, field,
++                           reflection->GetRepeatedFloat(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_BOOL:
++      reflection->AddBool(&to, field,
++                          reflection->GetRepeatedBool(from, field, index));
++      return;
++    case FieldDescriptor::CPPTYPE_ENUM:
++      reflection->AddEnumValue(
++          &to, field, reflection->GetRepeatedEnumValue(from, field, index));
++      return;
++  }
++}
++
++int64_t VarintBytes(uint64_t value) {
++  int64_t bytes = 1;
++  for (; value >= 0x80; value >>= 7) {
++    ++bytes;
++  }
++  return bytes;
++}
++
++// The bytes element `index` of the repeated `field` of `message` takes on the
++// wire, its tag and length counted at most.
++int64_t ElementBytes(const Message& message, const FieldDescriptor* field,
++                     int index) {
++  const Reflection* reflection = message.GetReflection();
++  // A packed field's tag and length are the record's, counted once for it.
++  const int64_t tag = field->is_packed() ? 0 : kElementOverheadBytes;
++  switch (field->type()) {
++    case FieldDescriptor::TYPE_MESSAGE:
++    case FieldDescriptor::TYPE_GROUP:
++      return reflection->GetRepeatedMessage(message, field, index)
++                 .ByteSizeLong() +
++             kElementOverheadBytes;
++    case FieldDescriptor::TYPE_STRING:
++    case FieldDescriptor::TYPE_BYTES: {
++      std::string scratch;
++      return reflection
++                 ->GetRepeatedStringReference(message, field, index, &scratch)
++                 .size() +
++             kElementOverheadBytes;
++    }
++    case FieldDescriptor::TYPE_INT32:
++      // A negative int32 is ten bytes, as its int64.
++      return tag + VarintBytes(static_cast<uint64_t>(static_cast<int64_t>(
++                       reflection->GetRepeatedInt32(message, field, index))));
++    case FieldDescriptor::TYPE_INT64:
++      return tag + VarintBytes(static_cast<uint64_t>(
++                       reflection->GetRepeatedInt64(message, field, index)));
++    case FieldDescriptor::TYPE_UINT32:
++      return tag + VarintBytes(
++                       reflection->GetRepeatedUInt32(message, field, index));
++    case FieldDescriptor::TYPE_UINT64:
++      return tag + VarintBytes(
++                       reflection->GetRepeatedUInt64(message, field, index));
++    case FieldDescriptor::TYPE_ENUM:
++      return tag + VarintBytes(static_cast<uint64_t>(static_cast<int64_t>(
++                       reflection->GetRepeatedEnumValue(message, field, index))));
++    case FieldDescriptor::TYPE_SINT32:
++    case FieldDescriptor::TYPE_SINT64:
++      // Zigzag encoded: no more than its magnitude's bytes and one bit.
++      return tag + 10;
++    case FieldDescriptor::TYPE_BOOL:
++      return tag + 1;
++    case FieldDescriptor::TYPE_FIXED32:
++    case FieldDescriptor::TYPE_SFIXED32:
++    case FieldDescriptor::TYPE_FLOAT:
++      return tag + 4;
++    case FieldDescriptor::TYPE_FIXED64:
++    case FieldDescriptor::TYPE_SFIXED64:
++    case FieldDescriptor::TYPE_DOUBLE:
++      return tag + 8;
++  }
++  return tag + 10;
++}
++
++// A map entry's key, encoded so that its bytes order as the key does.
++std::string OrderedKey(const Message& entry) {
++  const FieldDescriptor* key = entry.GetDescriptor()->map_key();
++  const Reflection* reflection = entry.GetReflection();
++  auto big_endian = [](uint64_t value) {
++    std::string bytes(8, '\0');
++    for (int i = 7; i >= 0; --i, value >>= 8) {
++      bytes[i] = static_cast<char>(value & 0xff);
++    }
++    return bytes;
++  };
++  constexpr uint64_t kSignBit = uint64_t{1} << 63;
++  switch (key->cpp_type()) {
++    case FieldDescriptor::CPPTYPE_STRING:
++      return reflection->GetString(entry, key);
++    case FieldDescriptor::CPPTYPE_INT32:
++      return big_endian(static_cast<uint64_t>(static_cast<int64_t>(
++                            reflection->GetInt32(entry, key))) ^
++                        kSignBit);
++    case FieldDescriptor::CPPTYPE_INT64:
++      return big_endian(
++          static_cast<uint64_t>(reflection->GetInt64(entry, key)) ^ kSignBit);
++    case FieldDescriptor::CPPTYPE_UINT32:
++      return big_endian(reflection->GetUInt32(entry, key));
++    case FieldDescriptor::CPPTYPE_UINT64:
++      return big_endian(reflection->GetUInt64(entry, key));
++    case FieldDescriptor::CPPTYPE_BOOL:
++      return big_endian(reflection->GetBool(entry, key) ? 1 : 0);
++    default:
++      return std::string();
++  }
++}
++
++absl::Status Split(std::unique_ptr<Message> message, const FieldPath& path,
++                   int64_t max_record_bytes, std::vector<SplitRecord>& records);
++
++// Splits `piece`, a message holding only `field` of the message at `path`,
++// into records merged after what stayed in that message.
++absl::Status SplitField(std::unique_ptr<Message> piece,
++                        const FieldDescriptor* field, const FieldPath& path,
++                        int64_t max_record_bytes,
++                        std::vector<SplitRecord>& records) {
++  const int64_t piece_bytes = piece->ByteSizeLong();
++  if (piece_bytes <= max_record_bytes) {
++    AddMergeRecord(std::move(piece), path, records);
++    return absl::OkStatus();
++  }
++  const Reflection* reflection = piece->GetReflection();
++  if (!field->is_repeated()) {
++    if (field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE) {
++      return Split(std::unique_ptr<Message>(
++                       reflection->ReleaseMessage(piece.get(), field)),
++                   Extended(path, field), max_record_bytes, records);
++    }
++    if (field->cpp_type() == FieldDescriptor::CPPTYPE_STRING) {
++      AddOverrideRecord(reflection->GetString(*piece, field),
++                        Extended(path, field), records);
++      return absl::OkStatus();
++    }
++    return absl::InternalError(absl::StrCat(
++        "a scalar field ", field->full_name(), " exceeds a record"));
++  }
++  // The elements in order, as many to a record as fit. Only this field's
++  // records add its elements, so an element's index here is its index in the
++  // result.
++  const int size = reflection->FieldSize(*piece, field);
++  // A map's entries in key order, so its records are the same whatever order
++  // it holds them in; any other field's elements in theirs.
++  std::vector<int> order;
++  if (field->is_map()) {
++    order.resize(size);
++    std::iota(order.begin(), order.end(), 0);
++    std::vector<std::string> keys;
++    keys.reserve(size);
++    for (int index = 0; index < size; ++index) {
++      keys.push_back(
++          OrderedKey(reflection->GetRepeatedMessage(*piece, field, index)));
++    }
++    absl::c_stable_sort(order, [&](int a, int b) { return keys[a] < keys[b]; });
++  }
++  // A record's own tag and length for the field count against it too.
++  std::unique_ptr<Message> chunk(piece->New());
++  int64_t chunk_bytes = kElementOverheadBytes;
++  auto flush = [&] {
++    if (reflection->FieldSize(*chunk, field) > 0) {
++      AddMergeRecord(std::move(chunk), path, records);
++      chunk.reset(piece->New());
++      chunk_bytes = kElementOverheadBytes;
++    }
++  };
++  for (int position = 0; position < size; ++position) {
++    const int index = order.empty() ? position : order[position];
++    const int64_t element_bytes = ElementBytes(*piece, field, index);
++    if (chunk_bytes + element_bytes > max_record_bytes) {
++      flush();
++    }
++    if (element_bytes <= max_record_bytes || field->is_map()) {
++      // A map entry too large for a record is a record of its own: a path
++      // does not go through a map.
++      MoveElement(*piece, field, index, *chunk);
++      chunk_bytes += element_bytes;
++      continue;
++    }
++    // An element too large for a record: added empty, then split at its index.
++    if (field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE) {
++      reflection->AddMessage(chunk.get(), field);
++      flush();
++      std::unique_ptr<Message> element(
++          reflection->GetRepeatedMessage(*piece, field, index).New());
++      element->GetReflection()->Swap(
++          element.get(),
++          reflection->MutableRepeatedMessage(piece.get(), field, index));
++      ABSL_RETURN_IF_ERROR(Split(std::move(element),
++                                 Extended(path, field, index),
++                                 max_record_bytes, records));
++    } else {
++      reflection->AddString(chunk.get(), field, std::string());
++      flush();
++      AddOverrideRecord(
++          std::move(*reflection
++                         ->MutableRepeatedPtrField<std::string>(piece.get(),
++                                                                field)
++                         ->Mutable(index)),
++          Extended(path, field, index), records);
++    }
++  }
++  flush();
++  return absl::OkStatus();
++}
++
++absl::Status Split(std::unique_ptr<Message> message, const FieldPath& path,
++                   int64_t max_record_bytes,
++                   std::vector<SplitRecord>& records) {
++  int64_t remaining = message->ByteSizeLong();
++  if (remaining <= max_record_bytes) {
++    AddMergeRecord(std::move(message), path, records);
++    return absl::OkStatus();
++  }
++  const Reflection* reflection = message->GetReflection();
++  std::vector<const FieldDescriptor*> fields;
++  reflection->ListFields(*message, &fields);
++  // Each field moves to a message of its own, to be measured; the largest stay
++  // apart until what is left fits, and the rest move back.
++  std::vector<std::pair<std::unique_ptr<Message>, const FieldDescriptor*>>
++      pieces;
++  for (const FieldDescriptor* field : fields) {
++    std::unique_ptr<Message> piece(message->New());
++    reflection->SwapFields(message.get(), piece.get(), {field});
++    pieces.emplace_back(std::move(piece), field);
++  }
++  std::vector<int64_t> bytes;
++  for (const auto& [piece, field] : pieces) {
++    bytes.push_back(piece->ByteSizeLong());
++  }
++  std::vector<int> order(pieces.size());
++  std::iota(order.begin(), order.end(), 0);
++  std::stable_sort(order.begin(), order.end(),
++                   [&](int a, int b) { return bytes[a] > bytes[b]; });
++  std::vector<int> apart;
++  for (int i : order) {
++    if (remaining <= max_record_bytes) {
++      reflection->SwapFields(message.get(), pieces[i].first.get(),
++                             {pieces[i].second});
++    } else {
++      remaining -= bytes[i];
++      apart.push_back(i);
++    }
++  }
++  AddMergeRecord(std::move(message), path, records);
++  for (int i : apart) {
++    ABSL_RETURN_IF_ERROR(SplitField(std::move(pieces[i].first),
++                                    pieces[i].second, path, max_record_bytes,
++                                    records));
++  }
++  return absl::OkStatus();
++}
++
++}  // namespace
++
++absl::StatusOr<std::vector<SplitRecord>> SplitMessage(
++    Message& message, int64_t max_record_bytes) {
++  std::unique_ptr<Message> taken(message.New());
++  taken->GetReflection()->Swap(taken.get(), &message);
++  std::vector<SplitRecord> records;
++  ABSL_RETURN_IF_ERROR(
++      Split(std::move(taken), FieldPath(), max_record_bytes, records));
++  return records;
++}
++
++absl::Status WriteSplitMessage(Message& message,
++                               std::unique_ptr<riegeli::Writer> writer,
++                               riegeli::RecordWriterBase::Options options,
++                               int64_t max_record_bytes) {
++  riegeli::RecordWriter record_writer(std::move(writer), std::move(options));
++  SplitProtoManifest manifest;
++  manifest.set_result_proto_type(message.GetDescriptor()->full_name());
++  ABSL_ASSIGN_OR_RETURN(std::vector<SplitRecord> records,
++                        SplitMessage(message, max_record_bytes));
++  for (const SplitRecord& record : records) {
++    *manifest.add_records() = record.record;
++  }
++  ABSL_RETURN_IF_ERROR(WriteRecord(record_writer, manifest));
++  ABSL_RETURN_IF_ERROR(WriteSplitRecords(record_writer, records));
++  if (!record_writer.Close()) {
++    return record_writer.status();
++  }
++  return absl::OkStatus();
++}
++
++}  // namespace xla
+diff --git a/xla/util/split_proto/split_message.h b/xla/util/split_proto/split_message.h
+new file mode 100644
+index 00000000..93e8df5d
+--- /dev/null
++++ b/xla/util/split_proto/split_message.h
+@@ -0,0 +1,84 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#ifndef XLA_UTIL_SPLIT_PROTO_SPLIT_MESSAGE_H_
++#define XLA_UTIL_SPLIT_PROTO_SPLIT_MESSAGE_H_
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "google/protobuf/message.h"
++#include "riegeli/bytes/writer.h"
++#include "riegeli/records/record_writer.h"
++#include "xla/util/split_proto/split_proto.pb.h"
++#include "xla/util/split_proto/split_proto_write_record.h"
++
++namespace xla {
++
++// The most bytes SplitMessage puts in a record, well under the 2 GiB a proto
++// holds: only a piece that does not split further is larger, a map entry or a
++// string (a string is a record of raw bytes, of any size).
++inline constexpr int64_t kMaxSplitRecordBytes = int64_t{1} << 30;
++
++// One record of a split message: its manifest entry and its contents, a
++// message of the type at the record's path, or a string field's bytes.
++struct SplitRecord {
++  Record record;
++  std::unique_ptr<google::protobuf::Message> message;
++  std::string bytes;
++};
++
++// Splits `message`, which it empties, into records that rebuild it merged in
++// order into an empty message of its type (ReadSplitProto), each of at most
++// `max_record_bytes` but for a piece that does not split further. A message
++// that fits is one plain merge record. A larger one keeps its smaller fields in
++// one record and sends its largest fields to records of their own: a message
++// field split the same way at its path, a repeated field's elements in order,
++// as many to a record as fit (an element too large for one split at its
++// index), a string too large for one as a record of its bytes.
++absl::StatusOr<std::vector<SplitRecord>> SplitMessage(
++    google::protobuf::Message& message,
++    int64_t max_record_bytes = kMaxSplitRecordBytes);
++
++// Writes the contents of `records` in order; their manifest entries are the
++// caller's to write first.
++template <typename Dest>
++absl::Status WriteSplitRecords(riegeli::RecordWriter<Dest>& record_writer,
++                               const std::vector<SplitRecord>& records) {
++  for (const SplitRecord& record : records) {
++    absl::Status status =
++        record.message != nullptr ? WriteRecord(record_writer, *record.message)
++                                  : WriteRecord(record_writer, record.bytes);
++    if (!status.ok()) {
++      return status;
++    }
++  }
++  return absl::OkStatus();
++}
++
++// Writes `message`, which it empties, as a split proto: a manifest naming its
++// type, then SplitMessage's records.
++absl::Status WriteSplitMessage(google::protobuf::Message& message,
++                               std::unique_ptr<riegeli::Writer> writer,
++                               riegeli::RecordWriterBase::Options options,
++                               int64_t max_record_bytes = kMaxSplitRecordBytes);
++
++}  // namespace xla
++
++#endif  // XLA_UTIL_SPLIT_PROTO_SPLIT_MESSAGE_H_
+diff --git a/xla/util/split_proto/split_message_test.cc b/xla/util/split_proto/split_message_test.cc
+new file mode 100644
+index 00000000..513676f6
+--- /dev/null
++++ b/xla/util/split_proto/split_message_test.cc
+@@ -0,0 +1,153 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/util/split_proto/split_message.h"
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++#include "absl/log/check.h"
++#include "absl/status/status_matchers.h"
++#include "absl/strings/str_cat.h"
++#include "riegeli/bytes/string_reader.h"
++#include "riegeli/bytes/string_writer.h"
++#include "xla/service/gpu/gpu_executable.pb.h"
++#include "xla/tsl/util/proto/parse_text_proto.h"
++#include "xla/tsl/util/proto/proto_matchers.h"
++#include "xla/util/split_proto/split_proto.pb.h"
++#include "xla/util/split_proto/split_proto_reader.h"
++#include "xla/util/split_proto/split_proto_riegeli_options.h"
++
++namespace xla {
++namespace {
++
++using ::absl_testing::IsOk;
++using ::testing::SizeIs;
++using ::tsl::proto_testing::EqualsProto;
++using ::tsl::proto_testing::ParseTextProtoOrDie;
++
++// An executable with every kind of piece SplitMessage splits at 64 bytes: a
++// long string, a repeated string with an element longer than a record, a
++// repeated message with an element longer than a record (a loop whose body
++// holds a long sequence), a map, and repeated scalars longer than a record.
++gpu::GpuExecutableProto Executable() {
++  auto executable = ParseTextProtoOrDie<gpu::GpuExecutableProto>(R"pb(
++    module_name: "a module name of some length to keep apart"
++    dnn_compiled_graphs { key: "graph_a" value: "a compiled graph" }
++    dnn_compiled_graphs { key: "graph_b" value: "another compiled graph" }
++    thunks { custom_call_thunk { target_name: "first" } }
++    thunks {
++      while_thunk {
++        trip_count: 3
++        body_thunk_sequence {
++          thunks { custom_call_thunk { target_name: "body kernel one" } }
++          thunks { custom_call_thunk { target_name: "body kernel two" } }
++          thunks { custom_call_thunk { target_name: "body kernel three" } }
++          thunks { custom_call_thunk { target_name: "body kernel four" } }
++        }
++      }
++    }
++    thunks { custom_call_thunk { target_name: "last" } }
++    thunk_payloads: "small"
++    thunk_payloads: "small too"
++  )pb");
++  executable.set_asm_text(std::string(300, 'a'));
++  executable.add_thunk_payloads(std::string(200, 'k'));
++  executable.add_thunk_payloads("after the large one");
++  auto* instruction = executable.mutable_hlo_module_with_config()
++                          ->mutable_hlo_module()
++                          ->add_computations()
++                          ->add_instructions();
++  instruction->set_name("wide");
++  for (int64_t id = 0; id < 100; ++id) {
++    instruction->add_operand_ids(id);
++  }
++  // Packed varints of different widths: ten negatives of ten bytes each, then
++  // zeros of one.
++  for (int i = 0; i < 100; ++i) {
++    instruction->mutable_literal()->add_s32s(i < 10 ? -1 : 0);
++  }
++  return executable;
++}
++
++TEST(SplitMessageTest, RecordsStayUnderTheBoundAndRebuildTheMessage) {
++  constexpr int64_t kMaxRecordBytes = 64;
++  const gpu::GpuExecutableProto original = Executable();
++  ASSERT_GT(original.ByteSizeLong(), 10 * kMaxRecordBytes);
++
++  gpu::GpuExecutableProto split = original;
++  auto records = SplitMessage(split, kMaxRecordBytes);
++  ASSERT_THAT(records, IsOk());
++  // Merge records are under the bound; a string longer than it is its bytes.
++  int strings = 0;
++  for (const SplitRecord& record : *records) {
++    if (record.message == nullptr) {
++      ++strings;
++      continue;
++    }
++    EXPECT_LE(record.message->ByteSizeLong(), kMaxRecordBytes)
++        << record.message->ShortDebugString();
++  }
++  EXPECT_EQ(strings, 2);
++
++  gpu::GpuExecutableProto written = original;
++  std::string serialized;
++  ASSERT_THAT(WriteSplitMessage(
++                  written, std::make_unique<riegeli::StringWriter<>>(&serialized),
++                  GetSplitProtoRiegeliOptions(SplitProtoCompression::kNone),
++                  kMaxRecordBytes),
++              IsOk());
++  gpu::GpuExecutableProto read;
++  ASSERT_THAT(
++      ReadSplitProto(std::make_unique<riegeli::StringReader<>>(serialized),
++                     read),
++      IsOk());
++  EXPECT_THAT(read, EqualsProto(original));
++}
++
++TEST(SplitMessageTest, AMapSplitsTheSameWhateverOrderItWasFilledIn) {
++  gpu::GpuExecutableProto forward;
++  gpu::GpuExecutableProto backward;
++  for (int i = 0; i < 40; ++i) {
++    (*forward.mutable_dnn_compiled_graphs())[absl::StrCat("graph_", i)] =
++        absl::StrCat("compiled graph ", i);
++    (*backward.mutable_dnn_compiled_graphs())[absl::StrCat("graph_", 39 - i)] =
++        absl::StrCat("compiled graph ", 39 - i);
++  }
++  auto written = [](gpu::GpuExecutableProto& executable) {
++    std::string serialized;
++    CHECK_OK(WriteSplitMessage(
++        executable, std::make_unique<riegeli::StringWriter<>>(&serialized),
++        GetSplitProtoRiegeliOptions(SplitProtoCompression::kNone),
++        /*max_record_bytes=*/128));
++    return serialized;
++  };
++  EXPECT_EQ(written(forward), written(backward));
++}
++
++TEST(SplitMessageTest, AMessageThatFitsIsOnePlainMergeRecord) {
++  gpu::GpuExecutableProto executable = Executable();
++  auto records = SplitMessage(executable);
++  ASSERT_THAT(records, IsOk());
++  ASSERT_THAT(*records, SizeIs(1));
++  EXPECT_TRUE(records->front().record.has_proto_merge_record());
++}
++
++}  // namespace
++}  // namespace xla
+diff --git a/xla/util/split_proto/split_proto.proto b/xla/util/split_proto/split_proto.proto
+index 0968fb2a..eb423ce2 100644
+--- a/xla/util/split_proto/split_proto.proto
++++ b/xla/util/split_proto/split_proto.proto
+@@ -93,8 +93,23 @@ message Record {
+     FieldDescriptorType field_type = 2;
+   }
+ 
++  // This record contains a serialized proto of the type of the message at
++  // `field_path` in the result proto (as FieldOverrideRecord's path names a
++  // field), merged into that message, which merging creates where it is not
++  // set. A path's repeated field index names an element an earlier record
++  // added; a path does not go through a map.
++  //
++  // A message too large for one record is split by field: what stays in one
++  // record, then each field that left, a field too large for one record in
++  // records merged at its path, a repeated field's elements in order, as many
++  // to a record as fit.
++  message NestedProtoMergeRecord {
++    repeated FieldOverrideRecord.FieldPathPart field_path = 1;
++  }
++
+   oneof record_type {
+     ProtoMergeRecord proto_merge_record = 2;
+     FieldOverrideRecord field_override_record = 3;
++    NestedProtoMergeRecord nested_proto_merge_record = 4;
+   }
+ }
+diff --git a/xla/util/split_proto/split_proto_reader.cc b/xla/util/split_proto/split_proto_reader.cc
+index 3e3a1828..9a2641b5 100644
+--- a/xla/util/split_proto/split_proto_reader.cc
++++ b/xla/util/split_proto/split_proto_reader.cc
+@@ -20,12 +20,15 @@ limitations under the License.
+ 
+ #include "absl/log/log.h"
+ #include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
+ #include "absl/strings/str_format.h"
+ #include "absl/strings/str_join.h"
+ #include "absl/strings/string_view.h"
+ #include "google/protobuf/descriptor.h"
+ #include "google/protobuf/message.h"
+ #include "google/protobuf/reflection.h"
++#include "google/protobuf/repeated_ptr_field.h"
+ #include "riegeli/base/any.h"
+ #include "riegeli/base/chain.h"
+ #include "riegeli/bytes/reader.h"
+@@ -51,9 +54,70 @@ absl::Status ReadRecord(riegeli::RecordReader<Src>& record_reader, T& record) {
+   return absl::OkStatus();
+ }
+ 
++using FieldPathPart = Record::FieldOverrideRecord::FieldPathPart;
++using FieldPath = google::protobuf::RepeatedPtrField<FieldPathPart>;
++
++// The field `part` names in `message`.
++absl::StatusOr<const google::protobuf::FieldDescriptor*> FieldOf(
++    const google::protobuf::Message& message, const FieldPathPart& part) {
++  const google::protobuf::FieldDescriptor* field =
++      message.GetDescriptor()->FindFieldByNumber(part.field_number());
++  if (field == nullptr) {
++    return absl::InvalidArgumentError(
++        absl::StrFormat("Field %d not found in %s", part.field_number(),
++                        message.GetTypeName()));
++  }
++  if (field->is_map() || part.index_case() == FieldPathPart::kStringMapKey ||
++      part.index_case() == FieldPathPart::kIntMapKey) {
++    return absl::UnimplementedError(
++        "Split proto paths through a map are not supported");
++  }
++  const bool indexed =
++      part.index_case() == FieldPathPart::kRepeatedFieldIndex;
++  if (field->is_repeated() != indexed) {
++    return absl::InvalidArgumentError(absl::StrFormat(
++        "Field %s is %srepeated but its path part %s an index", field->name(),
++        field->is_repeated() ? "" : "not ", indexed ? "has" : "has no"));
++  }
++  if (indexed && (part.repeated_field_index() < 0 ||
++                  part.repeated_field_index() >=
++                      message.GetReflection()->FieldSize(message, field))) {
++    return absl::InvalidArgumentError(absl::StrFormat(
++        "Element %d of field %s is not among the %d an earlier record added",
++        part.repeated_field_index(), field->name(),
++        message.GetReflection()->FieldSize(message, field)));
++  }
++  return field;
++}
++
++// The message at the first `length` parts of `path` in `proto`, created where
++// it is not set.
++absl::StatusOr<google::protobuf::Message*> MessageAt(
++    google::protobuf::Message& proto, const FieldPath& path, int length) {
++  google::protobuf::Message* message = &proto;
++  for (int i = 0; i < length; ++i) {
++    const FieldPathPart& part = path[i];
++    ABSL_ASSIGN_OR_RETURN(const google::protobuf::FieldDescriptor* field,
++                        FieldOf(*message, part));
++    if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
++      return absl::InvalidArgumentError(absl::StrFormat(
++          "Field %s on a split proto path is not a message", field->name()));
++    }
++    const google::protobuf::Reflection* reflection = message->GetReflection();
++    message = field->is_repeated()
++                  ? reflection->MutableRepeatedMessage(
++                        message, field, part.repeated_field_index())
++                  : reflection->MutableMessage(message, field);
++  }
++  return message;
++}
++
+ template <typename Src>
+ absl::Status HandleProtoMergeRecord(riegeli::RecordReader<Src>& record_reader,
+-                                    google::protobuf::Message& proto) {
++                                    google::protobuf::Message& proto,
++                                    const FieldPath& path = FieldPath()) {
++  ABSL_ASSIGN_OR_RETURN(google::protobuf::Message * message,
++                      MessageAt(proto, path, path.size()));
+   // Read the record as a `Chain` rather than a flat `string_view`: large
+   // records (e.g. HLO modules with big constants) span multiple blocks of the
+   // decoded chunk, and reading them as a flat view would force an extra copy
+@@ -65,17 +129,17 @@ absl::Status HandleProtoMergeRecord(riegeli::RecordReader<Src>& record_reader,
+                                   proto.GetTypeName());
+ 
+   TF_RETURN_WITH_CONTEXT_IF_ERROR(
+-      riegeli::ParseMessage(record_data, proto,
++      riegeli::ParseMessage(record_data, *message,
+                             riegeli::ParseMessageOptions().set_merge(true)),
+-      "Failed to parse proto merge record for ", proto.GetTypeName());
++      "Failed to parse proto merge record for ", message->GetTypeName());
+   return absl::OkStatus();
+ }
+ 
+ absl::Status ReadOverrideFieldRecord(google::protobuf::Message& proto,
+                                      std::string record_data,
+                                      const Record& record) {
+-  Record::FieldOverrideRecord override_record = record.field_override_record();
+-
++  const Record::FieldOverrideRecord& override_record =
++      record.field_override_record();
+   if (override_record.field_type() !=
+       Record::FieldOverrideRecord::TYPE_STRING) {
+     return absl::UnimplementedError(absl::StrFormat(
+@@ -87,28 +151,23 @@ absl::Status ReadOverrideFieldRecord(google::protobuf::Message& proto,
+     return absl::InvalidArgumentError(
+         "Field override record must have at least one field path part");
+   }
+-  if (override_record.field_path_size() > 1 ||
+-      override_record.field_path(0).index_case() !=
+-          Record::FieldOverrideRecord::FieldPathPart::INDEX_NOT_SET) {
+-    return absl::UnimplementedError(
+-        "Only non-repeated unnested field overrides are supported by the "
+-        "current implementation");
++  const FieldPath& path = override_record.field_path();
++  ABSL_ASSIGN_OR_RETURN(google::protobuf::Message * message,
++                      MessageAt(proto, path, path.size() - 1));
++  ABSL_ASSIGN_OR_RETURN(const google::protobuf::FieldDescriptor* field,
++                      FieldOf(*message, path[path.size() - 1]));
++  if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_STRING) {
++    return absl::InvalidArgumentError(absl::StrFormat(
++        "Field %s is not a string or bytes field", field->name()));
+   }
+-
+-  const google::protobuf::FieldDescriptor* field_descriptor =
+-      proto.GetDescriptor()->FindFieldByNumber(
+-          override_record.field_path(0).field_number());
+-  if (field_descriptor == nullptr) {
+-    return absl::InvalidArgumentError("Field not found in proto");
++  const google::protobuf::Reflection* reflection = message->GetReflection();
++  if (field->is_repeated()) {
++    reflection->SetRepeatedString(message, field,
++                                  path[path.size() - 1].repeated_field_index(),
++                                  std::move(record_data));
++  } else {
++    reflection->SetString(message, field, std::move(record_data));
+   }
+-  if (field_descriptor->is_repeated()) {
+-    return absl::UnimplementedError(absl::StrFormat(
+-        "Field override record for repeated fields is not supported by the "
+-        "current implementation"));
+-  }
+-
+-  proto.GetReflection()->SetString(&proto, field_descriptor,
+-                                   std::move(record_data));
+   return absl::OkStatus();
+ }
+ 
+@@ -159,6 +218,16 @@ absl::Status ReadSplitProto(riegeli::Any<riegeli::Reader*> reader,
+             " split proto");
+         break;
+       }
++      case Record::kNestedProtoMergeRecord: {
++        TF_RETURN_WITH_CONTEXT_IF_ERROR(
++            HandleProtoMergeRecord<>(
++                record_reader, proto,
++                record.nested_proto_merge_record().field_path()),
++            "Failed to read nested proto merge record for field path: ",
++            absl::StrJoin(record.nested_proto_merge_record().field_path(), "."),
++            " for ", proto.GetTypeName(), " split proto");
++        break;
++      }
+       case Record::kFieldOverrideRecord: {
+         TF_RETURN_WITH_CONTEXT_IF_ERROR(
+             HandleFieldOverrideRecord<>(record_reader, proto, record),

@@ -287,6 +287,11 @@ archive_override(
         # cached, and the optimized program held every backend config once per site (Dew row 16588). Each distinct
         # payload is held once. Delete when upstream interns thunk payloads and deduplicates the optimized program.
         "//third_party:xla/gpu_thunk_payloads_interned.patch",
+        # A split proto's records were whole fields, so an executable whose thunks or module passed 2 GiB could not
+        # be serialized, nor an optimized program past 2 GiB returned (Dew row 16588). Any message now splits into
+        # records under 1 GiB, nested where needed, and a large optimized program is returned split. Delete when
+        # upstream's split protos bound their records.
+        "//third_party:xla/split_proto_bounded_records.patch",
     ],
 )
 
