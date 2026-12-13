@@ -246,6 +246,11 @@ archive_override(
         # ragged-all-to-all beside the enclosing one still in flight (Dew row 16534). Delete when upstream's
         # command buffer emitter orders nested async starts after their stream's open work.
         "//third_party:xla/command_buffer_nested_async_order.patch",
+        # A while or conditional around a ragged-all-to-all is decided by its thunk on the host, its bodies still
+        # captured: a captured loop around the all-to-all's spin barriers hung every rank of an 8-GPU node with no
+        # two all-to-alls in flight, where the host-driven loop ran (Dew row 16534). Delete when upstream captures
+        # a ragged-all-to-all's loop with a run on such a node to show it.
+        "//third_party:xla/command_buffer_ra2a_control_flow_on_host.patch",
     ],
 )
 

@@ -1,0 +1,162 @@
+diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
+index a4a0b72e..5fd760b3 100644
+--- a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
++++ b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
+@@ -283,11 +283,43 @@ bool HasLoopDependentDynamicSliceFusionV2(const ThunkSequence& thunks) {
+   return has_loop_dependent_dsf;
+ }
+ 
++// Returns true if a ragged all-to-all is nested in `thunks`: control flow
++// around one stays on the host. The all-to-all's one-shot kernels synchronize
++// the ranks through device-side spin barriers, and a captured loop deciding its
++// iterations on the device (a CUDA graph conditional node) around one hung
++// every rank of an 8-GPU node where the same loop driven by the host ran. The
++// commands in the bodies are still captured, each body a command buffer of its
++// own. DynamicSliceFusionV2Thunk hides its embedded thunks from Thunk::Walk, so
++// they are inspected explicitly.
++bool ContainsRaggedAllToAll(const ThunkSequence& thunks) {
++  bool found = false;
++  for (const std::unique_ptr<Thunk>& thunk : thunks) {
++    if (found) {
++      break;
++    }
++    thunk->Walk([&](const Thunk* nested) {
++      if (nested->kind() == Thunk::kRaggedAllToAll) {
++        found = true;
++      } else if (nested->kind() == Thunk::kDynamicSliceFusion) {
++        found |= ContainsRaggedAllToAll(
++            static_cast<const DynamicSliceFusionV2Thunk*>(nested)->thunks());
++      }
++    });
++  }
++  return found;
++}
++
+ // Returns true if the WhileThunk is convertible to a command buffer operation.
+ // This requires that all thunks in both the condition and body sequences are
+ // convertible.
+ bool IsConvertible(const WhileThunk& while_thunk,
+                    const CommandBufferConfig& config) {
++  if (ContainsRaggedAllToAll(while_thunk.body_executor().thunks()) ||
++      ContainsRaggedAllToAll(while_thunk.condition_executor().thunks())) {
++    VLOG(2) << "WhileThunk is not convertible to command buffers because it "
++               "runs a ragged all-to-all";
++    return false;
++  }
+   if (HasLoopDependentDynamicSliceFusionV2(
+           while_thunk.body_executor().thunks()) &&
+       !(config.enable_loop_unroll && while_thunk.trip_count().has_value())) {
+@@ -307,6 +339,14 @@ bool IsConvertible(const WhileThunk& while_thunk,
+ // convertible.
+ bool IsConvertible(const ConditionalThunk& conditional_thunk,
+                    const CommandBufferConfig& config) {
++  if (absl::c_any_of(conditional_thunk.branch_executors(),
++                     [](const auto& branch) {
++                       return ContainsRaggedAllToAll(branch.thunks());
++                     })) {
++    VLOG(2) << "ConditionalThunk is not convertible to command buffers "
++               "because it runs a ragged all-to-all";
++    return false;
++  }
+   return absl::c_all_of(
+       conditional_thunk.branch_executors(), [&](const auto& branch) {
+         return ThunkSequenceIsConvertible(branch.thunks(), config);
+diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
+index a755ba32..99a15ff3 100644
+--- a/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
++++ b/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
+@@ -2304,6 +2304,94 @@ TEST(CommandBufferConversionPassTest, UsesSliceSizeForRaggedAllToAll) {
+   }
+ }
+ 
++// A ragged all-to-all inside a loop: the loop stays a thunk deciding its
++// iterations on the host, and its body is still captured.
++TEST(CommandBufferConversionPassTest, KeepsWhileAroundRaggedAllToAllOnHost) {
++  ThunkSequence body_thunks;
++  BufferAllocation alloc0(1, 16 * 4, 0);
++  BufferAllocation alloc1(1, 16 * 4, 0);
++  body_thunks.push_back(WrapInAsyncStartThunk(CreateRaggedAllToAllThunk(
++      alloc0, alloc1, /*num_replicas=*/16,
++      /*use_multi_gpu_barrier_with_nccl_in_one_shot_kernel=*/true,
++      /*fast_interconnect_slice_size_override=*/16)));
++  body_thunks.push_back(CreateAllGatherDoneThunk(body_thunks.back().get()));
++  ThunkSequence condition_thunks;
++  BufferAllocation alloc2(2, 1024, 0);
++  condition_thunks.push_back(CreateCopyThunk(alloc2));
++  ThunkSequence thunks;
++  BufferAllocation alloc3(3, 1024, 0);
++  thunks.push_back(CreateWhileThunk(std::move(condition_thunks),
++                                    std::move(body_thunks), alloc3));
++
++  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
++  debug_options.set_xla_gpu_graph_min_graph_size(1);
++  debug_options.clear_xla_gpu_enable_command_buffer();
++  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::WHILE);
++  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
++  debug_options.add_xla_gpu_enable_command_buffer(
++      DebugOptions::COLLECTIVES_KERNEL);
++
++  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
++  FakeErrorAllocator allocator;
++  CommandBufferConversionPass pass("test", /*devices_in_process=*/4,
++                                   /*slice_size=*/0);
++  ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
++                       device_info, allocator),
++              IsOkAndHolds(true));
++  EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kWhile));
++  const auto* while_thunk = dynamic_cast<const WhileThunk*>(thunks[0].get());
++  ASSERT_NE(while_thunk, nullptr);
++  EXPECT_THAT(while_thunk->body_executor().thunks(),
++              ThunkKindsAre(Thunk::kCommandBuffer));
++}
++
++// A ragged all-to-all in a branch: the conditional stays a thunk choosing its
++// branch on the host, and the branch is still captured.
++TEST(CommandBufferConversionPassTest,
++     KeepsConditionalAroundRaggedAllToAllOnHost) {
++  ThunkSequence branch0_thunks;
++  BufferAllocation alloc0(0, 1024, 0);
++  branch0_thunks.push_back(CreateCopyThunk(alloc0));
++  ThunkSequence branch1_thunks;
++  BufferAllocation alloc1(1, 16 * 4, 0);
++  BufferAllocation alloc2(1, 16 * 4, 0);
++  branch1_thunks.push_back(WrapInAsyncStartThunk(CreateRaggedAllToAllThunk(
++      alloc1, alloc2, /*num_replicas=*/16,
++      /*use_multi_gpu_barrier_with_nccl_in_one_shot_kernel=*/true,
++      /*fast_interconnect_slice_size_override=*/16)));
++  branch1_thunks.push_back(
++      CreateAllGatherDoneThunk(branch1_thunks.back().get()));
++  std::vector<ThunkSequence> branch_thunks;
++  branch_thunks.push_back(std::move(branch0_thunks));
++  branch_thunks.push_back(std::move(branch1_thunks));
++  ThunkSequence thunks;
++  thunks.push_back(CreateConditionalThunk(std::move(branch_thunks)));
++
++  DebugOptions debug_options = xla::GetDebugOptionsFromFlags();
++  debug_options.set_xla_gpu_graph_min_graph_size(1);
++  debug_options.clear_xla_gpu_enable_command_buffer();
++  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::CONDITIONAL);
++  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
++  debug_options.add_xla_gpu_enable_command_buffer(
++      DebugOptions::COLLECTIVES_KERNEL);
++
++  se::DeviceDescription device_info = TestGpuDeviceInfo::CudaOrRocmDeviceInfo();
++  FakeErrorAllocator allocator;
++  CommandBufferConversionPass pass("test", /*devices_in_process=*/4,
++                                   /*slice_size=*/0);
++  ASSERT_THAT(pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr,
++                       device_info, allocator),
++              IsOkAndHolds(true));
++  EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kConditional));
++  const auto* conditional_thunk =
++      dynamic_cast<const ConditionalThunk*>(thunks[0].get());
++  ASSERT_NE(conditional_thunk, nullptr);
++  EXPECT_THAT(conditional_thunk->branch_executors()[0].thunks(),
++              ThunkKindsAre(Thunk::kCommandBuffer));
++  EXPECT_THAT(conditional_thunk->branch_executors()[1].thunks(),
++              ThunkKindsAre(Thunk::kCommandBuffer));
++}
++
+ }  // namespace
+ }  // namespace gpu
+ }  // namespace xla
