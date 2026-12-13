@@ -1464,6 +1464,48 @@ class TMEMRef:
     # tmem_addr = arith.ori(tmem_addr, arith.shli(warp_idx, utils.c(21, i32)))
     return cls(tmem_addr, shape, dtype, layout)
 
+  def _row_tiles(self, base_idx, slice_shape) -> TMEMRef:
+    """Whole tiles of rows of block scales one tile of columns wide (a ring of
+    scales whose slot holds more than one tile of rows). Their tiles of rows lie
+    one after another along TMEM's columns whichever way they were written (a
+    native register store, or a copy of scales from SMEM), so a slice of them is
+    contiguous. Wider scales' tiles of rows interleave with their tiles of
+    columns (a scales copy lays them out MN-minor), and so do an accumulator
+    layout's under its non-native register stores; any other slice along rows
+    is not contiguous."""
+    i32 = ir.IntegerType.get_signless(32)
+    tile_rows, tile_columns = self.layout.base_tile_shape
+    if (self.layout not in (scales_layout(), b_scales_m64_collective_layout())
+        or self.shape[1] != tile_columns or base_idx[1] != 0
+        or slice_shape[1] != self.shape[1] or slice_shape[0] % tile_rows):
+      raise NotImplementedError(
+          "TMEM can only be sliced along rows in whole tiles of rows of block"
+          " scales one tile of columns wide"
+      )
+    row_idx = base_idx[0]
+    if not isinstance(row_idx, ir.Value):
+      row_idx = arith.constant(i32, row_idx)
+    if not utils.is_known_divisible(row_idx, tile_rows):
+      raise NotImplementedError(
+          "Slicing along rows is not supported when the row index is not"
+          " known to be a multiple of the base tile's rows"
+      )
+    if row_idx.type == ir.IndexType.get():
+      row_idx = arith.index_cast(i32, row_idx)
+    columns_per_tile = self.layout.cols_in_shape(
+        (tile_rows, tile_columns), utils.bitwidth(self.dtype)
+    )
+    offset = arith.muli(
+        arith.divui(row_idx, arith.constant(i32, tile_rows)),
+        arith.constant(i32, columns_per_tile),
+    )
+    return TMEMRef(
+        address=arith.addi(self.address, offset),
+        shape=slice_shape,
+        layout=self.layout,
+        dtype=self.dtype,
+    )
+
   def slice(self, *idxs) -> TMEMRef:
     i32 = ir.IntegerType.get_signless(32)
     base_idx, slice_shape, is_squeezed = utils.parse_indices(idxs, self.shape)
@@ -1472,10 +1514,8 @@ class TMEMRef:
       raise ValueError("TMEM can only be sliced, not indexed")
     if base_idx == [0] * len(base_idx) and slice_shape == self.shape:
       return self  # Trivial slice
-    # If we slice along rows, or attempt to extract several rows, then we may
-    # end up with a non-contiguous slice of memory.
     if base_idx[0] != 0 or slice_shape[0] != self.shape[0]:
-      raise NotImplementedError("TMEM cannot be sliced along rows")
+      return self._row_tiles(base_idx, slice_shape)
     # If we attempt to extract non-contiguous tiles, then we will end up with a
     # non-contiguous slice of memory.
     # We check that we have a single tile along rows. Hence slicing along

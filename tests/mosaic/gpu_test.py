@@ -36,6 +36,7 @@ from jax._src.lib.mlir import ir
 from jax._src.lib.mlir import passmanager
 from jax._src.lib.mlir.dialects import arith
 from jax._src.lib.mlir.dialects import cf
+from jax._src.lib.mlir.dialects import func
 from jax._src.lib.mlir.dialects import gpu
 from jax._src.lib.mlir.dialects import llvm
 from jax._src.lib.mlir.dialects import scf
@@ -286,6 +287,56 @@ class KernelHashTest(parameterized.TestCase):
     alone = kernel(1, '"add:"("kernels.py":3:5)')
     self.assertEqual(alone, kernel(1, '"transpose(jvp(step))/add"'))
     self.assertNotEqual(alone, kernel(2, '"add:"("kernels.py":3:5)'))
+
+
+class TMEMRowTileSliceTest(parameterized.TestCase):
+  """Where a slice of whole tiles of TMEM rows begins: no GPU needed."""
+
+  def test_a_slot_of_a_ring_of_scales_begins_past_the_slots_before_it(self):
+    with mlir.make_ir_context(), ir.Location.unknown():
+      module = ir.Module.create()
+      i32 = ir.IntegerType.get_signless(32)
+      with ir.InsertionPoint(module.body):
+        ring = func.FuncOp("ring", ir.FunctionType.get([i32], [i32]))
+        with ir.InsertionPoint(ring.add_entry_block()):
+          scales = tcgen05.TMEMRef(
+              ring.arguments[0], (768, 4), ir.Float8E5M2Type.get(),
+              tcgen05.scales_layout(),
+          )
+          second = scales.slice(slice(256, 512), slice(None))
+          func.ReturnOp([second.address])
+      passmanager.PassManager.parse(
+          "builtin.module(canonicalize)").run(module.operation)
+    self.assertEqual(second.shape, (256, 4))
+    # A 128-row tile of block scales takes 4 columns: its four quarters of 32
+    # rows in consecutive columns, a row's 4 scales packed in one. The second
+    # 256-row slot begins past the first slot's two tiles, 8 columns in.
+    self.assertIn("arith.constant 8 : i32", str(module))
+
+  @parameterized.named_parameters(
+      # Its tiles of rows interleave with its tiles of columns as a scales copy
+      # lays them out.
+      ("scales_two_tiles_wide", (256, 8), ir.Float8E5M2Type.get,
+       tcgen05.scales_layout()),
+      # A non-native register store interleaves its tiles of rows by chunks of
+      # columns.
+      ("half_lane_accumulator", (128, 32), ir.F16Type.get,
+       tcgen05.tmem_half_lane_layout(columns=32, packing=2)),
+  )
+  def test_a_ref_whose_row_tiles_interleave_is_not_sliced_along_rows(
+      self, shape, dtype, layout
+  ):
+    with mlir.make_ir_context(), ir.Location.unknown():
+      module = ir.Module.create()
+      i32 = ir.IntegerType.get_signless(32)
+      with ir.InsertionPoint(module.body):
+        ring = func.FuncOp("ring", ir.FunctionType.get([i32], []))
+        with ir.InsertionPoint(ring.add_entry_block()):
+          ref = tcgen05.TMEMRef(ring.arguments[0], shape, dtype(), layout)
+          tile_rows = layout.base_tile_shape[0]
+          with self.assertRaisesRegex(NotImplementedError, "block scales"):
+            ref.slice(slice(tile_rows, 2 * tile_rows), slice(None))
+          func.ReturnOp([])
 
 
 class Sm90ATestCase(TestCase, jtu.CudaArchSpecificTest):
@@ -2080,6 +2131,50 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
         mgpu.TMEM(x.shape, x.dtype, layout=tmem_layout),
     )(x)
     np.testing.assert_array_equal(expected, y)
+
+  def test_tmem_row_tile_slicing(self):
+    # A ring of three slots of block scales, each two tiles of rows (as scales
+    # staged for 256 rows are): each slot sliced alone, by a dynamic row index,
+    # reads its own rows, each of its tiles loaded alone.
+    tmem_layout = tcgen05.scales_layout()
+    tile_rows, columns = tmem_layout.base_tile_shape
+    slot_rows, slots = 2 * tile_rows, 3
+    reg_layout = tmem_layout.as_tiled_layout()
+    index = ir.IndexType.get()
+
+    def kernel(ctx, input, output, tmem):
+      del ctx
+      reg = fa.FragmentedArray.load_untiled(
+          input, layout=reg_layout, optimized=False
+      )
+      tmem.store(reg)
+      tcgen05.commit_tmem()
+      for slot in range(slots):
+        # The block index is 0, unknown to the lowering.
+        slot_idx = arith.addi(gpu.block_id(gpu.Dimension.x), c(slot, index))
+        ring_slot = tmem.slice(
+            ds(arith.muli(slot_idx, c(slot_rows, index)), slot_rows),
+            slice(None),
+        )
+        for tile in range(slot_rows // tile_rows):
+          rows = slice(tile * tile_rows, (tile + 1) * tile_rows)
+          start = slot * slot_rows + tile * tile_rows
+          ring_slot.slice(rows, slice(None)).load(reg_layout).store_untiled(
+              memref_slice(output, ds(start, tile_rows)), optimized=False
+          )
+
+    x = self.prng.uniform(-1, 1, (slots * slot_rows, columns)).astype(
+        jnp.float8_e5m2
+    )
+    y = mgpu.as_gpu_kernel(
+        kernel,
+        (1, 1, 1),
+        (128, 1, 1),
+        x,
+        x,
+        mgpu.TMEM(x.shape, x.dtype, layout=tmem_layout),
+    )(x)
+    np.testing.assert_array_equal(x, y)
 
   def test_tmem_load_single_register(self):
     shape, dtype = (128, 1), jnp.float32
