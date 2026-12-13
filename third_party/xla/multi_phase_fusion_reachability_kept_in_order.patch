@@ -196,18 +196,19 @@ index b408069f..a79b5beb 100644
    }
  
 diff --git a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
-index 7d78e1a9..1c3e5998 100644
+index 7d78e1a9..9c57cffc 100644
 --- a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
 @@ -663,6 +663,84 @@ ENTRY main {
    EXPECT_EQ(second_fusion->operand(1)->operand(0), first_fusion);
  }
  
-+TEST_F(MultiPhaseFusionTest, SplitsEachRepeatOfAnUnrolledDiamond) {
-+  // Three repeats of `SplitsDiamondDagIntoDependencyOrderedChains`' diamond, each
-+  // fed by the last: a repeat's stages read a get-tuple-element of the fusion
-+  // the repeat before made, and each splits into its two chains as the first
-+  // does, with the reachability the pass keeps across its fusions.
++TEST_F(MultiPhaseFusionTest, ChainsTheRepeatsOfAnUnrolledDiamond) {
++  // Three repeats of `SplitsDiamondDagIntoDependencyOrderedChains`' diamond,
++  // each fed by the last. The first repeat's producer and first branch fuse;
++  // then each fusion takes a repeat's other branch and join with the next
++  // repeat's producer and first branch, reading the fusion before it, as the
++  // pass made them when it built its reachability map afresh after each fusion.
 +  constexpr absl::string_view kHlo = R"hlo(
 +a_mof {
 +  p0 = f32[256]{0} parameter(0)
@@ -267,16 +268,15 @@ index 7d78e1a9..1c3e5998 100644
 +      fusions.push_back(instr);
 +    }
 +  }
-+  ASSERT_EQ(fusions.size(), 6);
-+  for (int repeat = 0; repeat < 3; ++repeat) {
-+    const HloInstruction* first = fusions[2 * repeat];
-+    const HloInstruction* second = fusions[2 * repeat + 1];
-+    EXPECT_EQ(first->fused_expression_root()->operand_count(), 3);
-+    EXPECT_EQ(second->fused_expression_root()->operand_count(), 2);
-+    EXPECT_EQ(second->operand(0)->operand(0), first);
-+    EXPECT_EQ(second->operand(1)->operand(0), first);
-+    if (repeat > 0) {
-+      EXPECT_EQ(first->operand(0)->operand(0), fusions[2 * repeat - 1]);
++  ASSERT_EQ(fusions.size(), 4);
++  EXPECT_EQ(fusions[0]->fused_expression_root()->operand_count(), 3);
++  EXPECT_EQ(fusions[1]->fused_expression_root()->operand_count(), 5);
++  EXPECT_EQ(fusions[2]->fused_expression_root()->operand_count(), 5);
++  EXPECT_EQ(fusions[3]->fused_expression_root()->operand_count(), 2);
++  for (size_t i = 1; i < fusions.size(); ++i) {
++    ASSERT_EQ(fusions[i]->operand_count(), 2);
++    for (const HloInstruction* operand : fusions[i]->operands()) {
++      EXPECT_EQ(operand->operand(0), fusions[i - 1]);
 +    }
 +  }
 +}
