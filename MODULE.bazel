@@ -273,6 +273,10 @@ archive_override(
         # math, forming a product that overflows or underflows where the quotients do not. Delete at the rebase onto
         # an XLA holding c58d5322.
         "//third_party:xla/divide_reassociation_fast_math_only.patch",
+        # Upstream's 08af77e2: an unevenly sharded scatter's -1-padded signed indices stayed marked sorted, so its
+        # sorted lowering overwrote an update it should have combined. Delete at the rebase onto an XLA holding
+        # 08af77e2.
+        "//third_party:xla/spmd_uneven_scatter_indices_unsorted.patch",
     ],
 )
 
