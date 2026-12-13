@@ -64,6 +64,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/p2p_thunk_common.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_payloads.h"
 #include "xla/core/collectives/reduction_kind.pb.h"
 #include "xla/ffi/attribute_map.h"
 #include "xla/ffi/attribute_map.pb.h"
@@ -984,6 +985,9 @@ absl::StatusOr<GpuExecutableProto> ParseGpuExecutableProto(
   ABSL_RETURN_IF_ERROR(ReadSplitProto(std::make_unique<riegeli::StringReader<>>(
                                           exe_and_opts.serialized_executable()),
                                       gpu_exe_proto));
+  // 4. Return its thunks the kernels it holds once for all (attributes and
+  // states of custom calls, specs of custom kernels), so each thunk is whole.
+  ABSL_RETURN_IF_ERROR(xla::gpu::ResolveThunkPayloads(gpu_exe_proto));
   return gpu_exe_proto;
 }
 

@@ -30,6 +30,7 @@ limitations under the License.
 #include "jaxlib/thunky/thunk_proto_util.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk_payloads.h"
 #include "xla/backends/gpu/runtime/thunk_proto_deserialization.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_assignment.pb.h"
@@ -195,6 +196,10 @@ absl::StatusOr<ThunkSequence> LowerGpuExecutableProtoToThunkSequence(
     ABSL_RETURN_IF_ERROR(RebaseBufferAllocations(tp, virtual_to_physical));
     AssignThunkInfoRecursively(tp, make_thunk_info);
   }
+  // Each thunk given the kernels the proto holds once for all, where it was
+  // read back from an executable's serialized form.
+  ABSL_RETURN_IF_ERROR(
+      xla::gpu::ResolveThunkPayloads(gpu_proto.thunk_payloads(), seq_proto));
 
   const char* platform_name = "CUDA";
   if (gpu_compute_capability.IsRocm()) {
