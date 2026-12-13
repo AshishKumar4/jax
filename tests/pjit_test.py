@@ -7389,6 +7389,13 @@ class ShardingInTypesTest(jtu.JaxTestCase):
         "Only one of spmd_axis_name or arrays sharded on.*spmd_axis_name"):
       jax.vmap(f, spmd_axis_name='y')(arr, arr)
 
+  @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
+  def test_vmap_maps_an_input_whose_spec_names_reduced_axes(self, mesh):
+    x = jax.ShapeDtypeStruct((8, 2), np.float32, sharding=NamedSharding(
+        mesh, P('x', None, reduced={'y'})))
+    out = jax.eval_shape(jax.vmap(lambda v: v), x)
+    self.assertEqual(out.sharding.spec.partitions, ('x', None))
+
   @parameterized.parameters('x', 'y')
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_spmd_axis_name_explicit_mode_assert(self, spmd_axis_name, mesh):

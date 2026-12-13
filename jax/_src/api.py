@@ -1277,8 +1277,9 @@ def _vmap[F: Callable](
 def _mapped_axis_spec(args_flat, in_axes_flat):
   def _get_spec(arg, i):
     try:
-      # Duck type arrays like BCOO arrays can be passed to vmap.
-      return shaped_abstractify(arg).sharding.spec[i]
+      # Duck type arrays like BCOO arrays can be passed to vmap. The partitions
+      # alone: a spec's reduced and unreduced axes name no dimension.
+      return shaped_abstractify(arg).sharding.spec.partitions[i]
     except (IndexError, TypeError, AttributeError):
       return None
 
