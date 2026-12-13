@@ -7973,8 +7973,11 @@ def _dot_general_to_lojax(lhs, rhs, *, dimension_numbers, precision,
   out_specs = P(*u_axes, *(None,) * out_aval.ndim)
 
   def _local_dot(l, r):
-    out = dot(
-        l, r, dimension_numbers=dimension_numbers, precision=precision,
+    # Bound as recorded: expanded as the program lowers, maybe outside the
+    # `jax.enable_x64` scope that traced it, where `dot` would narrow a float64
+    # product to float32.
+    out = _dot_general_bound(
+        l, r, dimension_numbers, precision=precision,
         preferred_element_type=preferred_element_type,
         out_sharding=P(*out_sharding.spec.partitions))
     return expand_dims(out, tuple(range(len(u_axes))))

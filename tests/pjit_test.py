@@ -8543,6 +8543,23 @@ class ShardingInTypesTest(jtu.JaxTestCase):
     reshard_out = reshard(out, P(None, None))
     self.assertArraysEqual(reshard_out, np_inp @ np_inp)
 
+  @jtu.with_explicit_mesh((2,), 'x')
+  def test_unreduced_dot_traced_under_x64_keeps_its_64_bit_type(self, mesh):
+    # Traced under enable_x64 and compiled outside it: each shard's partial
+    # sum of a column holding 2**24, fourteen ones and -2**24 keeps the ones,
+    # which float32 rounds away (2**24 + 1 is no float32).
+    column = np.array([2.0**24] + [1.0] * 14 + [-(2.0**24)])
+    with config.enable_x64(True):
+      x = jax.device_put(np.broadcast_to(column, (2, 16)), P(None, 'x'))
+      y = jax.device_put(np.ones((16, 1)), P('x', None))
+      traced = jax.jit(lambda x, y: reshard(
+          jnp.einsum('ab,bc->ac', x, y,
+                     out_sharding=P(None, None, unreduced={'x'})),
+          P(None, None))).trace(x, y)
+    out = traced.lower().compile()(x, y)
+    self.assertEqual(out.dtype, np.float64)
+    self.assertArraysEqual(out, np.full((2, 1), 14.0))
+
   @jtu.with_explicit_mesh((2, 2), ('x', 'y'))
   def test_unreduced_einsum_add_basic(self, mesh):
     np_inp = np.arange(16.).reshape(8, 2)
