@@ -1,0 +1,430 @@
+diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
+index 548c0746..e5c701dc 100644
+--- a/xla/backends/gpu/runtime/BUILD
++++ b/xla/backends/gpu/runtime/BUILD
+@@ -4934,6 +4934,7 @@ xla_test(
+         "//xla/core/collectives:symmetric_memory",
+         "//xla/stream_executor:device_address",
+         "//xla/stream_executor:device_address_handle",
++        "//xla/stream_executor:launch_dim",
+         "//xla/stream_executor:memory_allocation",
+         "//xla/stream_executor:memory_allocator",
+         "//xla/stream_executor:memory_space",
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all.cc b/xla/backends/gpu/runtime/ragged_all_to_all.cc
+index a461d0e9..4697c802 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all.cc
++++ b/xla/backends/gpu/runtime/ragged_all_to_all.cc
+@@ -77,10 +77,14 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
+   int64_t num_updates_per_block = 1;
+   int64_t num_block_clusters = num_updates_per_output;
+ 
+-  // Decide how many updates should each block process. In the kernel, N blocks
+-  // process N updates. This is done to reduce imbalance in data transfer per
+-  // block if updates happen to be unevenly distributed. The numbers were
+-  // chosen empirically in Sep 2025 and can change in the future.
++  // Decide how many updates should each group of blocks process. In the
++  // kernel, a group of blocks shares N updates. This is done to reduce
++  // imbalance in data transfer per block if updates happen to be unevenly
++  // distributed. The numbers were chosen empirically in Sep 2025 and can change
++  // in the future.
++  //
++  // The kernel relies on `num_block_clusters * num_updates_per_block` being
++  // equal to `num_updates_per_output`.
+   const int64_t max_num_updates_per_block =
+       std::min<int64_t>(CeilOfRatio<int64_t>(num_input_rows, 16), 64);
+ 
+@@ -90,11 +94,29 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
+     num_updates_per_block *= 2;
+   }
+ 
++  // A few updates can contain the entire activation for a peer, so the number
++  // of updates alone gives too few blocks for a large copy. Size each group
++  // from the input instead: about one block per `kVectorsPerBlock` vectors,
++  // assuming the input is spread evenly over the groups, and roughly
++  // `kMaxBlocks` blocks in total. A group never has fewer blocks than updates,
++  // which the kernel requires.
++  int64_t blocks_per_group = num_updates_per_block;
++  const int64_t num_groups = num_outputs * num_block_clusters;
++  if (num_groups > 0) {
++    constexpr int64_t kVectorsPerBlock = 4 * kThreads;
++    constexpr int64_t kMaxBlocks = 128;
++    const int64_t vectors = num_input_rows * num_vectorized_row_elements;
++    blocks_per_group =
++        std::max(blocks_per_group,
++                 std::min(CeilOfRatio(vectors, num_groups * kVectorsPerBlock),
++                          CeilOfRatio(kMaxBlocks, num_groups)));
++  }
++
+   return RaggedAllToAllLaunchParams{
+       vector_size_bytes,
+       num_vectorized_row_elements,
+       se::ThreadDim(kThreads, 1, 1),
+-      se::BlockDim(num_outputs, num_block_clusters, num_updates_per_block),
++      se::BlockDim(num_outputs, num_block_clusters, blocks_per_group),
+   };
+ }
+ 
+@@ -125,6 +147,17 @@ bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
+          primitive_util::BitWidth(element_type) % 8 == 0;
+ }
+ 
++absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
++    PrimitiveType element_type, int64_t num_outputs,
++    int64_t num_updates_per_output, int64_t num_input_rows,
++    int64_t num_row_elements) {
++  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
++                        ComputeRaggedAllToAllLaunchParams(
++                            element_type, num_outputs, num_updates_per_output,
++                            num_input_rows, num_row_elements));
++  return params.block_dims;
++}
++
+ absl::Status RunRaggedAllToAllKernel(
+     se::Stream* stream, PrimitiveType element_type,
+     se::DeviceAddressBase input_buffer,
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all.h b/xla/backends/gpu/runtime/ragged_all_to_all.h
+index 2a0a37c6..6c388d90 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all.h
++++ b/xla/backends/gpu/runtime/ragged_all_to_all.h
+@@ -28,6 +28,7 @@ limitations under the License.
+ #include "xla/stream_executor/command_buffer.h"
+ #include "xla/stream_executor/device_address.h"
+ #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
++#include "xla/stream_executor/launch_dim.h"
+ #include "xla/stream_executor/stream.h"
+ #include "xla/stream_executor/stream_executor.h"
+ #include "xla/types.h"  // IWYU pragma: keep
+@@ -44,6 +45,15 @@ bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
+ bool IsRaggedAllToAllWithSymmetricMemoryKernelSupported(
+     PrimitiveType element_type);
+ 
++// Returns the block grid that the ragged all-to-all kernels are launched with:
++// (num_outputs, num_block_clusters, blocks_per_group). The updates to an output
++// are split evenly into `num_block_clusters` groups, and `blocks_per_group`
++// blocks cooperate on the updates of one group.
++absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
++    PrimitiveType element_type, int64_t num_outputs,
++    int64_t num_updates_per_output, int64_t num_input_rows,
++    int64_t num_row_elements);
++
+ using RaggedAllToAllWithSymmetricMemoryKernelType =
+     se::gpu::RaggedAllToAllWithSymmetricMemoryKernel<1>::KernelType;
+ 
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_test.cc b/xla/backends/gpu/runtime/ragged_all_to_all_test.cc
+index 14489329..481a52ca 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all_test.cc
++++ b/xla/backends/gpu/runtime/ragged_all_to_all_test.cc
+@@ -22,6 +22,7 @@ limitations under the License.
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -40,6 +41,7 @@ limitations under the License.
+ #include "xla/stream_executor/device_address_handle.h"
+ #include "xla/stream_executor/gpu/gpu_init.h"
+ #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
++#include "xla/stream_executor/launch_dim.h"
+ #include "xla/stream_executor/memory_allocation.h"
+ #include "xla/stream_executor/memory_allocator.h"
+ #include "xla/stream_executor/memory_space.h"
+@@ -161,19 +163,130 @@ CreateSymmetricMemory(
+   return symmetric_memory;
+ }
+ 
+-using RaggedAllToAllKernelTest = ::testing::Test;
++struct KernelTestCase {
++  std::string name;
++  int64_t num_outputs;
++  int64_t num_updates_per_output;
++  int64_t num_input_rows;
++  int64_t num_row_elements;
++  // Updates are laid out in row-major order: all updates to the first output,
++  // then all updates to the second output and so on.
++  std::vector<int64_t> input_offsets;
++  std::vector<int64_t> send_sizes;
++  std::vector<int64_t> output_offsets;
++  // Block grid the kernel is expected to be launched with:
++  // (outputs, block clusters, blocks per group).
++  se::BlockDim block_dims;
++};
++
++using RaggedAllToAllKernelTest = ::testing::TestWithParam<KernelTestCase>;
++
++// Owns NCCL communicators created by `ncclCommInitAll`. Symmetric memory
++// windows registered on the communicators must be destroyed first.
++struct ScopedNcclComms {
++  explicit ScopedNcclComms(size_t size) : comms(size, nullptr) {}
++  ~ScopedNcclComms() {
++    for (ncclComm_t comm : comms) {
++      if (comm != nullptr) {
++        ncclCommDestroy(comm);
++      }
++    }
++  }
++
++  ScopedNcclComms(const ScopedNcclComms&) = delete;
++  ScopedNcclComms& operator=(const ScopedNcclComms&) = delete;
++
++  std::vector<ncclComm_t> comms;
++};
++
++// The tests copy `float`, so an even number of row elements is copied as
++// 8-byte vectors and an odd number as 4-byte vectors.
++INSTANTIATE_TEST_SUITE_P(
++    LaunchShapes, RaggedAllToAllKernelTest,
++    ::testing::Values(
++        // Small input: one block per update.
++        KernelTestCase{"TwoUpdatesSmallInput",
++                       /*num_outputs=*/2,
++                       /*num_updates_per_output=*/2,
++                       /*num_input_rows=*/8,
++                       /*num_row_elements=*/2,
++                       /*input_offsets=*/{1, 4, 0, 3},
++                       /*send_sizes=*/{2, 3, 1, 2},
++                       /*output_offsets=*/{0, 4, 1, 5},
++                       /*block_dims=*/se::BlockDim(2, 2, 1)},
++        // One update striped over nine blocks of 4-byte vectors, with a
++        // zero-length send and a partial final stripe.
++        KernelTestCase{"OneUpdatePartialStripe",
++                       /*num_outputs=*/2,
++                       /*num_updates_per_output=*/1,
++                       /*num_input_rows=*/8,
++                       /*num_row_elements=*/1025,
++                       /*input_offsets=*/{4, 1},
++                       /*send_sizes=*/{0, 5},
++                       /*output_offsets=*/{2, 3},
++                       /*block_dims=*/se::BlockDim(2, 1, 9)},
++        // 8-byte vectors and an input large enough to hit the cap on the
++        // number of blocks.
++        KernelTestCase{"OneUpdateMaxBlocks",
++                       /*num_outputs=*/2,
++                       /*num_updates_per_output=*/1,
++                       /*num_input_rows=*/8,
++                       /*num_row_elements=*/16514,
++                       /*input_offsets=*/{4, 1},
++                       /*send_sizes=*/{0, 5},
++                       /*output_offsets=*/{2, 3},
++                       /*block_dims=*/se::BlockDim(2, 1, 64)},
++        // The cap is not a multiple of the number of outputs.
++        KernelTestCase{"OneUpdateMaxBlocksThreeOutputs",
++                       /*num_outputs=*/3,
++                       /*num_updates_per_output=*/1,
++                       /*num_input_rows=*/8,
++                       /*num_row_elements=*/16514,
++                       /*input_offsets=*/{0, 2, 5},
++                       /*send_sizes=*/{2, 3, 3},
++                       /*output_offsets=*/{6, 0, 4},
++                       /*block_dims=*/se::BlockDim(3, 1, 43)},
++        // Two updates per group, with more blocks than updates in a group.
++        KernelTestCase{"SixUpdatesMoreBlocksThanUpdates",
++                       /*num_outputs=*/2,
++                       /*num_updates_per_output=*/6,
++                       /*num_input_rows=*/64,
++                       /*num_row_elements=*/194,
++                       /*input_offsets=*/
++                       {0, 5, 10, 15, 20, 25, 7, 12, 17, 22, 27, 32},
++                       /*send_sizes=*/{3, 0, 10, 7, 1, 9, 10, 2, 0, 5, 8, 4},
++                       /*output_offsets=*/
++                       {0, 10, 20, 30, 40, 50, 0, 10, 20, 30, 40, 50},
++                       /*block_dims=*/se::BlockDim(2, 3, 3)}),
++    [](const ::testing::TestParamInfo<KernelTestCase>& info) {
++      return info.param.name;
++    });
++
++TEST_P(RaggedAllToAllKernelTest, BlockDim) {
++  const KernelTestCase& test_case = GetParam();
++  ASSERT_OK_AND_ASSIGN(
++      se::BlockDim block_dims,
++      GetRaggedAllToAllBlockDim(
++          primitive_util::NativeToPrimitiveType<float>(), test_case.num_outputs,
++          test_case.num_updates_per_output, test_case.num_input_rows,
++          test_case.num_row_elements));
++  EXPECT_EQ(block_dims.x, test_case.block_dims.x);
++  EXPECT_EQ(block_dims.y, test_case.block_dims.y);
++  EXPECT_EQ(block_dims.z, test_case.block_dims.z);
++}
+ 
+-TEST_F(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
++TEST_P(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
+   using T = float;
+ 
+   auto* executor = GetGpuExecutor();
+   ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+ 
+-  constexpr int64_t num_outputs = 2;
+-  constexpr int64_t num_update_per_output = 2;
+-  constexpr int64_t num_input_rows = 8;
+-  constexpr int64_t num_row_elements = 2;
+-  constexpr int64_t n = num_input_rows * num_row_elements;
++  const KernelTestCase& test_case = GetParam();
++  const int64_t num_outputs = test_case.num_outputs;
++  const int64_t num_update_per_output = test_case.num_updates_per_output;
++  const int64_t num_input_rows = test_case.num_input_rows;
++  const int64_t num_row_elements = test_case.num_row_elements;
++  const int64_t n = num_input_rows * num_row_elements;
+ 
+   stream_executor::DeviceAddressHandle input_buffer(
+       executor, executor->AllocateArray<T>(n));
+@@ -190,9 +303,9 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
+   ASSERT_OK(stream->Memcpy(input_buffer.address_ptr(), input_data.data(),
+                            n * sizeof(T)));
+ 
+-  std::vector<int64_t> input_offsets = {1, 4, 0, 3};
+-  std::vector<int64_t> send_sizes = {2, 3, 1, 2};
+-  std::vector<int64_t> output_offsets = {0, 4, 1, 5};
++  const std::vector<int64_t>& input_offsets = test_case.input_offsets;
++  const std::vector<int64_t>& send_sizes = test_case.send_sizes;
++  const std::vector<int64_t>& output_offsets = test_case.output_offsets;
+ 
+   stream_executor::DeviceAddressHandle input_offsets_buffer =
+       CreateDeviceBuffer(executor, input_offsets);
+@@ -212,6 +325,8 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
+       input_offsets_buffer.address(), send_sizes_buffer.address(),
+       output_offsets_buffer.address(), num_outputs, num_update_per_output,
+       num_input_rows, num_row_elements));
++  // The readback below does not go through `stream`.
++  ASSERT_OK(stream->BlockHostUntilDone());
+ 
+   std::vector<std::vector<T>> output_results =
+       CopyDeviceToHost2D<T>(executor, output_buffers, n);
+@@ -225,21 +340,22 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
+   EXPECT_EQ(output_results, expected_output_results);
+ }
+ 
+-TEST_F(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {
++TEST_P(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {
+   using T = float;
+ 
+-  constexpr int64_t num_outputs = 2;
+-  constexpr int64_t num_update_per_output = 2;
+-  constexpr int64_t num_input_rows = 8;
+-  constexpr int64_t num_row_elements = 2;
++  const KernelTestCase& test_case = GetParam();
++  const int64_t num_outputs = test_case.num_outputs;
++  const int64_t num_update_per_output = test_case.num_updates_per_output;
++  const int64_t num_input_rows = test_case.num_input_rows;
++  const int64_t num_row_elements = test_case.num_row_elements;
+   constexpr size_t output_sym_offset = 1024;  // 1KB padding for output buffers
+-  constexpr int64_t n = num_input_rows * num_row_elements;
++  const int64_t n = num_input_rows * num_row_elements;
+ 
+   ASSERT_OK_AND_ASSIGN(
+       se::Platform * platform,
+       se::PlatformManager::PlatformWithId(se::cuda::kCudaPlatformId));
+   int visible_device_count =
+-      std::min<int>(platform->VisibleDeviceCount(), num_outputs);
++      std::min<int64_t>(platform->VisibleDeviceCount(), num_outputs);
+ 
+   if (visible_device_count < num_outputs) {
+     GTEST_SKIP() << "Skipping test because there are not enough visible "
+@@ -285,6 +401,9 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {
+     ASSERT_TRUE(!output_buffer_address.is_null());
+ 
+     ASSERT_OK(streams[i]->MemZero(&output_buffer_address, total_bytes));
++    // The kernel writes to this buffer from the stream of the first device,
++    // which is not ordered after a zero fill still running on this stream.
++    ASSERT_OK(streams[i]->BlockHostUntilDone());
+ 
+     output_buffers.push_back(std::move(output_buffer));
+   }
+@@ -294,9 +413,9 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {
+   ASSERT_OK(streams[0]->Memcpy(input_buffer.address_ptr(), input_data.data(),
+                                n * sizeof(T)));
+ 
+-  std::vector<int64_t> input_offsets = {1, 4, 0, 3};
+-  std::vector<int64_t> send_sizes = {2, 3, 1, 2};
+-  std::vector<int64_t> output_offsets = {0, 4, 1, 5};
++  const std::vector<int64_t>& input_offsets = test_case.input_offsets;
++  const std::vector<int64_t>& send_sizes = test_case.send_sizes;
++  const std::vector<int64_t>& output_offsets = test_case.output_offsets;
+ 
+   stream_executor::DeviceAddressHandle input_offsets_buffer =
+       CreateDeviceBuffer(executors[0], input_offsets);
+@@ -305,9 +424,12 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {
+   stream_executor::DeviceAddressHandle output_offsets_buffer =
+       CreateDeviceBuffer(executors[0], output_offsets);
+ 
+-  std::vector<ncclComm_t> comms(visible_device_count);
+-  ncclResult_t result =
+-      ncclCommInitAll(comms.data(), visible_device_count, /*devlist=*/nullptr);
++  // Declared before the symmetric memory, so that the windows are destroyed
++  // before their communicators.
++  ScopedNcclComms scoped_comms(visible_device_count);
++  const std::vector<ncclComm_t>& comms = scoped_comms.comms;
++  ncclResult_t result = ncclCommInitAll(
++      scoped_comms.comms.data(), visible_device_count, /*devlist=*/nullptr);
+   ASSERT_EQ(result, ncclSuccess);
+ 
+   tsl::thread::ThreadPool pool(tsl::Env::Default(), "nccl",
+@@ -331,6 +453,9 @@ TEST_F(RaggedAllToAllKernelTest, KernelWithSymmetricMemory) {
+       output_sym_offset, input_offsets_buffer.address(),
+       send_sizes_buffer.address(), output_offsets_buffer.address(), num_outputs,
+       num_update_per_output, num_input_rows, num_row_elements));
++  // The kernel writes to every device from the stream of the first one, and the
++  // readback of the other devices uses their own streams.
++  ASSERT_OK(streams[0]->BlockHostUntilDone());
+ 
+   std::vector<std::vector<T>> output_results =
+       CopyDeviceToHost2D<T>(streams, output_buffers, output_sym_offset, n);
+diff --git a/xla/stream_executor/gpu/ragged_all_to_all_kernel_lib.cu.h b/xla/stream_executor/gpu/ragged_all_to_all_kernel_lib.cu.h
+index 4376787e..791b6c1c 100644
+--- a/xla/stream_executor/gpu/ragged_all_to_all_kernel_lib.cu.h
++++ b/xla/stream_executor/gpu/ragged_all_to_all_kernel_lib.cu.h
+@@ -53,11 +53,17 @@ struct alignas(kSize) Vec {
+ //  update_slice = input[input_offset: input_offset + send_size]
+ //  output_ptrs[j][output_offset : output_offset + send_size] = update_slice
+ //
+-// `num_updates_per_block` blocks cooperate to process `num_updates_per_block`
+-// updates. This is done to reduce imbalance in data transfer per block.
++// The updates to a rank are split evenly into `num_block_clusters` groups, and
++// `blocks_per_group` blocks cooperate on the updates of one group. Each update
++// is cut into `blocks_per_group` interleaved stripes of `blockDim.x` elements,
++// and every block copies one stripe of every update in its group. Blocks
++// rotate through the stripes from one update to the next, which reduces
++// imbalance in data transfer per block.
+ //
+ // Launch parameters:
+-//  - Block grid: (num_ranks, num_block_clusters, num_updates_per_block)
++//  - Block grid: (num_ranks, num_block_clusters, blocks_per_group), where
++//    `num_block_clusters` divides `num_updates_per_replica` and
++//    `blocks_per_group >= num_updates_per_replica / num_block_clusters`.
+ //  - Thread grid: (num_threads_per_update, 1, 1)
+ template <typename T>
+ __device__ void TransferDataToLsaPeer(
+@@ -66,11 +72,13 @@ __device__ void TransferDataToLsaPeer(
+     const int64_t* __restrict__ send_sizes_ptr,
+     const int64_t* __restrict__ output_offsets_ptr,
+     int64_t num_updates_per_replica, int64_t num_row_elements) {
+-  int64_t num_updates_to_process = gridDim.z;
++  const int64_t blocks_per_group = gridDim.z;
++  const int64_t num_updates_per_group =
++      num_updates_per_replica / static_cast<int64_t>(gridDim.y);
+ 
+-  for (int64_t i = 0; i < num_updates_to_process; ++i) {
+-    const int64_t update_idx =
+-        blockIdx.x * num_updates_per_replica + blockIdx.y * gridDim.z + i;
++  for (int64_t i = 0; i < num_updates_per_group; ++i) {
++    const int64_t update_idx = blockIdx.x * num_updates_per_replica +
++                               blockIdx.y * num_updates_per_group + i;
+ 
+     const int64_t input_offset = input_offsets_ptr[update_idx];
+     const int64_t send_size = send_sizes_ptr[update_idx];
+@@ -82,12 +90,12 @@ __device__ void TransferDataToLsaPeer(
+     const int64_t update_size = send_size * num_row_elements;
+ 
+     int64_t offset_update_batch_idx = blockIdx.z + i;
+-    if (offset_update_batch_idx >= num_updates_to_process) {
+-      offset_update_batch_idx -= num_updates_to_process;
++    if (offset_update_batch_idx >= blocks_per_group) {
++      offset_update_batch_idx -= blocks_per_group;
+     }
+ 
+     for (int64_t j = threadIdx.x + offset_update_batch_idx * blockDim.x;
+-         j < update_size; j += num_updates_to_process * blockDim.x) {
++         j < update_size; j += blocks_per_group * blockDim.x) {
+       output_ptr[output_offset_start + j] = input_ptr[input_offset_start + j];
+     }
+   }

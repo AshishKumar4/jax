@@ -257,6 +257,11 @@ archive_override(
         # is kept in order as it fuses: only the instructions between a fusion and those it gained out of order
         # are reordered. Delete when upstream's multi-output fusion stops rebuilding its map after each fusion.
         "//third_party:xla/mof_reachability_kept_in_order.patch",
+        # Upstream's 2ef79d4a (openxla/xla PR 53848): a ragged all-to-all's kernel sized its grid by the number of
+        # updates alone, so one large update per peer, as expert parallelism sends, copied on one block per peer. It
+        # stripes each update across blocks by bytes, up to about 128 a launch. Delete at the rebase onto an XLA
+        # holding 2ef79d4a.
+        "//third_party:xla/ragged_all_to_all_striped_copies.patch",
     ],
 )
 
