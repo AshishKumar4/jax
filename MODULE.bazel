@@ -292,6 +292,10 @@ archive_override(
         # records under 1 GiB, nested where needed, and a large optimized program is returned split. Delete when
         # upstream's split protos bound their records.
         "//third_party:xla/split_proto_bounded_records.patch",
+        # A large ragged all-to-all spread its copy over 128 blocks however many multiprocessors the GPU has; on a
+        # 148-multiprocessor part one update a peer reached a tenth of the link (Dew row 16593). Its budget is four
+        # blocks a multiprocessor. Delete when upstream's ragged all-to-all sizes its grid from the device.
+        "//third_party:xla/ragged_all_to_all_blocks_per_multiprocessor.patch",
     ],
 )
 

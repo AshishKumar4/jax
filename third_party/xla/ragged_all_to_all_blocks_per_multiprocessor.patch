@@ -1,0 +1,312 @@
+diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
+index 5508ef4b..331487f6 100644
+--- a/xla/backends/gpu/runtime/BUILD
++++ b/xla/backends/gpu/runtime/BUILD
+@@ -4898,6 +4898,7 @@ cc_library(
+         "//xla/core/collectives:symmetric_memory",
+         "//xla/stream_executor:command_buffer",
+         "//xla/stream_executor:device_address",
++        "//xla/stream_executor:device_description",
+         "//xla/stream_executor:launch_dim",
+         "//xla/stream_executor:stream",
+         "//xla/stream_executor:stream_executor_h",
+@@ -4934,6 +4935,7 @@ xla_test(
+         "//xla/core/collectives:symmetric_memory",
+         "//xla/stream_executor:device_address",
+         "//xla/stream_executor:device_address_handle",
++        "//xla/stream_executor:device_description",
+         "//xla/stream_executor:launch_dim",
+         "//xla/stream_executor:memory_allocation",
+         "//xla/stream_executor:memory_allocator",
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all.cc b/xla/backends/gpu/runtime/ragged_all_to_all.cc
+index 4697c802..393e9074 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all.cc
++++ b/xla/backends/gpu/runtime/ragged_all_to_all.cc
+@@ -33,6 +33,7 @@ limitations under the License.
+ #include "xla/primitive_util.h"
+ #include "xla/stream_executor/command_buffer.h"
+ #include "xla/stream_executor/device_address.h"
++#include "xla/stream_executor/device_description.h"
+ #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
+ #include "xla/stream_executor/gpu/ragged_all_to_all_device_kernel.h"
+ #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
+@@ -53,12 +54,15 @@ struct RaggedAllToAllLaunchParams {
+   se::BlockDim block_dims;
+ };
+ 
+-absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
+-    PrimitiveType element_type, int64_t num_outputs,
+-    int64_t num_updates_per_output, int64_t num_input_rows,
+-    int64_t num_row_elements) {
+-  static constexpr size_t kThreads = 128;
++// A row of `num_row_elements` elements of `element_type` as the kernel copies
++// it: its vectors' bytes and how many make a row.
++struct VectorizedRow {
++  int64_t vector_size_bytes;
++  int64_t num_vectorized_row_elements;
++};
+ 
++absl::StatusOr<VectorizedRow> VectorizeRow(PrimitiveType element_type,
++                                           int64_t num_row_elements) {
+   int64_t num_vectorized_row_elements = num_row_elements;
+   int64_t vector_size_bytes = xla::primitive_util::ByteWidth(element_type);
+   while (num_vectorized_row_elements % 2 == 0 && vector_size_bytes < 8) {
+@@ -73,6 +77,31 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
+         " (bit width ", xla::primitive_util::BitWidth(element_type),
+         ") for RaggedAllToAll kernel."));
+   }
++  return VectorizedRow{vector_size_bytes, num_vectorized_row_elements};
++}
++
++// The blocks a large exchange is spread over, in all, on `device`: a few to a
++// multiprocessor, as a copy of a few updates a peer needs blocks on every
++// multiprocessor to approach the link's bandwidth (on a 148-multiprocessor
++// GPU, 8 blocks moved 15 GB/s and 512 to 1024 moved 310 to 330 GB/s). No
++// fewer than the 128 a device of unknown size gets.
++int64_t MaxBlocks(const se::DeviceDescription& device) {
++  constexpr int64_t kBlocksPerMultiprocessor = 4;
++  constexpr int64_t kMinBlocks = 128;
++  return std::max<int64_t>(kMinBlocks,
++                           kBlocksPerMultiprocessor * device.core_count());
++}
++
++absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
++    const se::DeviceDescription& device, PrimitiveType element_type,
++    int64_t num_outputs, int64_t num_updates_per_output, int64_t num_input_rows,
++    int64_t num_row_elements) {
++  static constexpr size_t kThreads = 128;
++
++  ABSL_ASSIGN_OR_RETURN(VectorizedRow row,
++                        VectorizeRow(element_type, num_row_elements));
++  const int64_t vector_size_bytes = row.vector_size_bytes;
++  const int64_t num_vectorized_row_elements = row.num_vectorized_row_elements;
+ 
+   int64_t num_updates_per_block = 1;
+   int64_t num_block_clusters = num_updates_per_output;
+@@ -98,18 +127,17 @@ absl::StatusOr<RaggedAllToAllLaunchParams> ComputeRaggedAllToAllLaunchParams(
+   // of updates alone gives too few blocks for a large copy. Size each group
+   // from the input instead: about one block per `kVectorsPerBlock` vectors,
+   // assuming the input is spread evenly over the groups, and roughly
+-  // `kMaxBlocks` blocks in total. A group never has fewer blocks than updates,
+-  // which the kernel requires.
++  // `MaxBlocks(device)` blocks in total. A group never has fewer blocks than
++  // updates, which the kernel requires.
+   int64_t blocks_per_group = num_updates_per_block;
+   const int64_t num_groups = num_outputs * num_block_clusters;
+   if (num_groups > 0) {
+     constexpr int64_t kVectorsPerBlock = 4 * kThreads;
+-    constexpr int64_t kMaxBlocks = 128;
+     const int64_t vectors = num_input_rows * num_vectorized_row_elements;
+-    blocks_per_group =
+-        std::max(blocks_per_group,
+-                 std::min(CeilOfRatio(vectors, num_groups * kVectorsPerBlock),
+-                          CeilOfRatio(kMaxBlocks, num_groups)));
++    blocks_per_group = std::max(
++        blocks_per_group,
++        std::min(CeilOfRatio(vectors, num_groups * kVectorsPerBlock),
++                 CeilOfRatio(MaxBlocks(device), num_groups)));
+   }
+ 
+   return RaggedAllToAllLaunchParams{
+@@ -148,13 +176,14 @@ bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
+ }
+ 
+ absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
+-    PrimitiveType element_type, int64_t num_outputs,
+-    int64_t num_updates_per_output, int64_t num_input_rows,
++    const se::DeviceDescription& device, PrimitiveType element_type,
++    int64_t num_outputs, int64_t num_updates_per_output, int64_t num_input_rows,
+     int64_t num_row_elements) {
+-  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
+-                        ComputeRaggedAllToAllLaunchParams(
+-                            element_type, num_outputs, num_updates_per_output,
+-                            num_input_rows, num_row_elements));
++  ABSL_ASSIGN_OR_RETURN(
++      RaggedAllToAllLaunchParams params,
++      ComputeRaggedAllToAllLaunchParams(device, element_type, num_outputs,
++                                        num_updates_per_output, num_input_rows,
++                                        num_row_elements));
+   return params.block_dims;
+ }
+ 
+@@ -167,10 +196,11 @@ absl::Status RunRaggedAllToAllKernel(
+     se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
+     int64_t num_updates_per_output, int64_t num_input_rows,
+     int64_t num_row_elements) {
+-  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
+-                        ComputeRaggedAllToAllLaunchParams(
+-                            element_type, num_outputs, num_updates_per_output,
+-                            num_input_rows, num_row_elements));
++  ABSL_ASSIGN_OR_RETURN(
++      RaggedAllToAllLaunchParams params,
++      ComputeRaggedAllToAllLaunchParams(
++          stream->parent()->GetDeviceDescription(), element_type, num_outputs,
++          num_updates_per_output, num_input_rows, num_row_elements));
+   ABSL_ASSIGN_OR_RETURN(
+       auto kernel,
+       WithVectorSize(params.vector_size_bytes, [&](auto vector_size) {
+@@ -196,12 +226,9 @@ absl::StatusOr<RaggedAllToAllWithSymmetricMemoryKernelType>
+ LoadRaggedAllToAllWithSymmetricMemoryKernel(se::StreamExecutor* executor,
+                                             PrimitiveType element_type,
+                                             int64_t num_row_elements) {
+-  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
+-                        ComputeRaggedAllToAllLaunchParams(
+-                            element_type, /*num_outputs=*/1,
+-                            /*num_updates_per_output=*/1,
+-                            /*num_input_rows=*/1, num_row_elements));
+-  return WithVectorSize(params.vector_size_bytes, [&](auto vector_size) {
++  ABSL_ASSIGN_OR_RETURN(VectorizedRow row,
++                        VectorizeRow(element_type, num_row_elements));
++  return WithVectorSize(row.vector_size_bytes, [&](auto vector_size) {
+     return se::gpu::GpuKernelRegistry::GetGlobalRegistry()
+         .LoadKernel<se::gpu::RaggedAllToAllWithSymmetricMemoryKernel<
+             decltype(vector_size)::value>>(executor);
+@@ -217,10 +244,11 @@ absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
+     se::DeviceAddressBase output_offsets_buffer, int64_t num_outputs,
+     int64_t num_updates_per_output, int64_t num_input_rows,
+     int64_t num_row_elements) {
+-  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
+-                        ComputeRaggedAllToAllLaunchParams(
+-                            element_type, num_outputs, num_updates_per_output,
+-                            num_input_rows, num_row_elements));
++  ABSL_ASSIGN_OR_RETURN(
++      RaggedAllToAllLaunchParams params,
++      ComputeRaggedAllToAllLaunchParams(
++          stream->parent()->GetDeviceDescription(), element_type, num_outputs,
++          num_updates_per_output, num_input_rows, num_row_elements));
+   return kernel.Launch(
+       params.thread_dims, params.block_dims, stream, input_buffer,
+       output_ptrs_symmetric_memory, output_sym_offset, input_offsets_buffer,
+@@ -230,7 +258,7 @@ absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
+ 
+ absl::StatusOr<const se::CommandBuffer::Command*>
+ RecordRaggedAllToAllWithSymmetricMemoryKernel(
+-    se::CommandBuffer* command_buffer,
++    const se::DeviceDescription& device, se::CommandBuffer* command_buffer,
+     const RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
+     PrimitiveType element_type, se::DeviceAddressBase input_buffer,
+     xla::SymmetricMemory* output_ptrs_symmetric_memory,
+@@ -241,10 +269,11 @@ RecordRaggedAllToAllWithSymmetricMemoryKernel(
+     int64_t num_row_elements,
+     const se::CommandBuffer::Command* absl_nullable cmd,
+     absl::Span<const se::CommandBuffer::Command* const> dependencies) {
+-  ABSL_ASSIGN_OR_RETURN(RaggedAllToAllLaunchParams params,
+-                        ComputeRaggedAllToAllLaunchParams(
+-                            element_type, num_outputs, num_updates_per_output,
+-                            num_input_rows, num_row_elements));
++  ABSL_ASSIGN_OR_RETURN(
++      RaggedAllToAllLaunchParams params,
++      ComputeRaggedAllToAllLaunchParams(device, element_type, num_outputs,
++                                        num_updates_per_output, num_input_rows,
++                                        num_row_elements));
+   if (cmd == nullptr) {
+     return command_buffer->CreateLaunch(
+         kernel, params.thread_dims, params.block_dims,
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all.h b/xla/backends/gpu/runtime/ragged_all_to_all.h
+index 6c388d90..c32ad4da 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all.h
++++ b/xla/backends/gpu/runtime/ragged_all_to_all.h
+@@ -27,6 +27,7 @@ limitations under the License.
+ #include "xla/core/collectives/symmetric_memory.h"
+ #include "xla/stream_executor/command_buffer.h"
+ #include "xla/stream_executor/device_address.h"
++#include "xla/stream_executor/device_description.h"
+ #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
+ #include "xla/stream_executor/launch_dim.h"
+ #include "xla/stream_executor/stream.h"
+@@ -45,12 +46,14 @@ bool IsRaggedAllToAllKernelSupported(int64_t num_outputs,
+ bool IsRaggedAllToAllWithSymmetricMemoryKernelSupported(
+     PrimitiveType element_type);
+ 
+-// Returns the block grid that the ragged all-to-all kernels are launched with:
+-// (num_outputs, num_block_clusters, blocks_per_group). The updates to an output
+-// are split evenly into `num_block_clusters` groups, and `blocks_per_group`
+-// blocks cooperate on the updates of one group.
++// Returns the block grid that the ragged all-to-all kernels are launched with
++// on `device`: (num_outputs, num_block_clusters, blocks_per_group). The updates
++// to an output are split evenly into `num_block_clusters` groups, and
++// `blocks_per_group` blocks cooperate on the updates of one group; a large
++// exchange is spread over a few blocks a multiprocessor of `device`.
+ absl::StatusOr<se::BlockDim> GetRaggedAllToAllBlockDim(
+-    PrimitiveType element_type, int64_t num_outputs,
++    const se::DeviceDescription& device, PrimitiveType element_type,
++    int64_t num_outputs,
+     int64_t num_updates_per_output, int64_t num_input_rows,
+     int64_t num_row_elements);
+ 
+@@ -99,9 +102,11 @@ absl::Status RunRaggedAllToAllWithSymmetricMemoryKernel(
+     int64_t num_updates_per_output, int64_t num_input_rows,
+     int64_t num_row_elements);
+ 
++// Records the kernel into `command_buffer`, its grid sized for `device`, the
++// device the command buffer runs on.
+ absl::StatusOr<const se::CommandBuffer::Command*>
+ RecordRaggedAllToAllWithSymmetricMemoryKernel(
+-    se::CommandBuffer* command_buffer,
++    const se::DeviceDescription& device, se::CommandBuffer* command_buffer,
+     const RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
+     PrimitiveType element_type, se::DeviceAddressBase input_buffer,
+     xla::SymmetricMemory* output_ptrs_symmetric_memory,
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_test.cc b/xla/backends/gpu/runtime/ragged_all_to_all_test.cc
+index 481a52ca..d620a1c3 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all_test.cc
++++ b/xla/backends/gpu/runtime/ragged_all_to_all_test.cc
+@@ -39,6 +39,7 @@ limitations under the License.
+ #include "xla/stream_executor/cuda/cuda_platform_id.h"
+ #include "xla/stream_executor/device_address.h"
+ #include "xla/stream_executor/device_address_handle.h"
++#include "xla/stream_executor/device_description.h"
+ #include "xla/stream_executor/gpu/gpu_init.h"
+ #include "xla/stream_executor/gpu/ragged_all_to_all_kernel.h"
+ #include "xla/stream_executor/launch_dim.h"
+@@ -267,6 +268,10 @@ TEST_P(RaggedAllToAllKernelTest, BlockDim) {
+   ASSERT_OK_AND_ASSIGN(
+       se::BlockDim block_dims,
+       GetRaggedAllToAllBlockDim(
++          // A device of unknown size: the cases' grids are those of the
++          // 128-block budget (SpreadsALargeExchangeOverEveryMultiprocessor
++          // has a device's own).
++          se::DeviceDescription(),
+           primitive_util::NativeToPrimitiveType<float>(), test_case.num_outputs,
+           test_case.num_updates_per_output, test_case.num_input_rows,
+           test_case.num_row_elements));
+@@ -275,6 +280,27 @@ TEST_P(RaggedAllToAllKernelTest, BlockDim) {
+   EXPECT_EQ(block_dims.z, test_case.block_dims.z);
+ }
+ 
++TEST(RaggedAllToAllBlockDimTest, SpreadsALargeExchangeOverEveryMultiprocessor) {
++  // One update to each of 8 peers, 512 MiB of bf16 rows in all: four blocks a
++  // multiprocessor, spread evenly over the peers, and 128 on a device of
++  // unknown size.
++  constexpr int64_t kNumRows = 65536;
++  constexpr int64_t kNumRowElements = 4096;
++  for (auto [multiprocessors, blocks_per_peer] :
++       {std::pair<int, int64_t>{0, 16}, {132, 66}, {148, 74}}) {
++    se::DeviceDescription device;
++    device.set_core_count(multiprocessors);
++    ASSERT_OK_AND_ASSIGN(
++        se::BlockDim block_dims,
++        GetRaggedAllToAllBlockDim(device, BF16, /*num_outputs=*/8,
++                                  /*num_updates_per_output=*/1, kNumRows,
++                                  kNumRowElements));
++    EXPECT_EQ(block_dims.x, 8);
++    EXPECT_EQ(block_dims.y, 1);
++    EXPECT_EQ(block_dims.z, blocks_per_peer) << multiprocessors;
++  }
++}
++
+ TEST_P(RaggedAllToAllKernelTest, KernelWithArrayOfOutputPointers) {
+   using T = float;
+ 
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
+index 7a6d2400..f86539be 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
++++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
+@@ -754,6 +754,7 @@ RecordRaggedAllToAllWithSymmetricMemory(
+   ABSL_ASSIGN_OR_RETURN(
+       const se::CommandBuffer::Command* kernel,
+       RecordRaggedAllToAllWithSymmetricMemoryKernel(
++          execute_params.stream->parent()->GetDeviceDescription(),
+           command_buffer, state->sym_mem_kernel, element_type, input_buffer,
+           output_sym_mem, output_sym_offset, device_buffers[2].source_buffer,
+           device_buffers[3].source_buffer, device_buffers[4].source_buffer,
