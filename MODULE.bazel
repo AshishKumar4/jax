@@ -282,6 +282,11 @@ archive_override(
         # time per fusion (Dew row 16551). It keeps the multi-output fusion's map in order as stages fuse instead.
         # Delete when upstream's multi-phase fusion stops building a dense map after each fusion.
         "//third_party:xla/multi_phase_fusion_reachability_kept_in_order.patch",
+        # A GPU executable's proto held every kernel its thunks carry (a Mosaic module and compiled kernel, a custom
+        # kernel's loader spec) once per call site, so an unrolled program's executable passed 2 GiB and could not be
+        # cached, and the optimized program held every backend config once per site (Dew row 16588). Each distinct
+        # payload is held once. Delete when upstream interns thunk payloads and deduplicates the optimized program.
+        "//third_party:xla/gpu_thunk_payloads_interned.patch",
     ],
 )
 

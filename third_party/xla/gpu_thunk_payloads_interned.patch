@@ -1,0 +1,686 @@
+diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
+index 548c0746..b6289bba 100644
+--- a/xla/backends/gpu/runtime/BUILD
++++ b/xla/backends/gpu/runtime/BUILD
+@@ -6692,6 +6692,40 @@ cc_library(
+     ],
+ )
+ 
++cc_library(
++    name = "thunk_payloads",
++    srcs = ["thunk_payloads.cc"],
++    hdrs = ["thunk_payloads.h"],
++    deps = [
++        ":thunk_proto_cc",
++        "//xla/service/gpu:gpu_executable_proto_cc",
++        "@com_google_absl//absl/algorithm:container",
++        "@com_google_absl//absl/container:flat_hash_map",
++        "@com_google_absl//absl/functional:function_ref",
++        "@com_google_absl//absl/log:check",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@com_google_absl//absl/strings:string_view",
++        "@tsl//tsl/platform:protobuf",
++    ],
++)
++
++xla_cc_test(
++    name = "thunk_payloads_test",
++    srcs = ["thunk_payloads_test.cc"],
++    deps = [
++        ":thunk_payloads",
++        ":thunk_proto_cc",
++        "//xla/service/gpu:gpu_executable_proto_cc",
++        "//xla/tsl/util/proto:proto_matchers",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_matchers",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
++
+ cc_library(
+     name = "gpu_executable",
+     srcs = ["gpu_executable.cc"],
+@@ -6719,6 +6753,7 @@ cc_library(
+         ":thunk_buffer_debug_pass",
+         ":thunk_executor",
+         ":thunk_pass_pipeline",
++        ":thunk_payloads",
+         ":thunk_proto_cc",
+         ":thunk_proto_deserialization",
+         "//xla:debug_options_flags",
+diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
+index ccd8eb9b..3975dad1 100644
+--- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
++++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
+@@ -103,6 +103,13 @@ class GpuAotCompilationResult : public CompiledModule {
+     return GetExecutableProto().thunks();
+   }
+ 
++  // The payloads its thunk protos hold once for all (InternThunkPayloads): a
++  // thunk read apart is given them back (ResolveThunkPayloads).
++  const google::protobuf::RepeatedPtrField<std::string>& thunk_payloads()
++      const {
++    return GetExecutableProto().thunk_payloads();
++  }
++
+  private:
+   const GpuExecutableProto& GetExecutableProto() const;
+ 
+diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
+index 942a6af6..7d8edeea 100644
+--- a/xla/backends/gpu/runtime/gpu_executable.cc
++++ b/xla/backends/gpu/runtime/gpu_executable.cc
+@@ -74,6 +74,7 @@ limitations under the License.
+ #include "xla/backends/gpu/runtime/thunk_buffer_debug_pass.h"
+ #include "xla/backends/gpu/runtime/thunk_executor.h"
+ #include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
++#include "xla/backends/gpu/runtime/thunk_payloads.h"
+ #include "xla/backends/gpu/runtime/thunk_proto_deserialization.h"
+ #include "xla/client/executable_build_options.h"
+ #include "xla/core/collectives/clique_key.h"
+@@ -1931,6 +1932,7 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
+   for (const auto& thunk_proto : thunk_sequence_proto) {
+     *proto.add_thunks() = thunk_proto;
+   }
++  InternThunkPayloads(proto);
+ 
+   proto.set_module_name(module_name_);
+   *proto.mutable_program_shape() = program_shape_.ToProto();
+@@ -2145,6 +2147,8 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+ 
+   ThunkSequenceProto thunk_sequence_proto;
+   *thunk_sequence_proto.mutable_thunks() = proto.thunks();
++  ABSL_RETURN_IF_ERROR(ResolveThunkPayloads(proto.thunk_payloads(),
++                                                 thunk_sequence_proto));
+   ABSL_ASSIGN_OR_RETURN(
+       ThunkSequence thunk_sequence,
+       DeserializeThunkSequenceProto(thunk_sequence_proto, params.allocations,
+diff --git a/xla/backends/gpu/runtime/thunk.proto b/xla/backends/gpu/runtime/thunk.proto
+index 00e7dec4..7a64a6a9 100644
+--- a/xla/backends/gpu/runtime/thunk.proto
++++ b/xla/backends/gpu/runtime/thunk.proto
+@@ -391,6 +391,12 @@ message CustomCallThunkProto {
+   optional string called_computation = 7;
+   optional xla.ffi.ExecutionStateProto execution_state = 8;
+   bool use_pdl = 9;
++  // In an executable's proto (GpuExecutableProto), the string attributes and
++  // the execution state held in its table of thunk payloads, by their index
++  // there; the attribute's string and the state's bytes are then empty.
++  // Two calls of one kernel hold one copy of the kernel there.
++  map<string, int64> attribute_payloads = 100001;
++  optional int64 execution_state_payload = 100002;
+ }
+ 
+ message CustomKernelThunkProto {
+@@ -400,6 +406,10 @@ message CustomKernelThunkProto {
+   bool use_pdl = 4;
+   repeated int64 zeroed_output_buffer_indices = 5;
+   optional stream_executor.gpu.TmaMetadataProto tma_metadata = 6;
++  // In an executable's proto (GpuExecutableProto), the kernel's loader spec
++  // (custom_kernel.kernel_spec, serialized) held in its table of thunk
++  // payloads, by its index there; custom_kernel.kernel_spec is then unset.
++  optional int64 kernel_spec_payload = 100001;
+ }
+ 
+ message AllGatherThunkProto {
+diff --git a/xla/backends/gpu/runtime/thunk_payloads.cc b/xla/backends/gpu/runtime/thunk_payloads.cc
+new file mode 100644
+index 00000000..1f785b89
+--- /dev/null
++++ b/xla/backends/gpu/runtime/thunk_payloads.cc
+@@ -0,0 +1,187 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/backends/gpu/runtime/thunk_payloads.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/algorithm/container.h"
++#include "absl/container/flat_hash_map.h"
++#include "absl/functional/function_ref.h"
++#include "absl/log/check.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "xla/backends/gpu/runtime/thunk.pb.h"
++#include "xla/service/gpu/gpu_executable.pb.h"
++#include "tsl/platform/protobuf.h"
++
++namespace xla::gpu {
++namespace {
++
++// A payload of this many bytes or more goes to the executable's table.
++constexpr size_t kMinThunkPayloadBytes = 4096;
++
++// Calls `on_call` on every custom call thunk in `message` and `on_kernel` on
++// every custom kernel thunk, however deeply nested in other thunks (sequences,
++// loops, conditionals, command buffers).
++absl::Status ForEachPayloadThunk(
++    tsl::protobuf::Message& message,
++    absl::FunctionRef<absl::Status(CustomCallThunkProto&)> on_call,
++    absl::FunctionRef<absl::Status(CustomKernelThunkProto&)> on_kernel) {
++  if (message.GetDescriptor() == CustomCallThunkProto::descriptor()) {
++    return on_call(static_cast<CustomCallThunkProto&>(message));
++  }
++  if (message.GetDescriptor() == CustomKernelThunkProto::descriptor()) {
++    return on_kernel(static_cast<CustomKernelThunkProto&>(message));
++  }
++  const tsl::protobuf::Reflection* reflection = message.GetReflection();
++  std::vector<const tsl::protobuf::FieldDescriptor*> fields;
++  reflection->ListFields(message, &fields);
++  for (const tsl::protobuf::FieldDescriptor* field : fields) {
++    if (field->cpp_type() != tsl::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
++      continue;
++    }
++    if (!field->is_repeated()) {
++      ABSL_RETURN_IF_ERROR(ForEachPayloadThunk(
++          *reflection->MutableMessage(&message, field), on_call, on_kernel));
++      continue;
++    }
++    for (int i = 0; i < reflection->FieldSize(message, field); ++i) {
++      ABSL_RETURN_IF_ERROR(ForEachPayloadThunk(
++          *reflection->MutableRepeatedMessage(&message, field, i), on_call,
++          on_kernel));
++    }
++  }
++  return absl::OkStatus();
++}
++
++}  // namespace
++
++void InternThunkPayloads(GpuExecutableProto& proto) {
++  // Views of the table's own strings, which stay where they are as it grows.
++  absl::flat_hash_map<absl::string_view, int64_t> ids;
++  auto intern = [&](std::string& bytes) {
++    auto it = ids.find(bytes);
++    if (it == ids.end()) {
++      std::string* held = proto.add_thunk_payloads();
++      *held = std::move(bytes);
++      it = ids.emplace(*held, proto.thunk_payloads_size() - 1).first;
++    }
++    std::string().swap(bytes);
++    return it->second;
++  };
++  auto on_call = [&](CustomCallThunkProto& call) {
++    auto& attributes = *call.mutable_attributes()->mutable_attrs();
++    // In name order, so the table's order is the same at every run.
++    std::vector<std::string> names;
++    for (const auto& [name, attribute] : attributes) {
++      if (attribute.has_str() &&
++          attribute.str().size() >= kMinThunkPayloadBytes) {
++        names.push_back(name);
++      }
++    }
++    absl::c_sort(names);
++    for (const std::string& name : names) {
++      (*call.mutable_attribute_payloads())[name] =
++          intern(*attributes[name].mutable_str());
++    }
++    if (call.has_execution_state() &&
++        call.execution_state().state().size() >= kMinThunkPayloadBytes) {
++      call.set_execution_state_payload(
++          intern(*call.mutable_execution_state()->mutable_state()));
++    }
++    return absl::OkStatus();
++  };
++  auto on_kernel = [&](CustomKernelThunkProto& kernel) {
++    if (!kernel.has_custom_kernel() ||
++        !kernel.custom_kernel().has_kernel_spec() ||
++        kernel.custom_kernel().kernel_spec().ByteSizeLong() <
++            kMinThunkPayloadBytes) {
++      return absl::OkStatus();
++    }
++    std::string spec;
++    CHECK(kernel.custom_kernel().kernel_spec().SerializeToString(&spec));
++    kernel.set_kernel_spec_payload(intern(spec));
++    kernel.mutable_custom_kernel()->clear_kernel_spec();
++    return absl::OkStatus();
++  };
++  for (ThunkProto& thunk : *proto.mutable_thunks()) {
++    CHECK_OK(ForEachPayloadThunk(thunk, on_call, on_kernel));
++  }
++}
++
++absl::Status ResolveThunkPayloads(
++    const tsl::protobuf::RepeatedPtrField<std::string>& payloads,
++    ThunkSequenceProto& thunks) {
++  auto payload = [&](int64_t id) -> absl::StatusOr<const std::string*> {
++    if (id < 0 || id >= payloads.size()) {
++      return absl::InvalidArgumentError(
++          absl::StrCat("thunk payload ", id, " is not among the ",
++                       payloads.size(), " the executable holds"));
++    }
++    return &payloads[id];
++  };
++  auto on_call = [&](CustomCallThunkProto& call) -> absl::Status {
++    for (const auto& [name, id] : call.attribute_payloads()) {
++      ABSL_ASSIGN_OR_RETURN(const std::string* bytes, payload(id));
++      (*call.mutable_attributes()->mutable_attrs())[name].set_str(*bytes);
++    }
++    call.clear_attribute_payloads();
++    if (call.has_execution_state_payload()) {
++      ABSL_ASSIGN_OR_RETURN(const std::string* bytes,
++                            payload(call.execution_state_payload()));
++      call.mutable_execution_state()->set_state(*bytes);
++      call.clear_execution_state_payload();
++    }
++    return absl::OkStatus();
++  };
++  auto on_kernel = [&](CustomKernelThunkProto& kernel) -> absl::Status {
++    if (!kernel.has_kernel_spec_payload()) {
++      return absl::OkStatus();
++    }
++    ABSL_ASSIGN_OR_RETURN(const std::string* bytes,
++                          payload(kernel.kernel_spec_payload()));
++    if (!kernel.mutable_custom_kernel()->mutable_kernel_spec()->ParseFromString(
++            *bytes)) {
++      return absl::InvalidArgumentError(absl::StrCat(
++          "thunk payload ", kernel.kernel_spec_payload(),
++          " is not a kernel loader spec"));
++    }
++    kernel.clear_kernel_spec_payload();
++    return absl::OkStatus();
++  };
++  return ForEachPayloadThunk(thunks, on_call, on_kernel);
++}
++
++absl::Status ResolveThunkPayloads(GpuExecutableProto& executable) {
++  ThunkSequenceProto thunks;
++  thunks.mutable_thunks()->Swap(executable.mutable_thunks());
++  absl::Status resolved =
++      ResolveThunkPayloads(executable.thunk_payloads(), thunks);
++  executable.mutable_thunks()->Swap(thunks.mutable_thunks());
++  if (resolved.ok()) {
++    executable.clear_thunk_payloads();
++  }
++  return resolved;
++}
++
++}  // namespace xla::gpu
+diff --git a/xla/backends/gpu/runtime/thunk_payloads.h b/xla/backends/gpu/runtime/thunk_payloads.h
+new file mode 100644
+index 00000000..c98b6008
+--- /dev/null
++++ b/xla/backends/gpu/runtime/thunk_payloads.h
+@@ -0,0 +1,49 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#ifndef XLA_BACKENDS_GPU_RUNTIME_THUNK_PAYLOADS_H_
++#define XLA_BACKENDS_GPU_RUNTIME_THUNK_PAYLOADS_H_
++
++#include <string>
++
++#include "absl/status/status.h"
++#include "xla/backends/gpu/runtime/thunk.pb.h"
++#include "xla/service/gpu/gpu_executable.pb.h"
++#include "tsl/platform/protobuf.h"
++
++namespace xla::gpu {
++
++// Moves the large payloads of `executable`'s thunks, however deeply nested, to
++// its table of thunk payloads (GpuExecutableProto.thunk_payloads), each
++// distinct one once: a custom call's string attributes and execution state (a
++// Mosaic GPU kernel's module and compiled kernel), a custom kernel's loader
++// spec. A kernel called at many sites, as in an unrolled program, is otherwise
++// serialized once per call.
++void InternThunkPayloads(GpuExecutableProto& executable);
++
++// Returns each thunk in `thunks` the payloads InternThunkPayloads moved to
++// `payloads`.
++absl::Status ResolveThunkPayloads(
++    const tsl::protobuf::RepeatedPtrField<std::string>& payloads,
++    ThunkSequenceProto& thunks);
++
++// Returns `executable`'s thunks the payloads its table holds and empties the
++// table: a proto read back from its serialized form (a split proto) whose
++// thunks are read without GpuExecutable::FromProto.
++absl::Status ResolveThunkPayloads(GpuExecutableProto& executable);
++
++}  // namespace xla::gpu
++
++#endif  // XLA_BACKENDS_GPU_RUNTIME_THUNK_PAYLOADS_H_
+diff --git a/xla/backends/gpu/runtime/thunk_payloads_test.cc b/xla/backends/gpu/runtime/thunk_payloads_test.cc
+new file mode 100644
+index 00000000..b78d59e2
+--- /dev/null
++++ b/xla/backends/gpu/runtime/thunk_payloads_test.cc
+@@ -0,0 +1,130 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/backends/gpu/runtime/thunk_payloads.h"
++
++#include <string>
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++#include "absl/status/status.h"
++#include "absl/status/status_matchers.h"
++#include "xla/backends/gpu/runtime/thunk.pb.h"
++#include "xla/service/gpu/gpu_executable.pb.h"
++#include "xla/tsl/util/proto/proto_matchers.h"
++
++namespace xla::gpu {
++namespace {
++
++using ::absl_testing::IsOk;
++using ::absl_testing::StatusIs;
++using ::testing::ElementsAre;
++using ::testing::IsEmpty;
++using ::tsl::proto_testing::EqualsProto;
++
++TEST(ThunkPayloadsTest, HoldsEachKernelOnceAndRestoresEveryThunk) {
++  const std::string module(8192, 'm');
++  const std::string state(5000, 's');
++  CustomCallThunkProto call;
++  call.set_target_name("kernel");
++  (*call.mutable_attributes()->mutable_attrs())["module"].set_str(module);
++  (*call.mutable_attributes()->mutable_attrs())["kernel_hash"].set_str("hash");
++  call.mutable_execution_state()->set_type_name("state");
++  call.mutable_execution_state()->set_state(state);
++
++  CustomKernelThunkProto kernel;
++  kernel.mutable_custom_kernel()->mutable_kernel_spec()->set_kernel_name("k");
++  kernel.mutable_custom_kernel()->mutable_kernel_spec()->mutable_ptx()->set_data(
++      std::string(6000, 'p'));
++  std::string spec;
++  ASSERT_TRUE(kernel.custom_kernel().kernel_spec().SerializeToString(&spec));
++
++  // The kernels called at the top, in a sequence, and in a loop's body.
++  GpuExecutableProto executable;
++  *executable.add_thunks()->mutable_custom_call_thunk() = call;
++  *executable.add_thunks()
++       ->mutable_sequential_thunk()
++       ->add_thunks()
++       ->mutable_custom_call_thunk() = call;
++  *executable.add_thunks()
++       ->mutable_while_thunk()
++       ->mutable_body_thunk_sequence()
++       ->add_thunks()
++       ->mutable_custom_call_thunk() = call;
++  *executable.add_thunks()->mutable_custom_kernel_thunk() = kernel;
++  *executable.add_thunks()
++       ->mutable_sequential_thunk()
++       ->add_thunks()
++       ->mutable_custom_kernel_thunk() = kernel;
++  ThunkSequenceProto called;
++  *called.mutable_thunks() = executable.thunks();
++
++  InternThunkPayloads(executable);
++
++  EXPECT_THAT(executable.thunk_payloads(), ElementsAre(module, state, spec));
++  EXPECT_THAT(executable.thunks(4).sequential_thunk().thunks(0),
++              EqualsProto(R"pb(
++                custom_kernel_thunk {
++                  custom_kernel {}
++                  kernel_spec_payload: 2
++                }
++              )pb"));
++  EXPECT_THAT(executable.thunks(1).sequential_thunk().thunks(0),
++              EqualsProto(R"pb(
++                custom_call_thunk {
++                  target_name: "kernel"
++                  attributes {
++                    attrs {
++                      key: "kernel_hash"
++                      value { str: "hash" }
++                    }
++                    attrs {
++                      key: "module"
++                      value { str: "" }
++                    }
++                  }
++                  execution_state { type_name: "state" state: "" }
++                  attribute_payloads { key: "module" value: 0 }
++                  execution_state_payload: 1
++                }
++              )pb"));
++
++  ThunkSequenceProto resolved;
++  *resolved.mutable_thunks() = executable.thunks();
++  ASSERT_THAT(ResolveThunkPayloads(executable.thunk_payloads(), resolved),
++              IsOk());
++  EXPECT_THAT(resolved, EqualsProto(called));
++
++  // Resolved in place, the executable holds the thunks it was given and no
++  // table.
++  ASSERT_THAT(ResolveThunkPayloads(executable), IsOk());
++  ThunkSequenceProto in_place;
++  *in_place.mutable_thunks() = executable.thunks();
++  EXPECT_THAT(in_place, EqualsProto(called));
++  EXPECT_THAT(executable.thunk_payloads(), IsEmpty());
++}
++
++TEST(ThunkPayloadsTest, RefusesAPayloadTheExecutableDoesNotHold) {
++  ThunkSequenceProto thunks;
++  thunks.add_thunks()->mutable_custom_call_thunk()->set_execution_state_payload(
++      1);
++  GpuExecutableProto executable;
++  executable.add_thunk_payloads("kernel");
++  EXPECT_THAT(ResolveThunkPayloads(executable.thunk_payloads(), thunks),
++              StatusIs(absl::StatusCode::kInvalidArgument));
++}
++
++}  // namespace
++}  // namespace xla::gpu
+diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
+index d8278d26..6b9c6536 100644
+--- a/xla/pjrt/c/BUILD
++++ b/xla/pjrt/c/BUILD
+@@ -689,6 +689,7 @@ cc_library(
+     deps = [
+         "//xla/backends/gpu/runtime:gpu_aot_compilation_result",
+         "//xla/backends/gpu/runtime:gpu_executable",
++        "//xla/backends/gpu/runtime:thunk_payloads",
+         "//xla/backends/gpu/runtime:thunk_proto_cc",
+         "//xla/pjrt/se:stream_executor_executable",
+         ":pjrt_c_api_abi_version_extension_hdrs",
+diff --git a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
+index a2dda2c2..d0c24148 100644
+--- a/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
++++ b/xla/pjrt/c/pjrt_c_api_gpu_internal.cc
+@@ -41,6 +41,7 @@ limitations under the License.
+ #include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
+ #include "xla/backends/gpu/runtime/gpu_executable.h"
+ #include "xla/backends/gpu/runtime/thunk.pb.h"
++#include "xla/backends/gpu/runtime/thunk_payloads.h"
+ #include "xla/backends/profiler/plugin/plugin_tracer_impl.h"
+ #include "xla/backends/profiler/plugin/profiler_c_api.h"
+ #include "xla/backends/profiler/plugin/profiler_error.h"
+@@ -678,7 +679,16 @@ PJRT_Error* PJRT_Executable_GetCarriedThunks(
+           return absl::UnimplementedError(
+               "A module compiled ahead for no GPU carries no GPU thunks.");
+         }
+-        return each(aot->thunk_protos());
++        // Each thunk as the executable runs it: given back the payloads its
++        // proto holds once for all (InternThunkPayloads).
++        for (const xla::gpu::ThunkProto& thunk : aot->thunk_protos()) {
++          xla::gpu::ThunkSequenceProto resolved;
++          *resolved.add_thunks() = thunk;
++          ABSL_RETURN_IF_ERROR(xla::gpu::ResolveThunkPayloads(
++              aot->thunk_payloads(), resolved));
++          ABSL_RETURN_IF_ERROR(ForEachCarriedThunk(resolved.thunks(0), sink));
++        }
++        return absl::OkStatus();
+       },
+       [&](const xla::LocalExecutable& loaded) -> absl::Status {
+         const auto* gpu_executable =
+diff --git a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
+index 599472c1..6086685f 100644
+--- a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
++++ b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
+@@ -2011,7 +2011,11 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
+   program->format_size = kHloWithConfigFormat.size();
+   PJRT_ASSIGN_OR_RETURN(std::shared_ptr<xla::HloModule> hlo_module,
+                         GetOptimizedProgramModule(args));
+-  xla::HloModuleProtoWithConfig proto = hlo_module->ToProtoWithConfig();
++  // Each distinct backend config once, as in a serialized executable: a large
++  // unrolled program calls a custom kernel, its config carrying the kernel, at
++  // many sites, past what a proto holds once per site.
++  xla::HloModuleProtoWithConfig proto = hlo_module->ToProtoWithConfig(
++      xla::HloProtoOptions{/*deduplicate_backend_config=*/true});
+   if (program->code == nullptr) {
+     program->code_size = proto.ByteSizeLong();
+     if (program->code_size >= 2ull * 1024 * 1024 * 1024) {
+diff --git a/xla/service/gpu/gpu_executable.proto b/xla/service/gpu/gpu_executable.proto
+index 66787783..3809f358 100644
+--- a/xla/service/gpu/gpu_executable.proto
++++ b/xla/service/gpu/gpu_executable.proto
+@@ -144,5 +144,12 @@ message GpuExecutableProto {
+   // next ids, which a fork's field would meet.
+   optional MemoryLimitStopProto memory_limit_stop = 100001;
+ 
++  // The large payloads of `thunks`, each once however many thunks hold it: the
++  // custom calls' string attributes and execution states
++  // (CustomCallThunkProto's attribute_payloads, execution_state_payload) and
++  // the custom kernels' loader specs (CustomKernelThunkProto's
++  // kernel_spec_payload).
++  repeated bytes thunk_payloads = 100002;
++
+   reserved 7;
+ }
+diff --git a/xla/util/split_proto/split_gpu_executable_writer.cc b/xla/util/split_proto/split_gpu_executable_writer.cc
+index c1775c5a..b3707603 100644
+--- a/xla/util/split_proto/split_gpu_executable_writer.cc
++++ b/xla/util/split_proto/split_gpu_executable_writer.cc
+@@ -43,7 +43,8 @@ namespace xla {
+ 
+ namespace {
+ 
+-SplitProtoManifest BuildManifest(int32_t num_of_contants) {
++SplitProtoManifest BuildManifest(int32_t num_of_contants,
++                                 int32_t num_of_thunk_payloads) {
+   SplitProtoManifest manifest;
+   *manifest.mutable_result_proto_type() =
+       gpu::GpuExecutableProto::descriptor()->full_name();
+@@ -64,6 +65,10 @@ SplitProtoManifest BuildManifest(int32_t num_of_contants) {
+   for (int i = 0; i < num_of_contants; ++i) {
+     manifest.add_records()->mutable_proto_merge_record();
+   }
++  // So are the thunks' payloads: the kernels they carry.
++  for (int i = 0; i < num_of_thunk_payloads; ++i) {
++    manifest.add_records()->mutable_proto_merge_record();
++  }
+   // The rest of the fields (i.e. the non-offloaded fields)
+   manifest.add_records()->mutable_proto_merge_record();
+ 
+@@ -165,7 +170,8 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+                                      std::unique_ptr<riegeli::Writer> writer) {
+   riegeli::RecordWriter record_writer(std::move(writer),
+                                       GetGpuSplitProtoOptions());
+-  SplitProtoManifest manifest = BuildManifest(executable.constants_size());
++  SplitProtoManifest manifest = BuildManifest(
++      executable.constants_size(), executable.thunk_payloads_size());
+   TF_RETURN_WITH_CONTEXT_IF_ERROR(
+       WriteRecord(record_writer, manifest),
+       "failed to write manifest in GpuExecutableProto split proto");
+@@ -198,6 +204,16 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+   }
+   executable.clear_constants();
+ 
++  for (std::string& payload : *executable.mutable_thunk_payloads()) {
++    gpu::GpuExecutableProto payload_wrapper;
++    *payload_wrapper.add_thunk_payloads() = std::move(payload);
++    TF_RETURN_WITH_CONTEXT_IF_ERROR(
++        WriteRecord(record_writer, payload_wrapper),
++        "failed to serialize a thunk payload in GpuExecutableProto split "
++        "proto");
++  }
++  executable.clear_thunk_payloads();
++
+   // The rest of the fields (i.e. the non-offloaded fields)
+ 
+   // Ideally the backend configs would always be normalized when turned into a
+@@ -216,7 +232,7 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+       WriteRecord(record_writer, executable),
+       "failed to serialize the rest of the fields in GpuExecutableProto "
+       "split proto (all fields except asm_text, binary, "
+-      "dnn_compiled_graphs, and constants)");
++      "dnn_compiled_graphs, constants, and thunk_payloads)");
+ 
+   if (!record_writer.Close()) {
+     return record_writer.status();
+diff --git a/xla/util/split_proto/split_gpu_executable_writer_test.cc b/xla/util/split_proto/split_gpu_executable_writer_test.cc
+index 1002eab6..aa94b9d9 100644
+--- a/xla/util/split_proto/split_gpu_executable_writer_test.cc
++++ b/xla/util/split_proto/split_gpu_executable_writer_test.cc
+@@ -114,6 +114,32 @@ TEST(SplitGpuExecutableWriterTest, WriteSplitGpuExecutableWithoutHloModule) {
+   EXPECT_THAT(deserialized_executable, EqualsProto(initial_executable));
+ }
+ 
++TEST(SplitGpuExecutableWriterTest, ThunkPayloadsRoundTripInOrder) {
++  auto initial_executable = ParseTextProtoOrDie<GpuExecutableProto>(R"pb(
++    module_name: "test_module"
++    thunks {
++      custom_call_thunk {
++        target_name: "kernel"
++        attribute_payloads { key: "module" value: 1 }
++        execution_state_payload: 0
++      }
++    }
++    thunk_payloads: "state"
++    thunk_payloads: "module"
++  )pb");
++
++  std::string serialized;
++  ASSERT_OK(WriteSplitGpuExecutable(
++      initial_executable,
++      std::make_unique<riegeli::StringWriter<>>(&serialized)));
++
++  GpuExecutableProto deserialized_executable;
++  ASSERT_OK(
++      ReadSplitProto(std::make_unique<riegeli::StringReader<>>(serialized),
++                     deserialized_executable));
++  EXPECT_THAT(deserialized_executable, EqualsProto(initial_executable));
++}
++
+ TEST(SplitGpuExecutableWriterTest, WriteSplitGpuExecutableWithConfigOnly) {
+   auto initial_executable = ParseTextProtoOrDie<GpuExecutableProto>(R"pb(
+     hlo_module_with_config { config { replica_count: 2 num_partitions: 4 } }
