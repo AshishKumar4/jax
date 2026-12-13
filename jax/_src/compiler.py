@@ -900,14 +900,15 @@ def _compile_and_write_cache(
 def _finished(executable: Any) -> bool:
   """Whether `executable`'s compile, under a memory limit, finished, as its
   memory stats state it (`stopped_at_memory_limit`: False). A compile stopped
-  at its limit, and one whose stats cannot say (a plugin stating no such
-  field), are not: the cache key leaves the limit out, so a run under a
-  larger limit would read such an entry. Only a finished one is written."""
+  at its limit, and one whose stats cannot say (None: a plugin stating no
+  verdict, or a backend stating no stats), are not: the cache key leaves the
+  limit out, so a run under a larger limit would read such an entry. Only a
+  finished one is written."""
   try:
     stats = executable.get_compiled_memory_stats()
   except (xc.XlaRuntimeError, NotImplementedError):
     return False
-  return getattr(stats, "stopped_at_memory_limit", None) is False
+  return stats.stopped_at_memory_limit is False
 
 
 def _should_raise_persistent_cache_error(ex: Exception) -> bool:

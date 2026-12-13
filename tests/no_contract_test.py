@@ -21,7 +21,6 @@ from absl.testing import absltest
 import jax
 from jax._src import test_util as jtu
 from jax.experimental.xla_metadata import set_xla_metadata
-import jax.extend.backend
 import jax.numpy as jnp
 import numpy as np
 
@@ -58,8 +57,6 @@ class NoContractTest(jtu.JaxTestCase):
     super().setUp()
     if not jtu.test_device_matches(["cpu"]):
       self.skipTest("the CPU's contraction")
-    if jax.extend.backend.no_contract_attribute("cpu") is None:
-      self.skipTest("this jaxlib's compilers do not honour the label")
     x, y, z = _operands()
     rounded = np.asarray(x) * np.asarray(y) + np.asarray(z)
     if np.array_equal(np.asarray(jax.jit(_contracted)(x, y, z)), rounded):

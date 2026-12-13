@@ -615,20 +615,18 @@ class CompilationCacheTest(CompilationCacheTestCase):
     # say whether it stopped.
     def executable(stopped, raises=False):
       class Stats:
-        pass
-      stats = Stats()
-      if stopped is not None:
-        stats.stopped_at_memory_limit = stopped
+        stopped_at_memory_limit = stopped
 
       class Executable:
         def get_compiled_memory_stats(self):
           if raises:
             raise NotImplementedError("no stats")
-          return stats
+          return Stats()
       return Executable()
 
-    # Stats that state no outcome, or raise, are unknown: such a compile is
-    # not written either, nor is one stopped; one finished is.
+    # Stats stating no verdict, and a backend stating no stats, cannot say:
+    # such a compile is not written either, nor is one stopped; one finished
+    # is.
     self.assertEqual(
         [compiler._finished(executable(stopped, raises))
          for stopped, raises in (
