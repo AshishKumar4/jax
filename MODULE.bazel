@@ -269,6 +269,10 @@ archive_override(
         # Upstream's c4fc310f: TopK's rewriter dropped a bounded-dynamic dimension, and the built-in kernel took
         # shapes past its 32-bit rows. Delete at the rebase onto an XLA holding c4fc310f.
         "//third_party:xla/topk_passes_dynamic_and_wide_shapes.patch",
+        # Upstream's c58d5322 (openxla/xla PR 50221): the algebraic simplifier reassociated divisions without fast
+        # math, forming a product that overflows or underflows where the quotients do not. Delete at the rebase onto
+        # an XLA holding c58d5322.
+        "//third_party:xla/divide_reassociation_fast_math_only.patch",
     ],
 )
 
