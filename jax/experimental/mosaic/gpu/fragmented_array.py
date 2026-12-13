@@ -5925,11 +5925,52 @@ def plan_tiled_transfer(
     layout: The layout of the value in registers being transferred.
     element_bits: Element bitwidth.
     swizzle: The swizzle pattern length.
+
+  A plan depends on these alone, and finding one tries each lane grouping
+  against every tile: each transfer is planned once a process, its plan or its
+  failure kept. Each call has a plan of its own, as a plan makes the values its
+  selects read where it is first used (`StaggeredTransferPlan.group_pred`).
   """
-  tiling = layout.tiling
-  tiled_nested_shape, tiled_nested_strides = tiling.tile_nested_shape_strides(
+  plan = _planned_tiled_transfer(
       tuple(tuple(x) for x in nested_ref_shape),
       tuple(tuple(x) for x in nested_ref_strides),
+      layout,
+      element_bits,
+      swizzle,
+  )
+  if isinstance(plan, TransferPlanDerivationError):
+    raise TransferPlanDerivationError(*plan.args)
+  return dataclasses.replace(plan)
+
+
+@functools.lru_cache(maxsize=4096)
+def _planned_tiled_transfer(
+    nested_ref_shape: tuple[tuple[int, ...], ...],
+    nested_ref_strides: tuple[tuple[int, ...], ...],
+    layout: TiledLayout,
+    element_bits: int,
+    swizzle: int,
+) -> TrivialTransferPlan | StaggeredTransferPlan | TransferPlanDerivationError:
+  try:
+    return _plan_tiled_transfer(
+        nested_ref_shape, nested_ref_strides, layout, element_bits, swizzle
+    )
+  except TransferPlanDerivationError as e:
+    # Its message alone: the caught error's traceback would keep the frames of
+    # the lowering that first met it alive as long as the cache.
+    return TransferPlanDerivationError(*e.args)
+
+
+def _plan_tiled_transfer(
+    nested_ref_shape: tuple[tuple[int, ...], ...],
+    nested_ref_strides: tuple[tuple[int, ...], ...],
+    layout: TiledLayout,
+    element_bits: int,
+    swizzle: int,
+) -> TrivialTransferPlan | StaggeredTransferPlan:
+  tiling = layout.tiling
+  tiled_nested_shape, tiled_nested_strides = tiling.tile_nested_shape_strides(
+      nested_ref_shape, nested_ref_strides
   )
 
   tiles_shape = list(tiled_nested_shape)

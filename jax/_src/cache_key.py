@@ -237,12 +237,37 @@ def _strip_mosaic_debug_info(m: ir.Module) -> None:
   m.operation.walk(_strip_kernel)
 
 
+# The kernels `_stripped_kernel` read, by their bytes' digest, dialect and
+# bytecode version: a kernel is in every program that calls it, and each
+# program's key reads it. Emptied past `_MAX_STRIPPED_KERNELS`.
+_stripped_kernels: dict[
+    tuple[bytes, Callable[[ir.Context], object] | None, int | None],
+    bytes | None] = {}
+_MAX_STRIPPED_KERNELS = 1024
+
+
 def _stripped_kernel(serialized: bytes,
                      dialect: Callable[[ir.Context], object] | None = None,
                      version: int | None = None) -> bytes | None:
   """A serialized kernel module without its debug info, at bytecode `version`
   (the writer's default where None); None where it does not parse, or its
-  `dialect` cannot be registered (a callable returning False).
+  `dialect` cannot be registered (a callable returning False). Each kernel is
+  read once a process (`_stripped_kernels`).
+  """
+  key = (hashlib.sha256(serialized).digest(), dialect, version)
+  if key in _stripped_kernels:
+    return _stripped_kernels[key]
+  if len(_stripped_kernels) >= _MAX_STRIPPED_KERNELS:
+    _stripped_kernels.clear()
+  stripped = _read_stripped_kernel(serialized, dialect, version)
+  _stripped_kernels[key] = stripped
+  return stripped
+
+
+def _read_stripped_kernel(
+    serialized: bytes, dialect: Callable[[ir.Context], object] | None,
+    version: int | None) -> bytes | None:
+  """`_stripped_kernel`'s reading of a kernel it has not read before.
 
   The kernel is read in a context of its own, unregistered dialects allowed
   there and its `dialect` registered there, never in the program's: a program's
