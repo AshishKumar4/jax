@@ -266,6 +266,9 @@ archive_override(
         # before the others wrote, and a row's offset wrapped past 2^32 elements; a top_k took wrong values. Delete
         # at the rebase onto an XLA holding b3f4251d.
         "//third_party:xla/topk_kernel_barrier_and_wide_offsets.patch",
+        # Upstream's c4fc310f: TopK's rewriter dropped a bounded-dynamic dimension, and the built-in kernel took
+        # shapes past its 32-bit rows. Delete at the rebase onto an XLA holding c4fc310f.
+        "//third_party:xla/topk_passes_dynamic_and_wide_shapes.patch",
     ],
 )
 
