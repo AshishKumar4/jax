@@ -1,0 +1,593 @@
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc b/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc
+index 189f4cd9..c6cd3087 100644
+--- a/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc
++++ b/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc
+@@ -396,6 +396,17 @@ FusionDecision CanFuseSiblings(const HloInstruction& sibling_consumer_1,
+   return FusionDecision::Allow();
+ }
+ 
++// What fusing `fused` into a multi-output fusion takes out of the computation:
++// `fused`, and the get-tuple-elements reading it where it is a multi-output
++// fusion itself.
++std::vector<const HloInstruction*> TakenByFusing(const HloInstruction* fused) {
++  std::vector<const HloInstruction*> taken = {fused};
++  if (fused->IsMultiOutputFusion()) {
++    absl::c_copy(fused->users(), std::back_inserter(taken));
++  }
++  return taken;
++}
++
+ }  // namespace
+ 
+ void MultiOutputFusion::RecomputeReachability() {
+@@ -477,6 +488,7 @@ bool MultiOutputFusion::FuseSiblings(
+       invalidate_caches_callback(*j);
+       HloInstruction* remaining = *i;
+       HloInstruction* fused = *j;
++      const std::vector<const HloInstruction*> taken = TakenByFusing(fused);
+       CHECK_OK(cost_analysis->RemoveInstruction(remaining));
+       CHECK_OK(cost_analysis->RemoveInstruction(fused));
+ 
+@@ -502,7 +514,7 @@ bool MultiOutputFusion::FuseSiblings(
+       CHECK_OK(cost_analysis->RevisitInstruction(remaining));
+       changed = true;
+       j = siblings.erase(j);
+-      RecomputeReachability();
++      reachability_->OnFused(remaining, taken);
+       connected = find_connected(j);
+     }
+   }
+@@ -577,6 +589,7 @@ absl::StatusOr<bool> MultiOutputFusion::DoMultiOutputFusion() {
+     fusion_analysis_cache.Invalidate(consumer_for_fusion->unique_id());
+     ABSL_RETURN_IF_ERROR(cost_analysis.RemoveInstruction(producer));
+     ABSL_RETURN_IF_ERROR(cost_analysis.RemoveInstruction(consumer_for_fusion));
++    const std::vector<const HloInstruction*> taken = TakenByFusing(producer);
+ 
+     HloInstruction* input_fusion;
+     if (HloPredicateIsOp<HloOpcode::kFusion>(consumer_for_fusion)) {
+@@ -593,6 +606,7 @@ absl::StatusOr<bool> MultiOutputFusion::DoMultiOutputFusion() {
+               << input_fusion->name();
+       CHECK_OK(
+           computation_->ReplaceInstruction(consumer_for_fusion, input_fusion));
++      reachability_->OnInstructionReplaced(consumer_for_fusion, input_fusion);
+     }
+ 
+     DumpFusionState(*input_fusion,
+@@ -613,7 +627,7 @@ absl::StatusOr<bool> MultiOutputFusion::DoMultiOutputFusion() {
+     DumpFusionState(*input_fusion,
+                     absl::StrCat("Fused into |", input_fusion->name(),
+                                  "| inside multi-output fusion"));
+-    RecomputeReachability();
++    reachability_->OnFused(input_fusion, taken);
+   }
+   return changed;
+ }
+diff --git a/xla/hlo/analysis/hlo_dfs_reachability.cc b/xla/hlo/analysis/hlo_dfs_reachability.cc
+index ccd9538b..303d2fb1 100644
+--- a/xla/hlo/analysis/hlo_dfs_reachability.cc
++++ b/xla/hlo/analysis/hlo_dfs_reachability.cc
+@@ -30,9 +30,70 @@ limitations under the License.
+ #include "llvm/ADT/SmallVector.h"
+ #include "xla/hlo/ir/hlo_computation.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
++#include "xla/hlo/ir/hlo_opcode.h"
+ 
+ namespace xla {
+ 
++namespace {
++
++using InstructionIndex = llvm::DenseMap<const HloInstruction*, size_t>;
++
++// What a search reads in place of `instr`, which the map does not hold: a
++// get-tuple-element a fusion added after the map was built, read as its
++// operand going up (and as its users going down).
++const HloInstruction* ReadThrough(const HloInstruction* instr) {
++  CHECK_EQ(instr->opcode(), HloOpcode::kGetTupleElement)
++      << instr->name() << " is missing from the reachability map";
++  return instr->operand(0);
++}
++
++size_t IndexOf(const InstructionIndex& index, const HloInstruction* instr) {
++  auto it = index.find(instr);
++  CHECK(it != index.end())
++      << instr->name() << " is missing from the reachability map";
++  return it->second;
++}
++
++// Calls `visit(input, its index)` for each input of `instr`: its operands and
++// control predecessors, a get-tuple-element the map does not hold read through.
++template <typename Visit>
++void ForEachInput(const InstructionIndex& index, const HloInstruction* instr,
++                  Visit visit) {
++  auto read = [&](const HloInstruction* input) {
++    auto it = index.find(input);
++    if (it == index.end()) {
++      input = ReadThrough(input);
++      it = index.find(input);
++    }
++    CHECK(it != index.end())
++        << input->name() << " is missing from the reachability map";
++    visit(input, it->second);
++  };
++  absl::c_for_each(instr->operands(), read);
++  absl::c_for_each(instr->control_predecessors(), read);
++}
++
++// Calls `visit(output, its index)` for each output of `instr`: its users and
++// control successors, a get-tuple-element the map does not hold read through.
++template <typename Visit>
++void ForEachOutput(const InstructionIndex& index, const HloInstruction* instr,
++                   Visit visit) {
++  auto read = [&](const HloInstruction* output) {
++    visit(output, IndexOf(index, output));
++  };
++  for (const HloInstruction* user : instr->users()) {
++    if (auto it = index.find(user); it != index.end()) {
++      visit(user, it->second);
++    } else {
++      ReadThrough(user);
++      absl::c_for_each(user->users(), read);
++    }
++  }
++  absl::c_for_each(instr->control_successors(), read);
++}
++
++}  // namespace
++
+ bool HloDfsReachability::IsPresent(const HloInstruction* instruction) const {
+   return instruction_to_idx_.contains(instruction);
+ }
+@@ -69,7 +130,17 @@ bool HloDfsReachability::IsReachable(const HloInstruction* from,
+     if (instr == from) {
+       return true;
+     }
+-    size_t instr_idx = instruction_to_idx_.at(instr);
++    auto it = instruction_to_idx_.find(instr);
++    if (it == instruction_to_idx_.end()) {
++      instr = ReadThrough(instr);
++      if (instr == from) {
++        return true;
++      }
++      it = instruction_to_idx_.find(instr);
++      CHECK(it != instruction_to_idx_.end())
++          << instr->name() << " is missing from the reachability map";
++    }
++    size_t instr_idx = it->second;
+     if (instr_idx < target_node_idx) {
+       return false;
+     }
+@@ -100,17 +171,15 @@ bool HloDfsReachability::IsConnected(const HloInstruction* a,
+ 
+ namespace {
+ 
+-using InstructionIndex = llvm::DenseMap<const HloInstruction*, size_t>;
+-
+ // Returns true if no direct input of `instr` is ordered at or after `idx`. Such
+ // an instruction cannot be reached from the instruction at `idx`.
+ bool AllInputsBefore(const InstructionIndex& index, const HloInstruction* instr,
+                      size_t idx) {
+-  auto is_before = [&](const HloInstruction* input) {
+-    return index.at(input) < idx;
+-  };
+-  return absl::c_all_of(instr->operands(), is_before) &&
+-         absl::c_all_of(instr->control_predecessors(), is_before);
++  bool before = true;
++  ForEachInput(index, instr, [&](const HloInstruction*, size_t input_idx) {
++    before &= input_idx < idx;
++  });
++  return before;
+ }
+ 
+ enum class WalkDirection { kUp, kDown };
+@@ -125,11 +194,7 @@ void Walk(const InstructionIndex& index, const HloInstruction* start,
+           const llvm::BitVector& is_target, size_t num_targets,
+           llvm::BitVector& visited) {
+   llvm::SmallVector<const HloInstruction*> stack{start};
+-  auto enqueue = [&](const HloInstruction* instr) {
+-    auto it = index.find(instr);
+-    CHECK(it != index.end())
+-        << instr->name() << " is missing from the reachability map";
+-    const size_t idx = it->second;
++  auto enqueue = [&](const HloInstruction* instr, size_t idx) {
+     if (idx < min_idx || idx - min_idx >= visited.size() ||
+         visited.test(idx - min_idx)) {
+       return;
+@@ -143,15 +208,53 @@ void Walk(const InstructionIndex& index, const HloInstruction* start,
+   while (!stack.empty() && num_targets > 0) {
+     const HloInstruction* instr = stack.pop_back_val();
+     if (direction == WalkDirection::kUp) {
+-      absl::c_for_each(instr->operands(), enqueue);
+-      absl::c_for_each(instr->control_predecessors(), enqueue);
++      ForEachInput(index, instr, enqueue);
+     } else {
+-      absl::c_for_each(instr->users(), enqueue);
+-      absl::c_for_each(instr->control_successors(), enqueue);
++      ForEachOutput(index, instr, enqueue);
+     }
+   }
+ }
+ 
++// The instructions reached from `roots`, roots included, through their inputs
++// (kUp) or outputs (kDown) and ordered in [lower, upper], each beside its
++// index, by index. Bit i of `seen` stands for index `lower + i`.
++std::vector<std::pair<const HloInstruction*, size_t>> Between(
++    const InstructionIndex& index,
++    absl::Span<const HloInstruction* const> roots, WalkDirection direction,
++    size_t lower, size_t upper, llvm::BitVector& seen) {
++  std::vector<std::pair<const HloInstruction*, size_t>> found;
++  llvm::SmallVector<const HloInstruction*> stack;
++  auto enqueue = [&](const HloInstruction* instr, size_t idx) {
++    // Going up the indices fall and going down they rise, so the walk leaves
++    // the range at one end only.
++    if (direction == WalkDirection::kUp ? idx < lower : idx > upper) {
++      return;
++    }
++    DCHECK(lower <= idx && idx <= upper) << instr->name();
++    if (seen.test(idx - lower)) {
++      return;
++    }
++    seen.set(idx - lower);
++    found.emplace_back(instr, idx);
++    stack.push_back(instr);
++  };
++  for (const HloInstruction* root : roots) {
++    enqueue(root, IndexOf(index, root));
++  }
++  while (!stack.empty()) {
++    const HloInstruction* instr = stack.pop_back_val();
++    if (direction == WalkDirection::kUp) {
++      ForEachInput(index, instr, enqueue);
++    } else {
++      ForEachOutput(index, instr, enqueue);
++    }
++  }
++  absl::c_sort(found, [](const auto& a, const auto& b) {
++    return a.second < b.second;
++  });
++  return found;
++}
++
+ }  // namespace
+ 
+ absl::flat_hash_set<const HloInstruction*> HloDfsReachability::FindConnected(
+@@ -242,4 +345,79 @@ void HloDfsReachability::OnInstructionReplaced(const HloInstruction* previous,
+   CHECK(inserted);
+ }
+ 
++void HloDfsReachability::OnFused(
++    const HloInstruction* fusion,
++    absl::Span<const HloInstruction* const> removed) {
++  for (const HloInstruction* instruction : removed) {
++    instruction_to_idx_.erase(instruction);
++  }
++  const size_t fusion_idx = IndexOf(instruction_to_idx_, fusion);
++  // The operands `fusion` gained that are ordered after it, or the users it
++  // gained that are ordered before it.
++  std::vector<const HloInstruction*> late_inputs;
++  std::vector<const HloInstruction*> early_outputs;
++  ForEachInput(instruction_to_idx_, fusion,
++               [&](const HloInstruction* input, size_t idx) {
++                 if (idx > fusion_idx) {
++                   late_inputs.push_back(input);
++                 }
++               });
++  ForEachOutput(instruction_to_idx_, fusion,
++                [&](const HloInstruction* output, size_t idx) {
++                  if (idx < fusion_idx) {
++                    early_outputs.push_back(output);
++                  }
++                });
++  if (late_inputs.empty() && early_outputs.empty()) {
++    return;
++  }
++  CHECK(late_inputs.empty() || early_outputs.empty())
++      << fusion->name()
++      << " is ordered before some of its operands and after some of its users";
++  // Every source must come before every sink: either the late operands before
++  // `fusion`, or `fusion` before its early users.
++  const std::vector<const HloInstruction*> just_fusion = {fusion};
++  const std::vector<const HloInstruction*>& sources =
++      late_inputs.empty() ? just_fusion : late_inputs;
++  const std::vector<const HloInstruction*>& sinks =
++      late_inputs.empty() ? early_outputs : just_fusion;
++  size_t lower = fusion_idx;
++  size_t upper = fusion_idx;
++  for (const HloInstruction* sink : sinks) {
++    lower = std::min(lower, IndexOf(instruction_to_idx_, sink));
++  }
++  for (const HloInstruction* source : sources) {
++    upper = std::max(upper, IndexOf(instruction_to_idx_, source));
++  }
++  // What reaches a source from `lower` on, and what a sink reaches up to
++  // `upper`, keep their own orders, the former ahead of the latter, in the
++  // indices they held between them; nothing else is out of order. Only a sink
++  // is at `lower` and only a source at `upper`, so the two meet only where the
++  // fusion made a cycle.
++  llvm::BitVector ahead_seen(1 + upper - lower);
++  llvm::BitVector behind_seen(1 + upper - lower);
++  std::vector<std::pair<const HloInstruction*, size_t>> ahead =
++      Between(instruction_to_idx_, sources, WalkDirection::kUp, lower, upper,
++              ahead_seen);
++  std::vector<std::pair<const HloInstruction*, size_t>> behind =
++      Between(instruction_to_idx_, sinks, WalkDirection::kDown, lower, upper,
++              behind_seen);
++  CHECK(!ahead_seen.anyCommon(behind_seen))
++      << "fusing into " << fusion->name() << " made a cycle";
++  std::vector<size_t> indices;
++  indices.reserve(ahead.size() + behind.size());
++  for (const auto& found : {&ahead, &behind}) {
++    for (const auto& [instruction, idx] : *found) {
++      indices.push_back(idx);
++    }
++  }
++  absl::c_sort(indices);
++  auto next = indices.begin();
++  for (const auto& found : {&ahead, &behind}) {
++    for (const auto& [instruction, idx] : *found) {
++      instruction_to_idx_.find(instruction)->second = *next++;
++    }
++  }
++}
++
+ }  // namespace xla
+diff --git a/xla/hlo/analysis/hlo_dfs_reachability.h b/xla/hlo/analysis/hlo_dfs_reachability.h
+index e1e38acf..9089c3c8 100644
+--- a/xla/hlo/analysis/hlo_dfs_reachability.h
++++ b/xla/hlo/analysis/hlo_dfs_reachability.h
+@@ -36,6 +36,11 @@ namespace xla {
+ // the defs-before-uses list is before the source node. As the reachability is
+ // tested for nodes that are close to each other, this optimization works well,
+ // and the time is dominated by the post-order sort.
++//
++// OnInstructionReplaced and OnFused keep the order defs-before-uses as a pass
++// fuses, so it need not be built again. A get-tuple-element a fusion added
++// after that is not in the map: a search reads through it, to its operand
++// going up and to its users going down.
+ class HloDfsReachability {
+  public:
+   // Returns true iff the instruction was present in the computation passed to
+@@ -54,10 +59,10 @@ class HloDfsReachability {
+   // IsConnected(a, candidate) is true. Walks the graph once up and once down
+   // from `a` instead of running one search per candidate.
+   //
+-  // The walk down follows users, so unlike IsReachable this needs IsPresent()
+-  // to hold for every instruction of the computation, not only for `a` and
+-  // `candidates`. Call it on a map that was built after the last change to the
+-  // computation.
++  // The walk down follows users, so unlike IsReachable this needs the map to
++  // hold every instruction of the computation but the get-tuple-elements read
++  // through, not only `a` and `candidates`: call it on a map built or updated
++  // (OnInstructionReplaced, OnFused) after the last change to the computation.
+   absl::flat_hash_set<const HloInstruction*> FindConnected(
+       const HloInstruction* a,
+       absl::Span<const HloInstruction* const> candidates) const;
+@@ -70,6 +75,21 @@ class HloDfsReachability {
+   // true.
+   void OnInstructionReplaced(const HloInstruction* previous,
+                              const HloInstruction* now);
++  // Updates the internal data structure after `fusion` took other instructions
++  // into a multi-output fusion (MergeFusionInstructionIntoMultiOutput,
++  // FuseInstructionIntoMultiOutput): `removed`, what the fusion took out of the
++  // computation, leaves the map, and where an operand `fusion` gained is
++  // ordered after it, or a user before it, the instructions between them are
++  // reordered so the order stays defs-before-uses.
++  //
++  // Requires IsPresent(fusion), and that `fusion` is still ordered after all of
++  // its operands or before all of its users, as after fusing a producer into a
++  // consumer or two siblings neither of which reaches the other. Visits only
++  // the instructions ordered between `fusion` and those out of order with it
++  // that one reaches the other through (Pearce and Kelly's dynamic topological
++  // order, ACM J. Exp. Algorithmics 11, 2006).
++  void OnFused(const HloInstruction* fusion,
++               absl::Span<const HloInstruction* const> removed);
+ 
+  private:
+   // LLVM dense map shows ~10-20% speedup compared to absl::flat_hash_map.
+diff --git a/xla/hlo/analysis/hlo_dfs_reachability_test.cc b/xla/hlo/analysis/hlo_dfs_reachability_test.cc
+index 578a7d08..668f4aca 100644
+--- a/xla/hlo/analysis/hlo_dfs_reachability_test.cc
++++ b/xla/hlo/analysis/hlo_dfs_reachability_test.cc
+@@ -265,6 +265,203 @@ INSTANTIATE_TEST_SUITE_P(
+     ROOT t = (f32[], f32[]) tuple(b1, x3)
+   })"));
+ 
++// Every pair of the instructions `updated` holds is reachable, and connected,
++// as a map built afresh says; the others are get-tuple-elements fusions added.
++void ExpectSameAsBuilt(const HloComputation* computation,
++                       const HloDfsReachability& updated) {
++  auto built = HloDfsReachability::Build(computation);
++  std::vector<const HloInstruction*> held;
++  for (const HloInstruction* instruction : computation->instructions()) {
++    if (updated.IsPresent(instruction)) {
++      held.push_back(instruction);
++    } else {
++      EXPECT_EQ(instruction->opcode(), HloOpcode::kGetTupleElement)
++          << instruction->name();
++    }
++  }
++  for (const HloInstruction* from : held) {
++    for (const HloInstruction* to : held) {
++      EXPECT_EQ(updated.IsReachable(from, to), built->IsReachable(from, to))
++          << from->name() << " to " << to->name();
++    }
++    EXPECT_EQ(updated.FindConnected(from, held),
++              built->FindConnected(from, held))
++        << from->name();
++  }
++}
++
++// Fuses `fused` into the fusion `into` as a multi-output fusion pass does, and
++// updates `reachability` for it.
++void FuseIntoMultiOutput(HloInstruction* into, HloInstruction* fused,
++                         HloDfsReachability& reachability) {
++  std::vector<const HloInstruction*> taken = {fused};
++  if (fused->IsMultiOutputFusion()) {
++    taken.insert(taken.end(), fused->users().begin(), fused->users().end());
++  }
++  if (fused->opcode() == HloOpcode::kFusion) {
++    into->MergeFusionInstructionIntoMultiOutput(fused);
++  } else {
++    into->FuseInstructionIntoMultiOutput(fused);
++    CHECK_OK(into->parent()->RemoveInstruction(fused));
++  }
++  reachability.OnFused(into, taken);
++}
++
++TEST_F(HloDfsReachabilityTest, OnFusedOrdersAnOperandASiblingBrought) {
++  // `b` brings `a` its operand `q`, which comes after `a`.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
++  HloModule m
++
++  fa {
++    x = f32[8] parameter(0)
++    ROOT r = f32[8] negate(x)
++  }
++
++  fb {
++    x = f32[8] parameter(0)
++    y = f32[8] parameter(1)
++    ROOT r = f32[8] add(x, y)
++  }
++
++  ENTRY main {
++    p0 = f32[8] parameter(0)
++    p1 = f32[8] parameter(1)
++    a = f32[8] fusion(p0), kind=kLoop, calls=fa
++    q = f32[8] negate(p1)
++    b = f32[8] fusion(p0, q), kind=kLoop, calls=fb
++    ROOT t = (f32[8], f32[8]) tuple(a, b)
++  })"));
++  HloComputation* computation = module->entry_computation();
++  auto reachability = HloDfsReachability::Build(computation);
++  HloInstruction* a = FindInstruction(module.get(), "a");
++  const HloInstruction* q = FindInstruction(module.get(), "q");
++  FuseIntoMultiOutput(a, FindInstruction(module.get(), "b"), *reachability);
++  EXPECT_TRUE(reachability->IsReachable(q, a));
++  ExpectSameAsBuilt(computation, *reachability);
++}
++
++TEST_F(HloDfsReachabilityTest, OnFusedOrdersAUserASiblingBrought) {
++  // `a` brings `b` its user `ua`, which comes before `b`.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
++  HloModule m
++
++  fa {
++    x = f32[8] parameter(0)
++    ROOT r = f32[8] negate(x)
++  }
++
++  fb {
++    x = f32[8] parameter(0)
++    y = f32[8] parameter(1)
++    ROOT r = f32[8] add(x, y)
++  }
++
++  ENTRY main {
++    p0 = f32[8] parameter(0)
++    p1 = f32[8] parameter(1)
++    a = f32[8] fusion(p0), kind=kLoop, calls=fa
++    ua = f32[8] exponential(a)
++    q = f32[8] negate(p1)
++    b = f32[8] fusion(p0, q), kind=kLoop, calls=fb
++    ROOT t = (f32[8], f32[8]) tuple(ua, b)
++  })"));
++  HloComputation* computation = module->entry_computation();
++  auto reachability = HloDfsReachability::Build(computation);
++  HloInstruction* b = FindInstruction(module.get(), "b");
++  const HloInstruction* ua = FindInstruction(module.get(), "ua");
++  FuseIntoMultiOutput(b, FindInstruction(module.get(), "a"), *reachability);
++  EXPECT_TRUE(reachability->IsReachable(b, ua));
++  ExpectSameAsBuilt(computation, *reachability);
++}
++
++TEST_F(HloDfsReachabilityTest, OnFusedOrdersTheOtherUsersOfAProducer) {
++  // `prod`'s other user `other` comes before its consumer `cons`, which takes
++  // it over.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
++  HloModule m
++
++  fp {
++    x = f32[8] parameter(0)
++    ROOT r = f32[8] exponential(x)
++  }
++
++  fc {
++    x = f32[8] parameter(0)
++    y = f32[8] parameter(1)
++    ROOT r = f32[8] multiply(x, y)
++  }
++
++  ENTRY main {
++    p0 = f32[8] parameter(0)
++    p1 = f32[8] parameter(1)
++    prod = f32[8] fusion(p0), kind=kLoop, calls=fp
++    other = f32[8] negate(prod)
++    q = f32[8] abs(p1)
++    cons = f32[8] fusion(prod, q), kind=kLoop, calls=fc
++    ROOT t = (f32[8], f32[8]) tuple(other, cons)
++  })"));
++  HloComputation* computation = module->entry_computation();
++  auto reachability = HloDfsReachability::Build(computation);
++  HloInstruction* cons = FindInstruction(module.get(), "cons");
++  const HloInstruction* other = FindInstruction(module.get(), "other");
++  FuseIntoMultiOutput(cons, FindInstruction(module.get(), "prod"),
++                      *reachability);
++  EXPECT_TRUE(reachability->IsReachable(cons, other));
++  ExpectSameAsBuilt(computation, *reachability);
++}
++
++TEST_F(HloDfsReachabilityTest, OnFusedReadsThroughTheTupleElementsOfFusions) {
++  // After `b` joins `a`, `d` reads `a` through a get-tuple-element the map does
++  // not hold; then `c` joins `a` too, and so do `prod` and its consumer chain.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
++  HloModule m
++
++  fa {
++    x = f32[8] parameter(0)
++    ROOT r = f32[8] negate(x)
++  }
++
++  fb {
++    x = f32[8] parameter(0)
++    y = f32[8] parameter(1)
++    ROOT r = f32[8] add(x, y)
++  }
++
++  fc {
++    x = f32[8] parameter(0)
++    ROOT r = f32[8] abs(x)
++  }
++
++  fd {
++    x = f32[8] parameter(0)
++    y = f32[8] parameter(1)
++    ROOT r = f32[8] multiply(x, y)
++  }
++
++  ENTRY main {
++    p0 = f32[8] parameter(0)
++    p1 = f32[8] parameter(1)
++    a = f32[8] fusion(p0), kind=kLoop, calls=fa
++    q = f32[8] negate(p1)
++    b = f32[8] fusion(p0, q), kind=kLoop, calls=fb
++    d = f32[8] sqrt(b)
++    c = f32[8] fusion(p0), kind=kLoop, calls=fc
++    e = f32[8] fusion(d, c), kind=kLoop, calls=fd
++    ROOT t = (f32[8], f32[8], f32[8]) tuple(a, e, d)
++  })"));
++  HloComputation* computation = module->entry_computation();
++  auto reachability = HloDfsReachability::Build(computation);
++  HloInstruction* a = FindInstruction(module.get(), "a");
++  HloInstruction* e = FindInstruction(module.get(), "e");
++  FuseIntoMultiOutput(a, FindInstruction(module.get(), "b"), *reachability);
++  ExpectSameAsBuilt(computation, *reachability);
++  FuseIntoMultiOutput(a, FindInstruction(module.get(), "c"), *reachability);
++  ExpectSameAsBuilt(computation, *reachability);
++  EXPECT_TRUE(reachability->IsReachable(a, e));
++  FuseIntoMultiOutput(e, FindInstruction(module.get(), "d"), *reachability);
++  ExpectSameAsBuilt(computation, *reachability);
++}
++
+ class HloDfsReachabilityBenchmark {
+  public:
+   HloDfsReachabilityBenchmark(int size, absl::string_view name) : name_(name) {

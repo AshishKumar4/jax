@@ -252,6 +252,11 @@ archive_override(
         # two all-to-alls in flight, where the host-driven loop ran (Dew row 16534). Delete when upstream captures
         # a ragged-all-to-all's loop with a run on such a node to show it.
         "//third_party:xla/command_buffer_ra2a_control_flow_on_host.patch",
+        # Multi-output fusion built its reachability map again after every fusion, a post-order of the whole
+        # computation and its holes, so a large unrolled program's pass ran past an hour (Dew row 16551). The map
+        # is kept in order as it fuses: only the instructions between a fusion and those it gained out of order
+        # are reordered. Delete when upstream's multi-output fusion stops rebuilding its map after each fusion.
+        "//third_party:xla/mof_reachability_kept_in_order.patch",
     ],
 )
 
