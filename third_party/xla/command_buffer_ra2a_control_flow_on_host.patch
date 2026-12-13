@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
-index a4a0b72e..5fd760b3 100644
+index a4a0b72e..864f18f1 100644
 --- a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
 +++ b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
-@@ -283,11 +283,43 @@ bool HasLoopDependentDynamicSliceFusionV2(const ThunkSequence& thunks) {
+@@ -283,11 +283,32 @@ bool HasLoopDependentDynamicSliceFusionV2(const ThunkSequence& thunks) {
    return has_loop_dependent_dsf;
  }
  
@@ -12,24 +12,13 @@ index a4a0b72e..5fd760b3 100644
 +// iterations on the device (a CUDA graph conditional node) around one hung
 +// every rank of an 8-GPU node where the same loop driven by the host ran. The
 +// commands in the bodies are still captured, each body a command buffer of its
-+// own. DynamicSliceFusionV2Thunk hides its embedded thunks from Thunk::Walk, so
-+// they are inspected explicitly.
++// own.
 +bool ContainsRaggedAllToAll(const ThunkSequence& thunks) {
-+  bool found = false;
-+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
-+    if (found) {
-+      break;
-+    }
-+    thunk->Walk([&](const Thunk* nested) {
-+      if (nested->kind() == Thunk::kRaggedAllToAll) {
-+        found = true;
-+      } else if (nested->kind() == Thunk::kDynamicSliceFusion) {
-+        found |= ContainsRaggedAllToAll(
-+            static_cast<const DynamicSliceFusionV2Thunk*>(nested)->thunks());
-+      }
++  return absl::c_any_of(thunks, [](const std::unique_ptr<Thunk>& thunk) {
++    return AnyNestedThunk(*thunk, [](const Thunk& nested) {
++      return nested.kind() == Thunk::kRaggedAllToAll;
 +    });
-+  }
-+  return found;
++  });
 +}
 +
  // Returns true if the WhileThunk is convertible to a command buffer operation.
@@ -46,7 +35,7 @@ index a4a0b72e..5fd760b3 100644
    if (HasLoopDependentDynamicSliceFusionV2(
            while_thunk.body_executor().thunks()) &&
        !(config.enable_loop_unroll && while_thunk.trip_count().has_value())) {
-@@ -307,6 +339,14 @@ bool IsConvertible(const WhileThunk& while_thunk,
+@@ -307,6 +328,14 @@ bool IsConvertible(const WhileThunk& while_thunk,
  // convertible.
  bool IsConvertible(const ConditionalThunk& conditional_thunk,
                     const CommandBufferConfig& config) {
@@ -61,6 +50,44 @@ index a4a0b72e..5fd760b3 100644
    return absl::c_all_of(
        conditional_thunk.branch_executors(), [&](const auto& branch) {
          return ThunkSequenceIsConvertible(branch.thunks(), config);
+@@ -613,32 +642,14 @@ size_t CheckAsyncRegion(absl::Span<const std::unique_ptr<Thunk>> thunks,
+ }
+ 
+ // Returns true if `thunk` or any thunk nested in it starts an async region on
+-// one of `streams`. DynamicSliceFusionV2Thunk hides its embedded thunks from
+-// Thunk::Walk, so they are inspected explicitly.
++// one of `streams`.
+ bool ContainsAsyncStartOnStreams(
+     const Thunk& thunk, const absl::flat_hash_set<ExecutionStreamId>& streams) {
+-  if (streams.empty()) {
+-    return false;
+-  }
+-  // A non-OK status stops the walk at the first match.
+-  absl::Status walk = thunk.Walk([&](const Thunk* nested) -> absl::Status {
+-    if (nested->kind() == Thunk::kAsyncStart) {
+-      if (streams.contains(static_cast<const AsyncStartThunk&>(*nested)
+-                               .execution_stream_id())) {
+-        return absl::CancelledError();
+-      }
+-    } else if (nested->kind() == Thunk::kDynamicSliceFusion) {
+-      const auto& fusion =
+-          static_cast<const DynamicSliceFusionV2Thunk&>(*nested);
+-      for (const std::unique_ptr<Thunk>& embedded : fusion.thunks()) {
+-        if (ContainsAsyncStartOnStreams(*embedded, streams)) {
+-          return absl::CancelledError();
+-        }
+-      }
+-    }
+-    return absl::OkStatus();
++  return !streams.empty() && AnyNestedThunk(thunk, [&](const Thunk& nested) {
++    return nested.kind() == Thunk::kAsyncStart &&
++           streams.contains(static_cast<const AsyncStartThunk&>(nested)
++                                .execution_stream_id());
+   });
+-  return !walk.ok();
+ }
+ 
+ // Returns the index one past the done that joins the start at
 diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
 index a755ba32..99a15ff3 100644
 --- a/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc

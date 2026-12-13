@@ -19,7 +19,7 @@ index d5857e1b..2a356ac6 100644
          "@com_google_absl//absl/base",
          "@com_google_absl//absl/container:flat_hash_map",
 diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
-index 341aa478..146818a9 100644
+index 341aa478..7a6d2400 100644
 --- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
 +++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
 @@ -43,6 +43,7 @@ limitations under the License.
@@ -30,7 +30,54 @@ index 341aa478..146818a9 100644
  #include "xla/backends/gpu/collectives/gpu_collectives.h"
  #include "xla/backends/gpu/collectives/gpu_communicator.h"
  #include "xla/backends/gpu/collectives/gxl_communicator.h"
-@@ -651,10 +652,11 @@ RecordRaggedAllToAllWithSymmetricMemory(
+@@ -170,6 +171,46 @@ absl::Status ZeroBarrierSignalBuffers(
+   return stream.BlockHostUntilDone();
+ }
+ 
++// The NCCL one-shot path's barrier signals, one slot per peer, which its window
++// registers, and past them in the same allocation its counter, which no peer
++// reads.
++se::DeviceAddressBase BarrierSignals(const RaggedAllToAllStreamState& state) {
++  return state.barrier_signal_buffer->address().GetByteSlice(
++      0, GetMultiGpuBarrierSignalBufferSize());
++}
++
++se::DeviceAddressBase BarrierCounter(const RaggedAllToAllStreamState& state) {
++  return state.barrier_signal_buffer->address().GetByteSlice(
++      GetMultiGpuBarrierSignalBufferSize(),
++      GetMultiGpuBarrierSignalValueSize());
++}
++
++// Zeroes the NCCL one-shot path's barrier signals and counter, so its barriers
++// start from one count on every rank, and returns the communicator its window
++// registers with.
++absl::StatusOr<GpuCommunicator*> PrepareBarrierWindow(
++    const Thunk::InitializeParams& params,
++    const RaggedAllToAllStreamState& state) {
++  ABSL_RETURN_IF_ERROR(ZeroBarrierSignalBuffers(
++      *params.stream, BarrierSignals(state), BarrierCounter(state)));
++  return params.collective_cliques->GetComm(state.clique_key, state.rank);
++}
++
++// Registers the NCCL one-shot path's barrier signals as symmetric memory of its
++// clique, a collective step of the clique, and ties the window to the clique.
++absl::Status RegisterBarrierWindow(const Thunk::InitializeParams& params,
++                                   RaggedAllToAllStreamState& state,
++                                   GpuCommunicator* comm) {
++  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<SymmetricMemory> window,
++                        comm->CreateSymmetricMemory(
++                            BarrierSignals(state),
++                            params.collective_params->nccl_window_symmetric));
++  ABSL_ASSIGN_OR_RETURN(
++      state.barrier_symmetric_memory,
++      params.collective_cliques->Tie(state.clique_key, std::move(window)));
++  return absl::OkStatus();
++}
++
+ absl::StatusOr<std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>>>
+ RendezvousRaggedAllToAllBuffers(
+     int device_ordinal, RankId rank, const GpuCliqueKey& clique_key,
+@@ -651,10 +692,11 @@ RecordRaggedAllToAllWithSymmetricMemory(
                                  device_buffers[1].destination_buffer));
    auto [output_sym_mem, output_sym_offset] = output_sym;
  
@@ -46,7 +93,7 @@ index 341aa478..146818a9 100644
  
    const RaggedAllToAllConfig& config = thunk.ragged_all_to_all_config();
    const int64_t num_ranks = clique_key.num_devices();
-@@ -703,9 +705,12 @@ RecordRaggedAllToAllWithSymmetricMemory(
+@@ -703,9 +745,12 @@ RecordRaggedAllToAllWithSymmetricMemory(
                 : absl::Span<const se::CommandBuffer::Command* const>{};
    };
  
@@ -57,12 +104,12 @@ index 341aa478..146818a9 100644
 +      const se::CommandBuffer::Command* pre_barrier,
 +      RecordMultiGpuBarrierWithNccl(
 +          command_buffer, state->barrier_kernel, num_ranks, state->rank,
-+          barrier_sym_mem.get(), state->barrier_signal_value->address(),
-+          pre_barrier_cmd, initial_deps));
++          barrier_sym_mem.get(), BarrierCounter(*state), pre_barrier_cmd,
++          initial_deps));
    ABSL_ASSIGN_OR_RETURN(
        const se::CommandBuffer::Command* kernel,
        RecordRaggedAllToAllWithSymmetricMemoryKernel(
-@@ -717,8 +722,10 @@ RecordRaggedAllToAllWithSymmetricMemory(
+@@ -717,8 +762,10 @@ RecordRaggedAllToAllWithSymmetricMemory(
            dep_if_create(kernel_cmd, pre_barrier)));
    ABSL_ASSIGN_OR_RETURN(
        const se::CommandBuffer::Command* post_barrier,
@@ -70,69 +117,293 @@ index 341aa478..146818a9 100644
 -                                      dep_if_create(post_barrier_cmd, kernel)));
 +      RecordMultiGpuBarrierWithNccl(
 +          command_buffer, state->barrier_kernel, num_ranks, state->rank,
-+          barrier_sym_mem.get(), state->barrier_signal_value->address(),
-+          post_barrier_cmd, dep_if_create(post_barrier_cmd, kernel)));
++          barrier_sym_mem.get(), BarrierCounter(*state), post_barrier_cmd,
++          dep_if_create(post_barrier_cmd, kernel)));
  
    if (std::holds_alternative<Command::RecordCreate>(record_action)) {
      cmd_state->recorded_nodes[post_barrier] =
-@@ -873,6 +880,17 @@ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
-               LoadRaggedAllToAllWithSymmetricMemoryKernel(
-                   executor, config_.config.operand_element_type[0],
-                   config_.num_row_elements));
-+          ABSL_ASSIGN_OR_RETURN(state->barrier_kernel,
-+                                LoadMultiGpuBarrierWithNcclKernel(executor));
-+          ABSL_ASSIGN_OR_RETURN(
-+              std::unique_ptr<se::MemoryAllocator> collective_allocator,
-+              executor->CreateMemoryAllocator(se::MemorySpace::kCollective));
-+          ABSL_ASSIGN_OR_RETURN(state->barrier_signal_buffer,
-+                                collective_allocator->Allocate(
-+                                    GetMultiGpuBarrierSignalBufferSize()));
-+          ABSL_ASSIGN_OR_RETURN(state->barrier_signal_value,
-+                                collective_allocator->Allocate(
-+                                    GetMultiGpuBarrierSignalValueSize()));
-         } else if (state->kernel_strategy ==
-                    RaggedAllToAllKernelStrategy::kPeerAccess) {
-           using MultiGpuBarrierKernel = se::gpu::MultiGpuBarrierKernel;
-@@ -912,6 +930,38 @@ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
+@@ -787,11 +834,6 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
+     const int core_count = params.executor->GetDeviceDescription().core_count();
+     clique_reqs.dev_comm = DeviceKernelLsaDevCommRequirements(core_count);
+   }
+-  if (use_multi_gpu_barrier_with_nccl_in_one_shot_kernel() &&
+-      clique_key.num_devices() > 1) {
+-    clique_reqs.barrier_reqs = CollectiveCliqueRequests::BarrierRequirements();
+-    clique_reqs.barrier_reqs->use_cross_device_barrier = true;
+-  }
+   if (config_.enable_gxl) {
+     clique_reqs.use_gxl = true;
+   }
+@@ -800,118 +842,174 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
+ 
+ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
+   se::StreamExecutor* executor = params.executor;
++  ABSL_ASSIGN_OR_RETURN(
++      GpuCliqueKey clique_key,
++      GetCollectiveGpuCliqueKey(*params.collective_params, config_.config));
++  const std::optional<RankId> rank =
++      clique_key.rank(params.collective_params->global_device_id);
++  TF_RET_CHECK(rank.has_value())
++      << "RaggedAllToAllThunk::Initialize: device "
++      << params.collective_params->global_device_id << " is not in the clique";
++
++  // The NCCL one-shot path registers a barrier window of its own with the
++  // clique, a collective step. Where the path may be taken (where the clique's
++  // LSA size is read), every rank commits its whole preparation first
++  // (`GpuCliqueRendezvous::Commit`), so no rank registers while a peer that
++  // failed to prepare never will; the outcome is the state's, kept for every
++  // later initialization. A clique spanning processes commits nothing: its
++  // other processes' ranks end at the collectives' termination timeout.
++  const bool commits = clique_key.is_local() && clique_key.num_devices() > 1 &&
++                       (use_multi_gpu_barrier_with_nccl_in_one_shot_kernel() ||
++                        config_.use_device_kernel);
++  // Whether this call built the state, its window registered with it.
++  bool registered = false;
+   ABSL_RETURN_IF_ERROR(per_device_states_.GetOrCreateAndInitialize(
+       executor->device_ordinal(),
+       [&](RaggedAllToAllStreamState* state) -> absl::Status {
+-        ABSL_ASSIGN_OR_RETURN(GpuCliqueKey clique_key,
+-                              GetCollectiveGpuCliqueKey(
+-                                  *params.collective_params, config_.config));
+-        const std::optional<RankId> rank =
+-            clique_key.rank(params.collective_params->global_device_id);
+-
+-        *state = RaggedAllToAllStreamState(executor->device_ordinal(),
+-                                           rank.value(), std::move(clique_key));
+-
+-        // Allocate buffers only if fallback to NCCL is allowed. The fallback
+-        // should not be enabled, unless explicitly requested by the user.
+-        if (config_.allow_fallback_to_nccl) {
+-          // Allocate temp buffers in the host memory to load the sizes and
+-          // offsets of ragged tensors from device memory.
+-          for (int64_t i = 0; i < kNumRaggedMetadataOperands; ++i) {
++        *state = RaggedAllToAllStreamState(executor->device_ordinal(), *rank,
++                                           clique_key);
++        GpuCommunicator* barrier_comm = nullptr;
++        absl::Status prepared = [&]() -> absl::Status {
++          // Allocate buffers only if fallback to NCCL is allowed. The fallback
++          // should not be enabled, unless explicitly requested by the user.
++          if (config_.allow_fallback_to_nccl) {
++            // Allocate temp buffers in the host memory to load the sizes and
++            // offsets of ragged tensors from device memory.
++            for (int64_t i = 0; i < kNumRaggedMetadataOperands; ++i) {
++              ABSL_ASSIGN_OR_RETURN(
++                  std::unique_ptr<se::MemoryAllocation> alloc,
++                  executor->HostMemoryAllocate(config_.num_total_updates *
++                                               sizeof(int64_t)));
++              state->host_buffer_allocs.push_back(std::move(alloc));
++            }
++
++            const uint64_t output_offsets_buffer_bytes =
++                static_cast<uint64_t>(config_.num_total_updates) *
++                sizeof(int64_t);
+             ABSL_ASSIGN_OR_RETURN(
+-                std::unique_ptr<se::MemoryAllocation> alloc,
+-                executor->HostMemoryAllocate(config_.num_total_updates *
+-                                             sizeof(int64_t)));
+-            state->host_buffer_allocs.push_back(std::move(alloc));
++                state->output_offsets_device_buffer,
++                params.buffer_allocations->memory_allocator()->Allocate(
++                    executor->device_ordinal(), output_offsets_buffer_bytes));
++
++            if (output_offsets_buffer_bytes > 0 &&
++                state->output_offsets_device_buffer.is_null()) {
++              return absl::InternalError(
++                  "Failed to allocate output offsets buffer.");
++            }
+           }
+ 
+-          const uint64_t output_offsets_buffer_bytes =
+-              static_cast<uint64_t>(config_.num_total_updates) *
+-              sizeof(int64_t);
+-          ABSL_ASSIGN_OR_RETURN(
+-              state->output_offsets_device_buffer,
+-              params.buffer_allocations->memory_allocator()->Allocate(
+-                  executor->device_ordinal(), output_offsets_buffer_bytes));
+-
+-          if (output_offsets_buffer_bytes > 0 &&
+-              state->output_offsets_device_buffer.is_null()) {
+-            return absl::InternalError(
+-                "Failed to allocate output offsets buffer.");
++          if ((use_multi_gpu_barrier_with_nccl_in_one_shot_kernel() &&
++               state->clique_key.num_devices() > 1) ||
++              config_.use_device_kernel) {
++            if (config_.fast_interconnect_slice_size_override.has_value()) {
++              state->lsa_size =
++                  config_.fast_interconnect_slice_size_override.value();
++            } else {
++              ABSL_ASSIGN_OR_RETURN(auto* comm,
++                                    params.collective_cliques->GetComm(
++                                        state->clique_key, state->rank));
++
++              state->lsa_size = comm->LsaSize();
++            }
+           }
+-        }
++          XLA_VLOG_DEVICE(3, state->device_ordinal)
++              << "lsa_size: "
++              << (state->lsa_size.has_value()
++                      ? absl::StrCat(state->lsa_size.value())
++                      : "null");
++
++          ABSL_ASSIGN_OR_RETURN(bool peer_access_enabled,
++                                params.collective_cliques->peer_access_enabled(
++                                    state->clique_key));
++          state->kernel_strategy = SelectKernelStrategy(
++              *state, params.local_device_count, peer_access_enabled);
++
++          if (state->kernel_strategy ==
++              RaggedAllToAllKernelStrategy::kSymmetricMemory) {
++            ABSL_ASSIGN_OR_RETURN(
++                state->sym_mem_kernel,
++                LoadRaggedAllToAllWithSymmetricMemoryKernel(
++                    executor, config_.config.operand_element_type[0],
++                    config_.num_row_elements));
++            ABSL_ASSIGN_OR_RETURN(state->barrier_kernel,
++                                  LoadMultiGpuBarrierWithNcclKernel(executor));
++            ABSL_ASSIGN_OR_RETURN(
++                std::unique_ptr<se::MemoryAllocator> collective_allocator,
++                executor->CreateMemoryAllocator(se::MemorySpace::kCollective));
++            // One allocation: each is rounded up to the allocator's
++            // granularity.
++            ABSL_ASSIGN_OR_RETURN(state->barrier_signal_buffer,
++                                  collective_allocator->Allocate(
++                                      GetMultiGpuBarrierSignalBufferSize() +
++                                      GetMultiGpuBarrierSignalValueSize()));
++            ABSL_ASSIGN_OR_RETURN(barrier_comm,
++                                  PrepareBarrierWindow(params, *state));
++          } else if (state->kernel_strategy ==
++                     RaggedAllToAllKernelStrategy::kPeerAccess) {
++            using MultiGpuBarrierKernel = se::gpu::MultiGpuBarrierKernel;
+ 
+-        if ((use_multi_gpu_barrier_with_nccl_in_one_shot_kernel() &&
+-             state->clique_key.num_devices() > 1) ||
+-            config_.use_device_kernel) {
+-          if (config_.fast_interconnect_slice_size_override.has_value()) {
+-            state->lsa_size =
+-                config_.fast_interconnect_slice_size_override.value();
+-          } else {
+-            ABSL_ASSIGN_OR_RETURN(auto* comm,
+-                                  params.collective_cliques->GetComm(
+-                                      state->clique_key, state->rank));
+-
+-            state->lsa_size = comm->LsaSize();
+-          }
+-        }
+-        XLA_VLOG_DEVICE(3, state->device_ordinal)
+-            << "lsa_size: "
+-            << (state->lsa_size.has_value()
+-                    ? absl::StrCat(state->lsa_size.value())
+-                    : "null");
++            ABSL_ASSIGN_OR_RETURN(
++                std::unique_ptr<se::MemoryAllocator> collective_allocator,
++                executor->CreateMemoryAllocator(se::MemorySpace::kCollective));
+ 
+-        ABSL_ASSIGN_OR_RETURN(
+-            bool peer_access_enabled,
+-            params.collective_cliques->peer_access_enabled(state->clique_key));
+-        state->kernel_strategy = SelectKernelStrategy(
+-            *state, params.local_device_count, peer_access_enabled);
++            // We allocate kMaxPeers to be safe and avoid bounds issues,
++            // aligning with the fixed-size kernel logic.
++            ABSL_ASSIGN_OR_RETURN(
++                state->barrier_signal_buffer,
++                collective_allocator->Allocate(BarrierSignalBufferBytes()));
++
++            // This value acts as the local step counter.
++            ABSL_ASSIGN_OR_RETURN(
++                state->barrier_signal_value,
++                collective_allocator->Allocate(sizeof(uint32_t)));
++
++            ABSL_ASSIGN_OR_RETURN(
++                state->output_buffer_ptr_storage,
++                collective_allocator->Allocate(
++                    MultiGpuBarrierKernel::kMaxPeers * sizeof(void*)));
++
++            ABSL_RETURN_IF_ERROR(ZeroBarrierSignalBuffers(
++                *params.stream, state->barrier_signal_buffer->address(),
++                state->barrier_signal_value->address()));
++
++            ABSL_ASSIGN_OR_RETURN(
++                std::vector<DeviceBufferPair> device_buffers,
++                ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
++                                       config_.config.operand_element_type));
++          }
+ 
++          return absl::OkStatus();
++        }();
++        ABSL_RETURN_IF_ERROR(commits
++                                 ? GpuCliqueRendezvous::Commit(
++                                       clique_key, *rank, std::move(prepared))
++                                 : prepared);
+         if (state->kernel_strategy ==
+             RaggedAllToAllKernelStrategy::kSymmetricMemory) {
+-          ABSL_ASSIGN_OR_RETURN(
+-              state->sym_mem_kernel,
+-              LoadRaggedAllToAllWithSymmetricMemoryKernel(
+-                  executor, config_.config.operand_element_type[0],
+-                  config_.num_row_elements));
+-        } else if (state->kernel_strategy ==
+-                   RaggedAllToAllKernelStrategy::kPeerAccess) {
+-          using MultiGpuBarrierKernel = se::gpu::MultiGpuBarrierKernel;
+-
+-          ABSL_ASSIGN_OR_RETURN(
+-              std::unique_ptr<se::MemoryAllocator> collective_allocator,
+-              executor->CreateMemoryAllocator(se::MemorySpace::kCollective));
+-
+-          // We allocate kMaxPeers to be safe and avoid bounds issues,
+-          // aligning with the fixed-size kernel logic.
+-          ABSL_ASSIGN_OR_RETURN(
+-              state->barrier_signal_buffer,
+-              collective_allocator->Allocate(BarrierSignalBufferBytes()));
+-
+-          // This value acts as the local step counter.
+-          ABSL_ASSIGN_OR_RETURN(
+-              state->barrier_signal_value,
+-              collective_allocator->Allocate(sizeof(uint32_t)));
+-
+-          ABSL_ASSIGN_OR_RETURN(
+-              state->output_buffer_ptr_storage,
+-              collective_allocator->Allocate(MultiGpuBarrierKernel::kMaxPeers *
+-                                             sizeof(void*)));
+-
+-          ABSL_RETURN_IF_ERROR(ZeroBarrierSignalBuffers(
+-              *params.stream, state->barrier_signal_buffer->address(),
+-              state->barrier_signal_value->address()));
+-
+-          ABSL_ASSIGN_OR_RETURN(
+-              std::vector<DeviceBufferPair> device_buffers,
+-              ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
+-                                     config_.config.operand_element_type));
++          ABSL_RETURN_IF_ERROR(
++              RegisterBarrierWindow(params, *state, barrier_comm));
++          registered = true;
+         }
+-
+         return absl::OkStatus();
+       }));
    RaggedAllToAllStreamState* state =
        per_device_states_.Find(executor->device_ordinal());
  
-+  // The NCCL one-shot path's own barrier window, registered (a collective step
-+  // of the clique) whenever its registration lapsed with the clique: at the
-+  // clique's first initialization, or a new communicator's. Every rank zeroes
-+  // its counter and signals first and commits that local work, so the
-+  // barriers start from one count on every rank.
++  // A window whose registration lapsed with its clique since (a new
++  // communicator's) is registered anew, from a zero count on every rank.
 +  if (state->kernel_strategy ==
 +          RaggedAllToAllKernelStrategy::kSymmetricMemory &&
-+      state->barrier_symmetric_memory.Lock() == nullptr) {
-+    absl::Status zeroed = ZeroBarrierSignalBuffers(
-+        *params.stream, state->barrier_signal_buffer->address(),
-+        state->barrier_signal_value->address());
++      !registered && state->barrier_symmetric_memory.Lock() == nullptr) {
 +    absl::StatusOr<GpuCommunicator*> comm =
-+        zeroed.ok()
-+            ? params.collective_cliques->GetComm(state->clique_key,
-+                                                 state->rank)
-+            : absl::StatusOr<GpuCommunicator*>(zeroed);
++        PrepareBarrierWindow(params, *state);
 +    if (state->clique_key.is_local()) {
 +      ABSL_RETURN_IF_ERROR(GpuCliqueRendezvous::Commit(
 +          state->clique_key, state->rank, comm.status()));
 +    }
 +    ABSL_RETURN_IF_ERROR(comm.status());
-+    ABSL_ASSIGN_OR_RETURN(
-+        std::unique_ptr<SymmetricMemory> barrier_symmetric_memory,
-+        (*comm)->CreateSymmetricMemory(
-+            state->barrier_signal_buffer->address(),
-+            params.collective_params->nccl_window_symmetric));
-+    ABSL_ASSIGN_OR_RETURN(
-+        state->barrier_symmetric_memory,
-+        params.collective_cliques->Tie(state->clique_key,
-+                                       std::move(barrier_symmetric_memory)));
++    ABSL_RETURN_IF_ERROR(RegisterBarrierWindow(params, *state, *comm));
 +  }
 +
    // If the symmetric memory handlers are not initialized, initialize it.
    // This can happen in two scenarios:
    //   1. This is the first time the thunk is initialized.
-@@ -1228,9 +1278,16 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
+@@ -1228,8 +1326,14 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
            FindOutputSymmetricMemory(params.collective_memory, clique_key,
                                      device_buffers[1].destination_buffer));
        auto [output_sym_mem, output_sym_offset] = output_sym;
@@ -143,50 +414,52 @@ index 341aa478..146818a9 100644
 +             "memory lapsed with its clique since Initialize";
        return RunOneShotRaggedAllToAllWithNccl(
 -          clique_key, stream, state->rank, gpu_comm, state->sym_mem_kernel,
--          output_sym_mem, output_sym_offset, config_.num_total_updates,
 +          clique_key, stream, state->rank, state->sym_mem_kernel,
-+          state->barrier_kernel, barrier_sym_mem.get(),
-+          state->barrier_signal_value->address(), output_sym_mem,
-+          output_sym_offset, config_.num_total_updates,
++          state->barrier_kernel, barrier_sym_mem.get(), BarrierCounter(*state),
+           output_sym_mem, output_sym_offset, config_.num_total_updates,
            config_.num_input_rows, config_.num_row_elements, device_buffers);
      }
-     case RaggedAllToAllKernelStrategy::kPeerAccess:
-@@ -1372,7 +1429,10 @@ struct CharFormatter {
+@@ -1372,10 +1476,12 @@ struct CharFormatter {
  // 3. Post-Kernel Barrier: Wait until all peers have finished writing.
  absl::Status RunOneShotRaggedAllToAllWithNccl(
      const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
 -    GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
+-    SymmetricMemory* output_sym_mem, size_t output_sym_offset,
+-    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
+-    absl::Span<DeviceBufferPair const> buffers) {
 +    RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
 +    se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& barrier_kernel,
 +    SymmetricMemory* barrier_sym_mem,
-+    se::DeviceAddressBase barrier_signal_value,
-     SymmetricMemory* output_sym_mem, size_t output_sym_offset,
-     int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
-     absl::Span<DeviceBufferPair const> buffers) {
-@@ -1403,7 +1463,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
++    se::DeviceAddressBase barrier_signal_value, SymmetricMemory* output_sym_mem,
++    size_t output_sym_offset, int64_t num_total_updates, int64_t num_input_rows,
++    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers) {
+   int device_ordinal = stream.parent()->device_ordinal();
+   const int64_t num_ranks = clique_key.num_devices();
+ 
+@@ -1403,7 +1509,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
    // are ready to receive data. This prevents the kernel from attempting to
    // write to a peer's memory before that peer has completed the rendezvous
    // setup.
 -  ABSL_RETURN_IF_ERROR(comm->LaunchMultiGpuBarrier(GpuCollectives::On(stream)));
-+  ABSL_RETURN_IF_ERROR(LaunchMultiGpuBarrierWithNccl(
-+      &stream, barrier_kernel, num_ranks, rank, barrier_sym_mem,
-+      barrier_signal_value));
++  ABSL_RETURN_IF_ERROR(
++      LaunchMultiGpuBarrierWithNccl(&stream, barrier_kernel, num_ranks, rank,
++                                    barrier_sym_mem, barrier_signal_value));
  
    // 2. Execution of RunRaggedAllToAllKernel
    const int64_t num_updates_per_replica = num_total_updates / num_ranks;
-@@ -1425,7 +1487,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
+@@ -1425,7 +1533,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
    // We wait for all peers to signal completion.
    // This guarantees that all P2P writes to our output buffer are complete and
    // safe to consume.
 -  ABSL_RETURN_IF_ERROR(comm->LaunchMultiGpuBarrier(GpuCollectives::On(stream)));
-+  ABSL_RETURN_IF_ERROR(LaunchMultiGpuBarrierWithNccl(
-+      &stream, barrier_kernel, num_ranks, rank, barrier_sym_mem,
-+      barrier_signal_value));
++  ABSL_RETURN_IF_ERROR(
++      LaunchMultiGpuBarrierWithNccl(&stream, barrier_kernel, num_ranks, rank,
++                                    barrier_sym_mem, barrier_signal_value));
  
    XLA_VLOG_DEVICE(3, device_ordinal)
        << "RaggedAllToAll (One-Shot NCCL) FINISHED. Rank: " << rank.value();
 diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h
-index a3d5e61c..86e9691e 100644
+index a3d5e61c..6d4a27ff 100644
 --- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h
 +++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h
 @@ -44,8 +44,10 @@ limitations under the License.
@@ -200,33 +473,185 @@ index a3d5e61c..86e9691e 100644
  #include "xla/xla.pb.h"
  #include "xla/xla_data.pb.h"
  
-@@ -156,6 +158,17 @@ struct RaggedAllToAllStreamState {
+@@ -139,11 +141,13 @@ struct RaggedAllToAllStreamState {
+   se::ScopedDeviceAddress<uint8_t> output_offsets_device_buffer;
+ 
+   // MultiGpuBarrier: Device memory buffer for signal values (one per peer).
+-  // Peers write specific slots in this array to signal this device.
++  // Peers write specific slots in this array to signal this device. The NCCL
++  // one-shot path's holds its counter past the signals.
+   std::unique_ptr<se::MemoryAllocation> barrier_signal_buffer;
+ 
+-  // MultiGpuBarrier: Device memory for the current local step counter.
+-  // This value is incremented locally by the kernel after every barrier.
++  // MultiGpuBarrier: Device memory for the current local step counter of the
++  // peer-access path. This value is incremented locally by the kernel after
++  // every barrier.
+   std::unique_ptr<se::MemoryAllocation> barrier_signal_value;
+ 
+   // Device memory buffer to store the output buffer pointers.
+@@ -156,6 +160,17 @@ struct RaggedAllToAllStreamState {
    // Pre-loaded symmetric-memory kernel for the NCCL one-shot path.
    RaggedAllToAllWithSymmetricMemoryKernelType sym_mem_kernel;
  
-+  // The NCCL one-shot path's barriers: this thunk's own, its signal buffer
++  // The NCCL one-shot path's barriers: this thunk's own, its signals
 +  // (`barrier_signal_buffer`) registered as symmetric memory of its clique and
-+  // its counter `barrier_signal_value`. The communicator's single barrier
-+  // counter would be advanced by every collective that barriers on it, and two
-+  // of them in flight at once on one rank (an async ragged-all-to-all's span
-+  // holding another's) leave that rank's counter behind its peers', whose next
-+  // barrier then waits for ever; a thunk runs its barriers in the same order on
-+  // every rank.
++  // its counter past them. The communicator's single barrier counter would be
++  // advanced by every collective that barriers on it, and two of them in
++  // flight at once on one rank (an async ragged-all-to-all's span holding
++  // another's) leave that rank's counter behind its peers', whose next barrier
++  // then waits for ever; a thunk runs its barriers in the same order on every
++  // rank.
 +  se::gpu::MultiGpuBarrierWithNcclKernel::KernelType barrier_kernel;
 +  tsl::TiedRef<SymmetricMemory> barrier_symmetric_memory;
 +
    RaggedAllToAllStreamState() = default;
    RaggedAllToAllStreamState(int device_ordinal, RankId rank,
                              GpuCliqueKey clique_key)
-@@ -352,7 +365,10 @@ absl::Status RunOneShotRaggedAllToAll(
+@@ -352,10 +367,12 @@ absl::Status RunOneShotRaggedAllToAll(
  // requiring Event-based coordination, enabling compatibility with CUDA Graphs.
  absl::Status RunOneShotRaggedAllToAllWithNccl(
      const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
 -    GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
+-    SymmetricMemory* output_sym_mem, size_t output_sym_offset,
+-    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
+-    absl::Span<DeviceBufferPair const> buffers);
 +    RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
 +    se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& barrier_kernel,
 +    SymmetricMemory* barrier_sym_mem,
-+    se::DeviceAddressBase barrier_signal_value,
-     SymmetricMemory* output_sym_mem, size_t output_sym_offset,
-     int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
-     absl::Span<DeviceBufferPair const> buffers);
++    se::DeviceAddressBase barrier_signal_value, SymmetricMemory* output_sym_mem,
++    size_t output_sym_offset, int64_t num_total_updates, int64_t num_input_rows,
++    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers);
+ 
+ }  // namespace gpu
+ }  // namespace xla
+diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc b/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc
+index a6b47414..8509c7c5 100644
+--- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc
++++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc
+@@ -82,7 +82,8 @@ static constexpr int64_t kNumRowElements = 1;
+ static constexpr int64_t kNumElements = kNumInputRows * kNumRowElements;
+ static constexpr int64_t kNumBuffers = 6;
+ 
+-static RaggedAllToAllConfig MakeConfig(bool use_symmetric_memory = false) {
++static RaggedAllToAllConfig MakeConfig(bool use_symmetric_memory = false,
++                                       bool allow_fallback_to_nccl = false) {
+   ReplicaGroup replica_group;
+   for (int i = 0; i < kNumDevices; ++i) {
+     replica_group.add_replica_ids(i);
+@@ -98,7 +99,7 @@ static RaggedAllToAllConfig MakeConfig(bool use_symmetric_memory = false) {
+   config.one_shot_kernel_enabled = true;
+   config.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel =
+       use_symmetric_memory;
+-  config.allow_fallback_to_nccl = false;
++  config.allow_fallback_to_nccl = allow_fallback_to_nccl;
+   return config;
+ }
+ 
+@@ -131,7 +132,7 @@ static std::vector<BufferAllocation> MakeThunkBufferAllocations() {
+ 
+ static RaggedAllToAllThunk MakeThunk(
+     const std::vector<BufferAllocation>& allocations,
+-    bool use_symmetric_memory = false) {
++    bool use_symmetric_memory = false, bool allow_fallback_to_nccl = false) {
+   std::vector<CollectiveThunk::Buffer> buffers;
+   buffers.reserve(kNumBuffers);
+   buffers.push_back(MakeBuffer(allocations[0], F32, kNumElements));
+@@ -139,11 +140,26 @@ static RaggedAllToAllThunk MakeThunk(
+   for (int i = 2; i < kNumBuffers; ++i) {
+     buffers.push_back(MakeBuffer(allocations[i], S64, kNumUpdates));
+   }
+-  return RaggedAllToAllThunk(Thunk::ThunkInfo(),
+-                             MakeConfig(use_symmetric_memory),
+-                             std::move(buffers), kNumDevices);
++  return RaggedAllToAllThunk(
++      Thunk::ThunkInfo(),
++      MakeConfig(use_symmetric_memory, allow_fallback_to_nccl),
++      std::move(buffers), kNumDevices);
+ }
+ 
++// An execution's allocator whose every allocation fails, as on a device out of
++// memory.
++class OutOfMemoryAllocator : public se::StreamExecutorAddressAllocator {
++ public:
++  using se::StreamExecutorAddressAllocator::Allocate;
++  using se::StreamExecutorAddressAllocator::StreamExecutorAddressAllocator;
++
++  absl::StatusOr<se::ScopedDeviceAddress<uint8_t>> Allocate(
++      int device_ordinal, uint64_t size, bool retry_on_failure,
++      int64_t memory_space) override {
++    return absl::ResourceExhaustedError("out of device memory");
++  }
++};
++
+ struct DeviceTestSlot : CollectiveThunkMultiGpuTestState {
+   ~DeviceTestSlot() { thunk_params.reset(); }
+ 
+@@ -240,13 +256,18 @@ static absl::Status VerifyOutput(se::Stream& stream,
+ 
+ static absl::Status SetupDeviceSlot(int device_ordinal, DeviceTestSlot& slot,
+                                     RaggedAllToAllThunk& thunk,
+-                                    const DeviceAssignment& device_assignment) {
++                                    const DeviceAssignment& device_assignment,
++                                    bool out_of_memory = false) {
+   std::vector<int64_t> buffer_sizes = DeviceBufferSizes();
+   slot.device_ordinal = device_ordinal;
+   slot.executor = GetGpuExecutor(device_ordinal);
+   ABSL_ASSIGN_OR_RETURN(slot.stream, slot.executor->CreateStream());
+-  slot.allocator =
+-      std::make_unique<se::StreamExecutorAddressAllocator>(slot.executor);
++  if (out_of_memory) {
++    slot.allocator = std::make_unique<OutOfMemoryAllocator>(slot.executor);
++  } else {
++    slot.allocator =
++        std::make_unique<se::StreamExecutorAddressAllocator>(slot.executor);
++  }
+ 
+   slot.create_buffers.clear();
+   slot.update_buffers.clear();
+@@ -465,6 +486,45 @@ TEST(RaggedAllToAllThunkMultiGpuTest, RecordCommandBufferUpdate) {
+   }));
+ }
+ 
++// A rank failing to prepare fails every rank of the clique, at once and for
++// every later initialization, instead of leaving its peers waiting for it to
++// register their barrier window.
++TEST(RaggedAllToAllThunkMultiGpuTest, ARankFailingToPrepareFailsEveryRank) {
++  if (!HasEnoughGpus(kNumDevices)) {
++    GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";
++  }
++  if (IsROCm(GetGpuExecutor(0))) {
++    GTEST_SKIP() << kNoCrossDeviceBarrierSkipReason;
++  }
++
++  DeviceAssignment device_assignment = MakeDeviceAssignment(kNumDevices);
++  std::vector<BufferAllocation> buffer_allocations =
++      MakeThunkBufferAllocations();
++  std::vector<DeviceTestSlot> slots(kNumDevices);
++  // The NCCL fallback's offsets come from the execution's allocator, out of
++  // memory on the second device.
++  RaggedAllToAllThunk thunk =
++      MakeThunk(buffer_allocations, /*use_symmetric_memory=*/true,
++                /*allow_fallback_to_nccl=*/true);
++  std::vector<absl::Status> first(kNumDevices);
++  std::vector<absl::Status> again(kNumDevices);
++
++  ASSERT_OK(RunOnDevices(
++      kNumDevices, "ragged_failed_prepare", [&](int d) -> absl::Status {
++        first[d] = SetupDeviceSlot(d, slots[d], thunk, device_assignment,
++                                   /*out_of_memory=*/d == 1);
++        if (slots[d].thunk_params != nullptr) {
++          again[d] =
++              thunk.Initialize(slots[d].thunk_params->InitializeParams());
++        }
++        return absl::OkStatus();
++      }));
++  EXPECT_EQ(first[0].code(), absl::StatusCode::kFailedPrecondition);
++  EXPECT_EQ(first[1].code(), absl::StatusCode::kResourceExhausted);
++  EXPECT_EQ(again[0], first[0]);
++  EXPECT_EQ(again[1], first[1]);
++}
++
+ TEST(RaggedAllToAllThunkMultiGpuTest, ExecuteOnStreamWithSymmetricMemory) {
+   if (!HasEnoughGpus(kNumDevices)) {
+     GTEST_SKIP() << "Test requires at least " << kNumDevices << " GPUs";

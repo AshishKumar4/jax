@@ -242,9 +242,10 @@ archive_override(
         # signal window and counter. Delete when upstream's barriers are per collective.
         "//third_party:xla/ragged_all_to_all_thunk_barrier.patch",
         # A captured while, conditional or dynamic slice fusion waits for the open async work of every stream an
-        # async start nested in it uses, as stream FIFO orders that start as a thunk; a captured scan ran a
-        # ragged-all-to-all beside the enclosing one still in flight (Dew row 16534). Delete when upstream's
-        # command buffer emitter orders nested async starts after their stream's open work.
+        # async start nested in it uses, and later work started on those streams waits for it, as stream FIFO
+        # orders those starts as thunks; a captured scan ran a ragged-all-to-all beside the enclosing one still in
+        # flight (Dew row 16534). Delete when upstream's command buffer emitter orders nested async starts with
+        # their streams' other work.
         "//third_party:xla/command_buffer_nested_async_order.patch",
         # A while or conditional around a ragged-all-to-all is decided by its thunk on the host, its bodies still
         # captured: a captured loop around the all-to-all's spin barriers hung every rank of an 8-GPU node with no
