@@ -1296,27 +1296,13 @@ def reshape_unit_axis_layout(layout, source_shape, target_shape):
   ).canonicalize()
 
 
-# The PTX ISA version of the first `ptxas` that keeps a WGMMA whose accumulator a
-# sign-bit `xor` reads (LLVM's expansion of `fneg` and `copysign` over a vector
-# of registers): ptxas 12.9 folds the `xor` through the accumulator's value
-# before the MMA, drops the MMA and stores -0.0. None while no `ptxas` is known
-# to keep it.
-SIGN_XOR_WGMMA_FIXED_ISA: int | None = None
-
-
 def _signs_as_float_instructions() -> bool:
   """Whether negation and copysign emit PTX's float instructions (`neg.f32`,
-  `copysign.f32`, as `abs` does) in place of LLVM's sign-bit `xor`: on a GPU
-  whose products are WGMMAs (Hopper's) whose `ptxas` predates
-  `SIGN_XOR_WGMMA_FIXED_ISA`, or none is known to be fixed."""
-  if utils.get_arch().major != 9:
-    return False
-  if SIGN_XOR_WGMMA_FIXED_ISA is None or mgpu_lib is None:
-    return True
-  return (
-      mgpu_lib._mosaic_gpu_ext._get_ptxas_isa_version()  # type: ignore
-      < SIGN_XOR_WGMMA_FIXED_ISA
-  )
+  `copysign.f32`, as `abs` does) in place of LLVM's sign-bit `xor` (its
+  expansion of `fneg` and `copysign` over a vector of registers): on a GPU whose
+  products are WGMMAs (Hopper's), whose `ptxas` (12.9) folds that `xor` through
+  a WGMMA accumulator's value before the MMA, drops the MMA and stores -0.0."""
+  return utils.get_arch().major == 9
 
 
 @jax.tree_util.register_pytree_node_class
