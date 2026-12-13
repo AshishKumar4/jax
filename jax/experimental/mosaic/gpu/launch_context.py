@@ -908,6 +908,26 @@ def _needs_tensor_edge(shape, tile, starts, itemsize, *, store):
   return edge
 
 
+def _trap_as_warp(failed: ir.Value) -> None:
+  """Traps where `failed` holds for an active lane of the warp, every active
+  lane alike.
+
+  A copy is issued by one thread, and a trap on that thread's predicate alone
+  is a branch one lane of the warp takes: ptxas keeps it apart from the code
+  around it, and around a wgmma it serializes every one (C7520). The vote of
+  the warp's active lanes is the same in each of them, so the trap is too; a
+  lane that issues nothing votes for no trap, whatever its pointers. Only the
+  active lanes vote, as a copy may be made where some lanes are not (a
+  single-thread region).
+  """
+  i32 = ir.IntegerType.get_signless(32)
+  active = utils.inline_ptx(
+      "activemask.b32 $0;", result_types=i32, has_side_effects=True,
+      convergent=True)
+  any_failed = nvvm.vote_sync(active, failed, "any")
+  utils.inline_ptx("trap;", predicate=any_failed)
+
+
 def _clipped_bulk(shape, tile, starts, itemsize, arrive, make_issue):
   """Issue the row-major intersection before TMA drops or combines coordinates.
 
@@ -2493,7 +2513,7 @@ class LaunchContext:
           bits = arith.ori(llvm.ptrtoint(i64, sm_ptr), llvm.ptrtoint(i64, gm_ptr))
           bits = arith.ori(bits, arith.extui(i64, size))
           invalid = arith.cmpi(arith.CmpIPredicate.ne, arith.andi(bits, c(15, i64)), c(0, i64))
-          utils.inline_ptx("trap;", predicate=arith.andi(active, invalid))
+          _trap_as_warp(arith.andi(active, invalid))
           active = arith.andi(active, arith.xori(invalid, c(1, ir.IntegerType.get_signless(1))))
         if load:
           assert barrier is not None
@@ -2535,7 +2555,7 @@ class LaunchContext:
         predicate = arith.andi(predicate, tensor_edge)
       # Tensor TMA needs a 128-byte SMEM base; linear bulk needs only 16.
       misaligned = arith.andi(llvm.ptrtoint(i64, smem_ptr), c(127, i64))
-      utils.inline_ptx("trap;", predicate=arith.andi(predicate, arith.cmpi(
+      _trap_as_warp(arith.andi(predicate, arith.cmpi(
           arith.CmpIPredicate.ne, misaligned, c(0, i64))))
 
     # Below are tiled TMA copies using a tensormap.
