@@ -277,6 +277,11 @@ archive_override(
         # sorted lowering overwrote an update it should have combined. Delete at the rebase onto an XLA holding
         # 08af77e2.
         "//third_party:xla/spmd_uneven_scatter_indices_unsorted.patch",
+        # Multi-phase fusion built a dense reachability map of each computation, its instructions squared in bits,
+        # and built it again after every fusion, so a large unrolled program's pass took tens of GB and its square in
+        # time per fusion (Dew row 16551). It keeps the multi-output fusion's map in order as stages fuse instead.
+        # Delete when upstream's multi-phase fusion stops building a dense map after each fusion.
+        "//third_party:xla/multi_phase_fusion_reachability_kept_in_order.patch",
     ],
 )
 

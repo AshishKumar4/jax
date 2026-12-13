@@ -1,0 +1,342 @@
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/BUILD b/xla/backends/gpu/hlo/transforms/fusion/BUILD
+index 636c1bb4..7eecea05 100644
+--- a/xla/backends/gpu/hlo/transforms/fusion/BUILD
++++ b/xla/backends/gpu/hlo/transforms/fusion/BUILD
+@@ -551,7 +551,7 @@ cc_library(
+         "//xla/backends/gpu/hlo/analysis:gpu_fusible",
+         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+         "//xla/codegen:ir_emission_utils",
+-        "//xla/hlo/analysis:hlo_reachability",
++        "//xla/hlo/analysis:hlo_dfs_reachability",
+         "//xla/hlo/ir:hlo",
+         "//xla/hlo/pass:hlo_pass",
+         "//xla/service/gpu:backend_configs_cc",
+@@ -560,6 +560,7 @@ cc_library(
+         "@com_google_absl//absl/algorithm:container",
+         "@com_google_absl//absl/container:flat_hash_map",
+         "@com_google_absl//absl/container:flat_hash_set",
++        "@com_google_absl//absl/log:check",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.cc b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.cc
+index b408069f..a79b5beb 100644
+--- a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.cc
++++ b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion.cc
+@@ -24,6 +24,7 @@ limitations under the License.
+ #include "absl/algorithm/container.h"
+ #include "absl/container/flat_hash_map.h"
+ #include "absl/container/flat_hash_set.h"
++#include "absl/log/check.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
+@@ -38,7 +39,7 @@ limitations under the License.
+ #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+ #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
+ #include "xla/codegen/ir_emission_utils.h"
+-#include "xla/hlo/analysis/hlo_reachability.h"
++#include "xla/hlo/analysis/hlo_dfs_reachability.h"
+ #include "xla/hlo/ir/hlo_casting_utils.h"
+ #include "xla/hlo/ir/hlo_computation.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
+@@ -169,7 +170,7 @@ bool IsEligibleStage(const HloInstruction* instr, FusionWrapper& fusion_wrapper,
+ bool TryAddStage(
+     HloInstruction* candidate,
+     const absl::flat_hash_map<int, HloInstruction*>& eligible_stages,
+-    const HloReachabilityMap& reachability, PhaseDag& dag) {
++    const HloDfsReachability& reachability, PhaseDag& dag) {
+   if (!eligible_stages.contains(candidate->unique_id()) ||
+       dag.stages.contains(candidate)) {
+     return false;
+@@ -262,7 +263,7 @@ bool TryAddStage(
+ PhaseDag BuildPhaseDag(
+     HloInstruction* seed,
+     const absl::flat_hash_map<int, HloInstruction*>& eligible_stages,
+-    const HloReachabilityMap& reachability) {
++    const HloDfsReachability& reachability) {
+   PhaseDag dag;
+   std::queue<HloInstruction*> worklist;
+   auto try_add_stage_and_enqueue = [&](HloInstruction* candidate) {
+@@ -297,10 +298,55 @@ PhaseDag BuildPhaseDag(
+   return dag;
+ }
+ 
++// `dag`'s stages, each after every stage it reads. A stage reaches another only
++// through stages (`TryAddStage` refuses a path through an outer operand), so
++// the stages' direct reads order them as reachability does.
++std::vector<HloInstruction*> TopologicalStages(const PhaseDag& dag) {
++  absl::flat_hash_map<const HloInstruction*, int64_t> unread;
++  absl::flat_hash_map<const HloInstruction*, std::vector<HloInstruction*>>
++      readers;
++  for (HloInstruction* stage : dag.stages) {
++    llvm::SetVector<HloInstruction*> producers;
++    for (HloInstruction* operand : stage->operands()) {
++      if (HloInstruction* producer = FindProducerStage(operand, dag.stages)) {
++        producers.insert(producer);
++      }
++    }
++    unread[stage] = static_cast<int64_t>(producers.size());
++    for (HloInstruction* producer : producers) {
++      readers[producer].push_back(stage);
++    }
++  }
++  std::vector<HloInstruction*> order;
++  order.reserve(dag.stages.size());
++  for (HloInstruction* stage : dag.stages) {
++    if (unread[stage] == 0) {
++      order.push_back(stage);
++    }
++  }
++  for (size_t i = 0; i < order.size(); ++i) {
++    for (HloInstruction* reader : readers[order[i]]) {
++      if (--unread[reader] == 0) {
++        order.push_back(reader);
++      }
++    }
++  }
++  CHECK_EQ(order.size(), dag.stages.size()) << "a phase dag holds a cycle";
++  return order;
++}
++
++// The fusion `CreateMultiPhaseFusion` made, and whether it added a tuple of the
++// fusion's outputs for a stage whose tuple an instruction other than a
++// get-tuple-element read.
++struct MultiPhaseFusionMade {
++  HloInstruction* fusion;
++  bool added_tuple;
++};
++
+ // Wraps `sorted_stages` (ordered topologically) into a `__phased_block_cluster`
+ // custom fusion, rewires external uses via `get-tuple-element`, and removes the
+ // original stage instructions.
+-absl::Status CreateMultiPhaseFusion(
++absl::StatusOr<MultiPhaseFusionMade> CreateMultiPhaseFusion(
+     HloModule* module, HloComputation* comp,
+     const std::vector<HloInstruction*>& sorted_stages, const PhaseDag& dag,
+     FusionWrapper& fusion_wrapper) {
+@@ -418,6 +464,7 @@ absl::Status CreateMultiPhaseFusion(
+   // Rewire external uses and remove fused stages in reverse topological order
+   // so each stage's internal consumers are already detached when checking
+   // `user_count()`.
++  bool added_tuple = false;
+   for (int64_t i = static_cast<int64_t>(sorted_stages.size()) - 1; i >= 0;
+        --i) {
+     HloInstruction* stage = sorted_stages[i];
+@@ -444,6 +491,7 @@ absl::Status CreateMultiPhaseFusion(
+         HloInstruction* new_tuple =
+             comp->AddInstruction(HloInstruction::CreateTuple(new_gtes));
+         ABSL_RETURN_IF_ERROR(stage->ReplaceAllUsesWith(new_tuple));
++        added_tuple = true;
+       }
+     } else if (stage->user_count() > 0 || comp->root_instruction() == stage) {
+       HloInstruction* gte =
+@@ -453,7 +501,7 @@ absl::Status CreateMultiPhaseFusion(
+     }
+     ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(stage));
+   }
+-  return absl::OkStatus();
++  return MultiPhaseFusionMade{outer_fusion, added_tuple};
+ }
+ 
+ }  // namespace
+@@ -477,8 +525,11 @@ absl::StatusOr<bool> MultiPhaseFusion::RunImpl(
+       continue;
+     }
+ 
+-    std::unique_ptr<HloReachabilityMap> reachability =
+-        HloReachabilityMap::Build(comp);
++    // Kept in order as stages fuse (`OnFused`), never built again per fusion:
++    // a dense map of a large unrolled computation took the square of its size
++    // in memory, and building it after every fusion its square in time.
++    std::unique_ptr<HloDfsReachability> reachability =
++        HloDfsReachability::Build(comp);
+ 
+     for (int seed_id : candidate_ids) {
+       auto seed_it = eligible_stages.find(seed_id);
+@@ -492,24 +543,29 @@ absl::StatusOr<bool> MultiPhaseFusion::RunImpl(
+         continue;
+       }
+       // Sort stages topologically to create a nested fusion.
+-      std::vector<HloInstruction*> sorted_stages(dag.stages.begin(),
+-                                                 dag.stages.end());
+-      absl::c_stable_sort(
+-          sorted_stages, [&](const HloInstruction* a, const HloInstruction* b) {
+-            return reachability->GetIndex(a) < reachability->GetIndex(b);
+-          });
++      std::vector<HloInstruction*> sorted_stages = TopologicalStages(dag);
+       for (HloInstruction* stage : sorted_stages) {
+         eligible_stages.erase(stage->unique_id());
+       }
+-      ABSL_RETURN_IF_ERROR(CreateMultiPhaseFusion(module, comp, sorted_stages,
+-                                                  dag, fusion_wrapper));
++      ABSL_ASSIGN_OR_RETURN(MultiPhaseFusionMade made,
++                            CreateMultiPhaseFusion(module, comp, sorted_stages,
++                                                   dag, fusion_wrapper));
+       changed = true;
+       if (eligible_stages.size() < 2) {
+         break;
+       }
+-      // TODO(tjoerg): Update `reachability` incrementally instead of rebuilding
+-      // it from scratch after every formed fusion.
+-      reachability = HloReachabilityMap::Build(comp);
++      if (made.added_tuple) {
++        // A tuple of the fusion's outputs, which the map does not hold.
++        reachability = HloDfsReachability::Build(comp);
++        continue;
++      }
++      // The fusion takes the place of its last stage, after every operand it
++      // has; its other stages leave the map, and the users it gained that are
++      // ordered before it are reordered after it.
++      reachability->OnInstructionReplaced(sorted_stages.back(), made.fusion);
++      const std::vector<const HloInstruction*> taken(sorted_stages.begin(),
++                                                     sorted_stages.end() - 1);
++      reachability->OnFused(made.fusion, taken);
+     }
+   }
+ 
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
+index 7d78e1a9..1c3e5998 100644
+--- a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
++++ b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
+@@ -663,6 +663,84 @@ ENTRY main {
+   EXPECT_EQ(second_fusion->operand(1)->operand(0), first_fusion);
+ }
+ 
++TEST_F(MultiPhaseFusionTest, SplitsEachRepeatOfAnUnrolledDiamond) {
++  // Three repeats of `SplitsDiamondDagIntoDependencyOrderedChains`' diamond, each
++  // fed by the last: a repeat's stages read a get-tuple-element of the fusion
++  // the repeat before made, and each splits into its two chains as the first
++  // does, with the reachability the pass keeps across its fusions.
++  constexpr absl::string_view kHlo = R"hlo(
++a_mof {
++  p0 = f32[256]{0} parameter(0)
++  ROOT t = (f32[256]{0}, f32[256]{0}) tuple(f32[256]{0} negate(p0), f32[256]{0} cosine(p0))
++}
++a_exp { ROOT exp = f32[256]{0} exponential(f32[256]{0} parameter(0)) }
++a_sin { ROOT sn = f32[256]{0} sine(f32[256]{0} parameter(0)) }
++a_add { ROOT add = f32[256]{0} add(f32[256]{0} parameter(0), f32[256]{0} parameter(1)) }
++b_mof {
++  p0 = f32[256]{0} parameter(0)
++  ROOT t = (f32[256]{0}, f32[256]{0}) tuple(f32[256]{0} negate(p0), f32[256]{0} cosine(p0))
++}
++b_exp { ROOT exp = f32[256]{0} exponential(f32[256]{0} parameter(0)) }
++b_sin { ROOT sn = f32[256]{0} sine(f32[256]{0} parameter(0)) }
++b_add { ROOT add = f32[256]{0} add(f32[256]{0} parameter(0), f32[256]{0} parameter(1)) }
++c_mof {
++  p0 = f32[256]{0} parameter(0)
++  ROOT t = (f32[256]{0}, f32[256]{0}) tuple(f32[256]{0} negate(p0), f32[256]{0} cosine(p0))
++}
++c_exp { ROOT exp = f32[256]{0} exponential(f32[256]{0} parameter(0)) }
++c_sin { ROOT sn = f32[256]{0} sine(f32[256]{0} parameter(0)) }
++c_add { ROOT add = f32[256]{0} add(f32[256]{0} parameter(0), f32[256]{0} parameter(1)) }
++
++ENTRY main {
++  p0 = f32[256]{0} parameter(0)
++  a0 = (f32[256]{0}, f32[256]{0}) fusion(p0), kind=kLoop, calls=a_mof
++  ag0 = f32[256]{0} get-tuple-element(a0), index=0
++  ag1 = f32[256]{0} get-tuple-element(a0), index=1
++  a1 = f32[256]{0} fusion(ag0), kind=kLoop, calls=a_exp
++  a2 = f32[256]{0} fusion(ag1), kind=kLoop, calls=a_sin
++  a3 = f32[256]{0} fusion(a1, a2), kind=kLoop, calls=a_add
++  b0 = (f32[256]{0}, f32[256]{0}) fusion(a3), kind=kLoop, calls=b_mof
++  bg0 = f32[256]{0} get-tuple-element(b0), index=0
++  bg1 = f32[256]{0} get-tuple-element(b0), index=1
++  b1 = f32[256]{0} fusion(bg0), kind=kLoop, calls=b_exp
++  b2 = f32[256]{0} fusion(bg1), kind=kLoop, calls=b_sin
++  b3 = f32[256]{0} fusion(b1, b2), kind=kLoop, calls=b_add
++  c0 = (f32[256]{0}, f32[256]{0}) fusion(b3), kind=kLoop, calls=c_mof
++  cg0 = f32[256]{0} get-tuple-element(c0), index=0
++  cg1 = f32[256]{0} get-tuple-element(c0), index=1
++  c1 = f32[256]{0} fusion(cg0), kind=kLoop, calls=c_exp
++  c2 = f32[256]{0} fusion(cg1), kind=kLoop, calls=c_sin
++  c3 = f32[256]{0} fusion(c1, c2), kind=kLoop, calls=c_add
++  ROOT out = (f32[256]{0}, f32[256]{0}, f32[256]{0}, f32[256]{0}) tuple(a1, b1, c1, c3)
++}
++)hlo";
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  MultiPhaseFusion pass(device_info_);
++  EXPECT_THAT(RunHloPass(&pass, module.get()), IsOkAndHolds(true));
++
++  std::vector<const HloInstruction*> fusions;
++  for (const HloInstruction* instr :
++       module->entry_computation()->MakeInstructionPostOrder()) {
++    if (IsPhasedBlockClusterFusion(instr)) {
++      fusions.push_back(instr);
++    }
++  }
++  ASSERT_EQ(fusions.size(), 6);
++  for (int repeat = 0; repeat < 3; ++repeat) {
++    const HloInstruction* first = fusions[2 * repeat];
++    const HloInstruction* second = fusions[2 * repeat + 1];
++    EXPECT_EQ(first->fused_expression_root()->operand_count(), 3);
++    EXPECT_EQ(second->fused_expression_root()->operand_count(), 2);
++    EXPECT_EQ(second->operand(0)->operand(0), first);
++    EXPECT_EQ(second->operand(1)->operand(0), first);
++    if (repeat > 0) {
++      EXPECT_EQ(first->operand(0)->operand(0), fusions[2 * repeat - 1]);
++    }
++  }
++}
++
+ TEST_F(MultiPhaseFusionTest, DoesNotSerializeIndependentProducersInJoinDag) {
+   constexpr absl::string_view kJoinHlo = R"hlo(
+ root_0 { ROOT neg = f32[256]{0} negate(f32[256]{0} parameter(0)) }
+diff --git a/xla/hlo/analysis/hlo_dfs_reachability.cc b/xla/hlo/analysis/hlo_dfs_reachability.cc
+index 52a1b91d..04f86bf0 100644
+--- a/xla/hlo/analysis/hlo_dfs_reachability.cc
++++ b/xla/hlo/analysis/hlo_dfs_reachability.cc
+@@ -104,6 +104,16 @@ bool HloDfsReachability::IsReachable(const HloInstruction* from,
+   if (from == to) {
+     return true;
+   }
++  // A get-tuple-element the map does not hold: what reaches it reaches its
++  // operand, and it reaches what one of its users reaches.
++  if (!IsPresent(from)) {
++    return absl::c_any_of(from->users(), [&](const HloInstruction* user) {
++      return IsReachable(user, to);
++    });
++  }
++  if (!IsPresent(to)) {
++    return IsReachable(from, ReadThrough(to));
++  }
+   if (to->operand_count() == 0 && to->control_predecessors().empty()) {
+     return false;
+   }
+diff --git a/xla/hlo/analysis/hlo_dfs_reachability.h b/xla/hlo/analysis/hlo_dfs_reachability.h
+index 0cbe150d..c719ece0 100644
+--- a/xla/hlo/analysis/hlo_dfs_reachability.h
++++ b/xla/hlo/analysis/hlo_dfs_reachability.h
+@@ -50,7 +50,8 @@ class HloDfsReachability {
+   bool IsPresent(const HloInstruction* instruction) const;
+   // Returns true iff there is a path (with edges being users and control
+   // successors) from 'from' to 'to'. (i.e. path from definitions to uses; from
+-  // producers to consumers)
++  // producers to consumers) Either may be a get-tuple-element the map does not
++  // hold, read through.
+   bool IsReachable(const HloInstruction* from, const HloInstruction* to) const;
+   // Returns true iff either `a` is reachable from `b` or `b` is reachable from
+   // `a`.
+diff --git a/xla/hlo/analysis/hlo_dfs_reachability_test.cc b/xla/hlo/analysis/hlo_dfs_reachability_test.cc
+index cc503aa3..c74900bb 100644
+--- a/xla/hlo/analysis/hlo_dfs_reachability_test.cc
++++ b/xla/hlo/analysis/hlo_dfs_reachability_test.cc
+@@ -279,11 +279,14 @@ void ExpectSameAsBuilt(const HloComputation* computation,
+           << instruction->name();
+     }
+   }
+-  for (const HloInstruction* from : held) {
+-    for (const HloInstruction* to : held) {
++  // Every instruction, a get-tuple-element the map does not hold read through.
++  for (const HloInstruction* from : computation->instructions()) {
++    for (const HloInstruction* to : computation->instructions()) {
+       EXPECT_EQ(updated.IsReachable(from, to), built->IsReachable(from, to))
+           << from->name() << " to " << to->name();
+     }
++  }
++  for (const HloInstruction* from : held) {
+     EXPECT_EQ(updated.FindConnected(from, held),
+               built->FindConnected(from, held))
+         << from->name();
