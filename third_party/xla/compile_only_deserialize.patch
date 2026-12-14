@@ -218,7 +218,7 @@ index 00000000..d55ea405
 +)
 diff --git a/xla/pjrt/extensions/executable_deserialize/executable_deserialize_extension.cc b/xla/pjrt/extensions/executable_deserialize/executable_deserialize_extension.cc
 new file mode 100644
-index 00000000..dc07ff71
+index 00000000..93954453
 --- /dev/null
 +++ b/xla/pjrt/extensions/executable_deserialize/executable_deserialize_extension.cc
 @@ -0,0 +1,84 @@
@@ -282,7 +282,7 @@ index 00000000..dc07ff71
 +    PJRT_ASSIGN_OR_RETURN(options, xla::CompileOptions::FromProto(proto));
 +  }
 +  PJRT_ASSIGN_OR_RETURN(
-+      std::unique_ptr<xla::PjRtExecutable> executable,
++      xla::PjRtExecutableRef executable,
 +      xla::PjRtDeserializeExecutable(
 +          *args->topology->topology,
 +          std::make_unique<riegeli::StringReader<>>(
@@ -420,7 +420,7 @@ index e632c794..ec3117f6 100644
  )
  
 diff --git a/xla/python/pjrt_ifrt/pjrt_compiler.cc b/xla/python/pjrt_ifrt/pjrt_compiler.cc
-index f372b32e..4094617b 100644
+index f372b32e..47a01461 100644
 --- a/xla/python/pjrt_ifrt/pjrt_compiler.cc
 +++ b/xla/python/pjrt_ifrt/pjrt_compiler.cc
 @@ -29,6 +29,7 @@ limitations under the License.
@@ -453,14 +453,14 @@ index f372b32e..4094617b 100644
 +          absl::bind_front(&PjRtCompiler::IsExecutableVersionCompatible, this),
 +          *xla_deserialize_options));
 +  ABSL_ASSIGN_OR_RETURN(
-+      std::unique_ptr<xla::PjRtExecutable> pjrt_executable,
++      xla::PjRtExecutableRef pjrt_executable,
 +      xla::PjRtDeserializeExecutable(
 +          *pjrt_topology->description(),
 +          std::make_unique<riegeli::CordReader<>>(
 +              &common_metadata_and_serialized_pjrt_executable.second),
 +          std::move(xla_deserialize_options->compile_options)));
 +  return PjRtExecutable::Create(
-+      std::shared_ptr<xla::PjRtExecutable>(std::move(pjrt_executable)),
++      std::move(pjrt_executable),
 +      std::move(common_metadata_and_serialized_pjrt_executable.first));
 +}
 +
