@@ -657,8 +657,8 @@ def mma(
     b_scale_addr = b_scale.address
     # B scales are padded when N is short, so it can't be derived from n_collective_group_elems.
     # Same for A scales when M is short.
-    a_scale_m_stride = a_scale.layout.cols_in_shape((a_scale.shape[0], 4), bitwidth=8)
-    b_scale_n_stride = b_scale.layout.cols_in_shape((b_scale.shape[0], 4), bitwidth=8)
+    a_scale_m_stride = a_scale.scale_k_tile_columns
+    b_scale_n_stride = b_scale.scale_k_tile_columns
   else:
     a_scale_addr = b_scale_addr = None
     a_scale_m_stride = b_scale_n_stride = None
@@ -1422,13 +1422,37 @@ class TMEMRef:
   shape: tuple[int, int]
   dtype: ir.Type
   layout: TMEMLayout
+  # The rows whose tiles this ref's tiles of columns are laid out among: a
+  # slice of whole tiles of rows of block scales wider than one tile of columns
+  # keeps its parent's, as a scales copy lays a ref's tiles out MN-minor (the
+  # tiles of rows of one tile of columns, then the next's). None for its own.
+  row_stride: int | None = None
 
   @property
   def packing(self) -> int:
     return self.layout.vector_length
 
+  @property
+  def rows_apart(self) -> int:
+    """The rows this ref's tiles of columns are laid out among."""
+    return self.shape[0] if self.row_stride is None else self.row_stride
+
+  @property
+  def scale_k_tile_columns(self) -> int:
+    """The TMEM columns between two tiles of columns of block scales: those
+    of one tile of columns over every row the ref's tiles are laid out among."""
+    return self.layout.cols_in_shape((self.rows_apart, 4), bitwidth=8)
+
   def __post_init__(self):
     self.layout.check_type(self.shape, utils.bitwidth(self.dtype))
+    if self.row_stride is not None and (
+        self.row_stride < self.shape[0]
+        or self.row_stride % self.layout.base_tile_shape[0]
+    ):
+      raise ValueError(
+          f"A TMEM ref of {self.shape[0]} rows cannot lay its tiles out among"
+          f" {self.row_stride} rows"
+      )
 
   @classmethod
   def from_alloc(
@@ -1465,22 +1489,28 @@ class TMEMRef:
     return cls(tmem_addr, shape, dtype, layout)
 
   def _row_tiles(self, base_idx, slice_shape) -> TMEMRef:
-    """Whole tiles of rows of block scales one tile of columns wide (a ring of
-    scales whose slot holds more than one tile of rows). Their tiles of rows lie
-    one after another along TMEM's columns whichever way they were written (a
-    native register store, or a copy of scales from SMEM), so a slice of them is
-    contiguous. Wider scales' tiles of rows interleave with their tiles of
-    columns (a scales copy lays them out MN-minor), and so do an accumulator
-    layout's under its non-native register stores; any other slice along rows
-    is not contiguous."""
+    """Whole tiles of rows of block scales (a ring of scales whose slot holds
+    more than one tile of rows). One tile of columns wide, their tiles of rows
+    lie one after another along TMEM's columns whichever way they were written
+    (a native register store, or a copy of scales from SMEM), so a slice of
+    them is contiguous. Wider, as a scales copy lays them out (MN-minor), each
+    tile of columns holds every tile of rows in turn: a slice begins at its
+    first tile of rows and keeps the rows its parent's tiles are laid out among
+    (`row_stride`), which a scales copy into it and an MMA reading it step its
+    tiles of columns by. An accumulator layout's tiles of rows interleave with
+    its tiles of columns under its non-native register stores, so it and any
+    other slice along rows are not contiguous."""
     i32 = ir.IntegerType.get_signless(32)
     tile_rows, tile_columns = self.layout.base_tile_shape
+    wide = self.shape[1] != tile_columns
     if (self.layout not in (scales_layout(), b_scales_m64_collective_layout())
-        or self.shape[1] != tile_columns or base_idx[1] != 0
-        or slice_shape[1] != self.shape[1] or slice_shape[0] % tile_rows):
+        or (wide and self.layout != scales_layout())
+        or base_idx[1] != 0 or slice_shape[1] != self.shape[1]
+        or slice_shape[0] % tile_rows):
       raise NotImplementedError(
           "TMEM can only be sliced along rows in whole tiles of rows of block"
-          " scales one tile of columns wide"
+          " scales, wider than one tile of columns only as a scales copy lays"
+          " them out"
       )
     row_idx = base_idx[0]
     if not isinstance(row_idx, ir.Value):
@@ -1504,6 +1534,7 @@ class TMEMRef:
         shape=slice_shape,
         layout=self.layout,
         dtype=self.dtype,
+        row_stride=self.rows_apart if wide else None,
     )
 
   def slice(self, *idxs) -> TMEMRef:
@@ -1534,6 +1565,21 @@ class TMEMRef:
       )
     if col_idx.type == ir.IndexType.get():
       col_idx = arith.index_cast(i32, col_idx)
+    if self.rows_apart != self.shape[0]:
+      # A tile of rows of wider block scales: its tiles of columns are a whole
+      # tile of columns over every row its parent's are laid out among apart.
+      tile_columns = self.layout.base_tile_shape[1]
+      offset = arith.muli(
+          arith.divui(col_idx, arith.constant(i32, tile_columns)),
+          arith.constant(i32, self.scale_k_tile_columns),
+      )
+      return TMEMRef(
+          address=arith.addi(self.address, offset),
+          shape=slice_shape,
+          layout=self.layout,
+          dtype=self.dtype,
+          row_stride=self.row_stride if slice_shape[1] != tile_columns else None,
+      )
 
     # The code below converts from a logical column index to a physical column
     # index.
@@ -1582,6 +1628,7 @@ class TMEMRef:
       is_signed: bool | None = None,
       reduce: LoadReduceOp | None = None,  # Reduction operator for the minor dimension.
   ) -> fa.FragmentedArray | tuple[fa.FragmentedArray, fa.FragmentedArray]:
+    self._check_contiguous("loaded")
     packing = self.packing
     bitwidth = utils.bitwidth(self.dtype)
     is_at_least_16b = bitwidth in {16, 32}
@@ -1718,7 +1765,15 @@ class TMEMRef:
     )
     return result, reduced_result
 
+  def _check_contiguous(self, done: str) -> None:
+    if self.rows_apart != self.shape[0]:
+      raise NotImplementedError(
+          f"A slice of block scales whose tiles of columns lie apart is {done}"
+          " only by a scales copy or an MMA; slice one tile of columns of it"
+      )
+
   def store(self, value: fa.FragmentedArray):
+    self._check_contiguous("stored")
     if not isinstance(value, fa.FragmentedArray):
       raise TypeError(f"TMEM stores expect a FragmentedArray, got: {value}")
     if value.shape != self.shape:
@@ -2222,10 +2277,13 @@ def async_copy_scales_smem_to_tmem(
         [mn_tile * mn_tile_stride_i32 + k_tile * k_tile_stride_i32],
         i32,
     )
-    # NOTE: The tiles are MN-minor in TMEM, but MN-major (logically) in SMEM.
+    # NOTE: The tiles are MN-minor in TMEM, but MN-major (logically) in SMEM:
+    # a tile of columns over every row the ref's tiles are laid out among.
     store_addr = arith.addi(
         tmem_ref.address,
-        arith.constant(i32, 4 * smem_shape[0] * k_tile + 4 * mn_tile),
+        arith.constant(
+            i32, tmem_ref.scale_k_tile_columns * k_tile + 4 * mn_tile
+        ),
     )
     # The "core matrix" here is the same as in MMA: 8x(16 bytes).
     desc = mma_utils.encode_descriptor(load_ptr, 0, 8 * 16, swizzle=None)

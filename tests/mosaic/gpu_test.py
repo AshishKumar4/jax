@@ -313,15 +313,74 @@ class TMEMRowTileSliceTest(parameterized.TestCase):
     # 256-row slot begins past the first slot's two tiles, 8 columns in.
     self.assertIn("arith.constant 8 : i32", str(module))
 
+  def _wide_ring_slices(self, body):
+    """`body(ring)` over a ring of three slots of block scales, each two tiles
+    of rows and two of columns (768 x 8), its addresses canonicalized: the
+    module's text and what `body` returns."""
+    with mlir.make_ir_context(), ir.Location.unknown():
+      module = ir.Module.create()
+      i32 = ir.IntegerType.get_signless(32)
+      with ir.InsertionPoint(module.body):
+        ring = func.FuncOp("ring", ir.FunctionType.get([i32], [i32]))
+        with ir.InsertionPoint(ring.add_entry_block()):
+          scales = tcgen05.TMEMRef(
+              ring.arguments[0], (768, 8), ir.Float8E8M0FNUType.get(),
+              tcgen05.scales_layout(),
+          )
+          returned, address = body(scales)
+          func.ReturnOp([address])
+      passmanager.PassManager.parse(
+          "builtin.module(canonicalize)").run(module.operation)
+      return str(module), returned
+
+  def test_a_slot_of_a_ring_of_wider_scales_keeps_the_rings_rows(self):
+    def body(ring):
+      second = ring.slice(slice(256, 512), slice(None))
+      return (second, ring.scale_k_tile_columns), second.address
+
+    text, (second, ring_columns) = self._wide_ring_slices(body)
+    self.assertEqual(second.shape, (256, 8))
+    # A scales copy lays a ref's tiles out MN-minor: a tile of columns holds
+    # every tile of rows of the ring (six, 4 columns each) before the next.
+    self.assertEqual(second.row_stride, 768)
+    self.assertEqual(second.scale_k_tile_columns, ring_columns)
+    self.assertEqual(ring_columns, 24)
+    # The second slot begins past the first slot's two tiles of rows.
+    self.assertIn("arith.constant 8 : i32", text)
+
+  def test_a_tile_of_a_slot_of_wider_scales_is_one_tile_of_columns_over(self):
+    def body(ring):
+      slot = ring.slice(slice(256, 512), slice(None))
+      tile = slot.slice(slice(128, 256), slice(None)).slice(
+          slice(None), slice(4, 8))
+      return tile, tile.address
+
+    text, tile = self._wide_ring_slices(body)
+    self.assertEqual(tile.shape, (128, 4))
+    # One tile of columns is contiguous again.
+    self.assertIsNone(tile.row_stride)
+    # The slot's 8 columns, its second tile of rows' 4, and one tile of columns
+    # over the ring's six tiles of rows: 24.
+    self.assertIn("arith.constant 36 : i32", text)
+
+  def test_a_slot_of_wider_scales_is_neither_loaded_nor_stored(self):
+    def body(ring):
+      slot = ring.slice(slice(256, 512), slice(None))
+      with self.assertRaisesRegex(NotImplementedError, "scales copy or an MMA"):
+        slot.load()
+      return None, slot.address
+
+    self._wide_ring_slices(body)
+
   @parameterized.named_parameters(
-      # Its tiles of rows interleave with its tiles of columns as a scales copy
-      # lays them out.
-      ("scales_two_tiles_wide", (256, 8), ir.Float8E5M2Type.get,
-       tcgen05.scales_layout()),
       # A non-native register store interleaves its tiles of rows by chunks of
       # columns.
       ("half_lane_accumulator", (128, 32), ir.F16Type.get,
        tcgen05.tmem_half_lane_layout(columns=32, packing=2)),
+      # Its tiles of rows lie across TMEM's quarters as no copy lays wider
+      # scales out.
+      ("m64_collective_scales_two_tiles_wide", (512, 8), ir.Float8E5M2Type.get,
+       tcgen05.b_scales_m64_collective_layout()),
   )
   def test_a_ref_whose_row_tiles_interleave_is_not_sliced_along_rows(
       self, shape, dtype, layout
@@ -2665,6 +2724,84 @@ class TCGen05Test(TestCase, jtu.CudaArchSpecificTest):
     atol = 2e-2 if out_jax_dtype == jnp.float16 else 2e-5
     rtol = 8e-4 if out_jax_dtype == jnp.float16 else 1e-7
     np.testing.assert_allclose(z, ref, atol=atol, rtol=rtol)
+
+  def test_tmem_copy_scales_into_slots_of_a_ring_of_wider_scales(self):
+    # A ring of three slots of block scales, each two tiles of rows and two of
+    # columns (a 256-row product's scales over two K steps): each slot sliced
+    # by a row index the lowering cannot see, its scales copied in from SMEM,
+    # then each of its tiles read alone through slices of the ring. Each tile
+    # is also copied alone into a ref of one tile of rows, contiguous: both
+    # read alike only where the slot's copy and its slices agree on where a
+    # tile lies.
+    dtype = jnp.float8_e8m0fnu
+    layout = tcgen05.scales_layout()
+    tile_rows, tile_columns = layout.base_tile_shape
+    slots, mn_tiles, k_tiles = 3, 2, 2
+    slot_rows = mn_tiles * tile_rows
+    tiles = slots * mn_tiles * k_tiles
+    reg_layout = layout.as_tiled_layout()
+    index = ir.IndexType.get()
+
+    def kernel(ctx, src_slots, src_tiles, out, scratch):
+      (smem_slots, smem_tiles, barriers, tc_barrier, ring, alone) = scratch
+      ctx.async_copy(src_ref=src_slots, dst_ref=smem_slots, barrier=barriers[0])
+      ctx.async_copy(src_ref=src_tiles, dst_ref=smem_tiles, barrier=barriers[1])
+      barriers[0].wait()
+      barriers[1].wait()
+
+      def slot_of(slot):
+        # The block index is 0, unknown to the lowering.
+        slot_idx = arith.addi(gpu.block_id(gpu.Dimension.x), c(slot, index))
+        return ring.slice(
+            ds(arith.muli(slot_idx, c(slot_rows, index)), slot_rows),
+            slice(None),
+        )
+
+      with mgpu.single_thread():
+        for slot in range(slots):
+          tcgen05.async_copy_scales_smem_to_tmem(
+              memref_slice(smem_slots, slot), slot_of(slot)
+          )
+        for t in range(tiles):
+          tcgen05.async_copy_scales_smem_to_tmem(
+              memref_slice(smem_tiles, t),
+              alone.slice(slice(None), ds(t * tile_columns, tile_columns)),
+          )
+        tcgen05.commit_arrive(tc_barrier)
+      tc_barrier.wait(orders_tensor_core=True)
+      for t, (slot, mn, k) in enumerate(np.ndindex(slots, mn_tiles, k_tiles)):
+        sliced = slot_of(slot).slice(
+            ds(mn * tile_rows, tile_rows), slice(None)
+        ).slice(slice(None), ds(k * tile_columns, tile_columns))
+        copied = alone.slice(slice(None), ds(t * tile_columns, tile_columns))
+        for which, ref in enumerate((sliced, copied)):
+          ref.load(reg_layout).store_untiled(
+              memref_slice(out, (which, t)), optimized=False
+          )
+
+    # Scales in the SMEM layout of `async_copy_scales_smem_to_tmem`: (MN // 128,
+    # K // 4, 32, 16) a slot; 255 is e8m0's NaN.
+    values = np.arange(slots * mn_tiles * k_tiles * 32 * 16) % 251
+    x_slots = jax.lax.bitcast_convert_type(
+        values.astype(np.uint8).reshape(slots, mn_tiles, k_tiles, 32, 16), dtype
+    )
+    x_tiles = x_slots.reshape(tiles, 1, 1, 32, 16)
+    out_shape = jax.ShapeDtypeStruct((2, tiles, tile_rows, tile_columns), dtype)
+    scratch_shape = [
+        x_slots,
+        x_tiles,
+        mgpu.Barrier(1, num_barriers=2),
+        mgpu.Barrier(1, orders_tensor_core=True),
+        mgpu.TMEM((slots * slot_rows, k_tiles * tile_columns), dtype,
+                  layout=layout),
+        mgpu.TMEM((tile_rows, tiles * tile_columns), dtype, layout=layout),
+    ]
+    y = mgpu.as_gpu_kernel(
+        kernel, (1, 1, 1), (128, 1, 1), (x_slots, x_tiles), out_shape,
+        scratch_shape,
+    )(x_slots, x_tiles)
+    y = np.asarray(jax.lax.bitcast_convert_type(y, jnp.uint8))
+    np.testing.assert_array_equal(y[0], y[1])
 
   def test_tmem_copy_scales(self):
     dtype = jnp.float8_e8m0fnu
