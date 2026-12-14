@@ -43,6 +43,7 @@ from jax._src.lib.mlir.dialects import scf
 from jax._src.lib.mlir.dialects import vector
 import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import core
+from jax.experimental.mosaic.gpu import dialect_lowering
 from jax.experimental.mosaic.gpu import dialect as mgpu_dialect
 from jax.experimental.mosaic.gpu import fragmented_array as fa
 from jax.experimental.mosaic.gpu import launch_context
@@ -362,6 +363,62 @@ class TMEMRowTileSliceTest(parameterized.TestCase):
     # The slot's 8 columns, its second tile of rows' 4, and one tile of columns
     # over the ring's six tiles of rows: 24.
     self.assertIn("arith.constant 36 : i32", text)
+
+  def test_a_slot_of_wider_scales_keeps_its_row_stride_through_the_dialect(
+      self,
+  ):
+    # Warpgroup lowering slices a TMEM ref as a memref.subview whose source
+    # and result are casts of the ref (`dialect_lowering._tmem_ref_to_ir`):
+    # the slot's row stride must reach every op lowered after the subview.
+    with mlir.make_ir_context() as context, ir.Location.unknown():
+      mgpu_dialect.register_dialect(context)
+      module = ir.Module.create()
+      i32 = ir.IntegerType.get_signless(32)
+      dtype = ir.Float8E8M0FNUType.get()
+      layout = tcgen05.scales_layout()
+      with ir.InsertionPoint(module.body):
+        f = func.FuncOp("ring", ir.FunctionType.get([i32], [i32]))
+        with ir.InsertionPoint(f.add_entry_block()):
+          ring = tcgen05.TMEMRef(f.arguments[0], (768, 8), dtype, layout)
+          ring_ty = ir.MemRefType.get((768, 8), dtype,
+                                      memory_space=mgpu.utils.tmem())
+          ring_value = dialect_lowering._tmem_ref_to_ir(ring, ring_ty)
+          subview = mgpu.utils.memref_slice(ring_value, ds(256, 256)).owner
+          layout_attr = layouts.to_layout_attr(layout)
+          subview.attributes["in_tmem_layouts"] = ir.ArrayAttr.get(
+              [layout_attr])
+          subview.attributes["out_tmem_layouts"] = ir.ArrayAttr.get(
+              [layout_attr])
+          [slot_value] = dialect_lowering._memref_subview_op_lowering_rule(
+              None, subview)
+          slot = dialect_lowering._tmem_ref_from_ir(slot_value, layout_attr)
+          func.ReturnOp([slot.address])
+      passmanager.PassManager.parse(
+          "builtin.module(canonicalize)").run(module.operation)
+    self.assertEqual(slot.shape, (256, 8))
+    self.assertEqual(slot.row_stride, 768)
+    self.assertEqual(slot.scale_k_tile_columns, 24)
+    self.assertIn("arith.constant 8 : i32", str(module))
+
+  def test_a_slot_of_wider_scales_takes_no_wide_k_steps(self):
+    # A 4-bit MMA's K=96 or 128 steps read a tile of scale columns past their
+    # first as though it lay right after it: on a slot of a ring of scales,
+    # whose tiles of columns lie apart, they would read the next slot's.
+    def body(ring):
+      scales_n128 = ring.slice(slice(0, 256), slice(None)).slice(
+          slice(0, 128), slice(None))
+      contiguous = tcgen05.TMEMRef(ring.address, (128, 8), ring.dtype,
+                                   ring.layout)
+      return (
+          tcgen05._scales_take_wide_k_steps(contiguous, contiguous, 128),
+          tcgen05._scales_take_wide_k_steps(contiguous, scales_n128, 128),
+          tcgen05._scales_take_wide_k_steps(scales_n128, contiguous, 128),
+      ), ring.address
+
+    _, (contiguous, strided_b, strided_a) = self._wide_ring_slices(body)
+    self.assertTrue(contiguous)
+    self.assertFalse(strided_b)
+    self.assertFalse(strided_a)
 
   def test_a_slot_of_wider_scales_is_neither_loaded_nor_stored(self):
     def body(ring):

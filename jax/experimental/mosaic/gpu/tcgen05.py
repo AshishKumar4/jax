@@ -672,11 +672,7 @@ def mma(
       and not is_sparse
       # The K decomposition in `_do_mma` assumes 128B swizzle atoms.
       and a_swizzle == b_swizzle == 128
-      and b_scale.layout == scales_layout()
-      # Because of how `scales_layout()` lays out scales in TMEM, larger steps
-      # only work if B scales are padded along N to exactly 128 rows (for an
-      # instruction N of at most 128) or 256 rows (otherwise).
-      and b_scale.shape[0] == (256 if n_collective_group_elems > 128 else 128)
+      and _scales_take_wide_k_steps(a_scale, b_scale, n_collective_group_elems)
   ):
     if arch in (utils.Arch(10, 3), utils.RUBIN):
       supported_instr_ks.add(96)
@@ -734,6 +730,26 @@ def mma(
         supported_instr_ks=supported_instr_ks,
         predicate=predicate,
     )
+
+
+def _scales_take_wide_k_steps(
+    a_scale: TMEMRef, b_scale: TMEMRef, instr_n: int
+) -> bool:
+  """Whether block scales let a 4-bit MMA step K past 64 (K=96 or 128).
+
+  Because of how `scales_layout()` lays out scales in TMEM, larger steps only
+  work if B scales are padded along N to exactly 128 rows (for an instruction N
+  of at most 128) or 256 rows (otherwise). A larger step reads past its first
+  tile of scale columns as though the next lay right after it, so neither
+  operand's scales may be a slice whose tiles of columns lie apart
+  (`TMEMRef.row_stride`).
+  """
+  return (
+      b_scale.layout == scales_layout()
+      and b_scale.shape[0] == (256 if instr_n > 128 else 128)
+      and a_scale.rows_apart == a_scale.shape[0]
+      and b_scale.rows_apart == b_scale.shape[0]
+  )
 
 
 def _do_mma(

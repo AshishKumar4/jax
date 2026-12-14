@@ -2635,6 +2635,12 @@ def _tmem_dealloc_op_lowering_rule(
   return []
 
 
+# The rows a TMEM ref's tiles of columns are laid out among, where they are not
+# its own (`tcgen05.TMEMRef.row_stride`: a slice of wider block scales), stated
+# on its cast so that every op lowered after the one that sliced it reads it.
+_ROW_STRIDE_ATTR = "row_stride"
+
+
 def _tmem_ref_from_ir(
     ref: ir.Value, expected_layout: ir.Attribute
 ) -> tcgen05.TMEMRef:
@@ -2668,13 +2674,24 @@ def _tmem_ref_from_ir(
   tmem_layout = tcgen05.TMEMLayout(
       layout.tiling, layout.warp_dims, layout.lane_dims, layout.vector_dim
   )
-  return tcgen05.TMEMRef(tmem_addr, shape, el_ty, tmem_layout)
+  row_stride = None
+  if _ROW_STRIDE_ATTR in conversion_cast.attributes:
+    row_stride = ir.IntegerAttr(
+        conversion_cast.attributes[_ROW_STRIDE_ATTR]
+    ).value
+  return tcgen05.TMEMRef(
+      tmem_addr, shape, el_ty, tmem_layout, row_stride=row_stride
+  )
 
 
 def _tmem_ref_to_ir(ref: tcgen05.TMEMRef, ty: ir.MemRefType) -> ir.Value:
   """Returns an IR value from a TMEMRef."""
   conversion_cast = builtin.UnrealizedConversionCastOp([ty], [ref.address])
   conversion_cast.attributes["layout"] = layouts_lib.to_layout_attr(ref.layout)
+  if ref.row_stride is not None:
+    conversion_cast.attributes[_ROW_STRIDE_ATTR] = ir.IntegerAttr.get(
+        ir.IntegerType.get_signless(64), ref.row_stride
+    )
   return conversion_cast.result
 
 
