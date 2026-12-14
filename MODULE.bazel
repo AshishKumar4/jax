@@ -299,6 +299,11 @@ archive_override(
         # copied to each by a D2D memcpy reading it back, about 450-1,300 a step on an 8-way looped step with
         # drawn passes (Dew row 16817). Delete when upstream's CopyFusion takes fills outside the entry.
         "//third_party:xla/gpu_copy_fusion_fills_everywhere.patch",
+        # WhileLoopAllReduceCodeMotion moves an all-reduce out of a loop through a negation (of a sum) and a padding with
+        # zeros, and to each of its stores in the loop's outputs: a scanned layer's stacked gradients reach their store
+        # through a transpose and a broadcast, some of its parameters' gradients through a negation or a padding, and
+        # the pass refused each (Dew row 16816). Delete when upstream's pass takes them.
+        "//third_party:xla/while_loop_all_reduce_code_motion_commuting_ops.patch",
     ],
 )
 
