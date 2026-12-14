@@ -242,6 +242,16 @@ jax_py_test(
     ] + py_deps("absl/testing"),
 )
 
+jax_py_test(
+    name = "libtpu_version_test",
+    srcs = ["libtpu_version_test.py"],
+    deps = [
+        "//jax",
+        "//jax/_src:test_util",
+        "//jax/_src:tpu_custom_call",
+    ] + py_deps("absl/testing"),
+)
+
 jax_multiplatform_test(
     name = "core_test",
     srcs = ["core_test.py"],

@@ -138,6 +138,24 @@ def _parse_version(v: str) -> tuple[int, ...]:
   return tuple(int(x) for x in m.group(1).split('.'))
 
 
+def is_installed_libtpu_at_least(version_str: str) -> bool:
+  """Returns True if the installed libtpu package is at least `version_str`.
+
+  The package's version is read whether or not this is a Cloud TPU VM: a
+  compile-only TPU (jax.experimental.topologies) compiles with the installed
+  libtpu on any host, where `is_libtpu_at_least` assumes a recent one off a
+  Cloud TPU VM. Returns True where no libtpu package is installed, or where
+  TPU_LIBRARY_PATH names another library, whose version cannot be read.
+  """
+  libtpu = maybe_import_libtpu()
+  if libtpu is None:
+    return True
+  tpu_library_path = get_tpu_library_path()
+  if tpu_library_path and tpu_library_path != libtpu.get_library_path():
+    return True
+  return _parse_version(libtpu.__version__) >= _parse_version(version_str)
+
+
 def is_libtpu_at_least(version_str: str) -> bool:
   """Returns True if not running on Cloud TPU.
 
