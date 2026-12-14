@@ -294,6 +294,11 @@ archive_override(
         # autotuner derives it, and its execution's engine filter reads it. Delete with cudnn_conv_default_engine,
         # or when upstream's deviceless default config states its TF32 permission.
         "//third_party:xla/cudnn_conv_deviceless_tf32.patch",
+        # CopyFusion fuses the copies of a fill (a fusion reading no buffer but constants) into it in every
+        # computation, not the entry alone: a zero broadcast CSE shared among a conditional branch's outputs was
+        # copied to each by a D2D memcpy reading it back, about 450-1,300 a step on an 8-way looped step with
+        # drawn passes (Dew row 16817). Delete when upstream's CopyFusion takes fills outside the entry.
+        "//third_party:xla/gpu_copy_fusion_fills_everywhere.patch",
     ],
 )
 

@@ -1,0 +1,185 @@
+diff --git a/xla/backends/gpu/hlo/transforms/copy_fusion.cc b/xla/backends/gpu/hlo/transforms/copy_fusion.cc
+index 53dbe5d8..bc959ecb 100644
+--- a/xla/backends/gpu/hlo/transforms/copy_fusion.cc
++++ b/xla/backends/gpu/hlo/transforms/copy_fusion.cc
+@@ -67,14 +67,27 @@ bool OnlyElementwiseOpsReachableFromParams(HloComputation* fused_computation) {
+   return true;
+ }
+ 
++namespace {
++
++// A fusion that reads no buffer but constants: a copy fused into it writes a
++// buffer the fusion reads none of, wherever the copy's buffer lives.
++bool IsFill(const HloInstruction& fusion) {
++  return absl::c_all_of(fusion.operands(),
++                        HloPredicateIsOp<HloOpcode::kConstant>);
++}
++
++}  // namespace
++
+ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
+-    HloComputation* computation, std::unique_ptr<CallGraph> call_graph) {
++    HloComputation* computation, const CallGraph& call_graph,
++    bool fills_only) {
+   bool changed = false;
+   std::vector<HloInstruction*> defs_before_uses =
+       computation->MakeInstructionPostOrder();
+ 
+   for (HloInstruction* hlo : defs_before_uses) {
+-    if (HloPredicateIsNotOp<HloOpcode::kFusion>(hlo) || hlo->IsCustomFusion()) {
++    if (HloPredicateIsNotOp<HloOpcode::kFusion>(hlo) || hlo->IsCustomFusion() ||
++        (fills_only && !IsFill(*hlo))) {
+       continue;
+     }
+     std::vector<HloInstruction*> copies;
+@@ -192,7 +205,7 @@ absl::StatusOr<bool> CopyFusion::DoCopyFusion(
+     }
+     *hlo->mutable_shape() = new_root->shape();
+     for (HloInstruction* caller :
+-         call_graph->GetComputationCallers(fused_computation)) {
++         call_graph.GetComputationCallers(fused_computation)) {
+       if (caller->opcode() == HloOpcode::kFusion) {
+         if (caller->has_sharding()) {
+           caller->clear_sharding();
+@@ -227,7 +240,24 @@ absl::StatusOr<bool> CopyFusion::RunImpl(
+   // the buffers with the output tuples, and copies inserted by the
+   // CopyInsertion pass will share a buffer with the tuple output (and thus
+   // with the tuple input as well).
+-  return DoCopyFusion(module->entry_computation(), CallGraph::Build(module));
++  std::unique_ptr<CallGraph> call_graph = CallGraph::Build(module);
++  ABSL_ASSIGN_OR_RETURN(bool changed,
++                        DoCopyFusion(module->entry_computation(), *call_graph));
++  // A fill reads no such parameter, so its copies fuse into it in any
++  // computation: the copies CopyInsertion makes of one fill (a zero broadcast
++  // that CSE shared among a conditional branch's or a loop body's outputs) are
++  // written by the fill's one kernel, not each read back from its buffer.
++  for (HloComputation* computation :
++       module->MakeNonfusionComputations(execution_threads)) {
++    if (computation->IsEntryComputation()) {
++      continue;
++    }
++    ABSL_ASSIGN_OR_RETURN(
++        bool computation_changed,
++        DoCopyFusion(computation, *call_graph, /*fills_only=*/true));
++    changed |= computation_changed;
++  }
++  return changed;
+ }
+ 
+ }  // namespace gpu
+diff --git a/xla/backends/gpu/hlo/transforms/copy_fusion.h b/xla/backends/gpu/hlo/transforms/copy_fusion.h
+index 0ac91ecb..f5a3ca54 100644
+--- a/xla/backends/gpu/hlo/transforms/copy_fusion.h
++++ b/xla/backends/gpu/hlo/transforms/copy_fusion.h
+@@ -16,8 +16,6 @@ limitations under the License.
+ #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_COPY_FUSION_H_
+ #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_COPY_FUSION_H_
+ 
+-#include <memory>
+-
+ #include "absl/container/flat_hash_set.h"
+ #include "absl/status/statusor.h"
+ #include "absl/strings/string_view.h"
+@@ -45,8 +43,11 @@ class CopyFusion : public HloModulePass {
+       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+ 
+  private:
++  // Fuses `computation`'s copies into the fusions they copy; with
++  // `fills_only`, only into fusions reading no buffer but constants (`IsFill`).
+   absl::StatusOr<bool> DoCopyFusion(HloComputation* computation,
+-                                    std::unique_ptr<CallGraph> call_graph);
++                                    const CallGraph& call_graph,
++                                    bool fills_only = false);
+ 
+   const se::DeviceDescription& device_description_;
+ };
+diff --git a/xla/backends/gpu/hlo/transforms/copy_fusion_test.cc b/xla/backends/gpu/hlo/transforms/copy_fusion_test.cc
+index 296dbe46..93b2624e 100644
+--- a/xla/backends/gpu/hlo/transforms/copy_fusion_test.cc
++++ b/xla/backends/gpu/hlo/transforms/copy_fusion_test.cc
+@@ -721,5 +721,85 @@ TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
+   EXPECT_FALSE(changed);
+ }
+ 
++
++TEST_F(CopyFusionTest, FillCopiesInAConditionalBranchFuseIntoTheFill) {
++  // A branch returns one zero fill at two of its outputs; CopyInsertion copies
++  // it so the outputs are distinct buffers. The copies fuse into the fill,
++  // which reads no buffer they might write.
++  ASSERT_OK_AND_ASSIGN(
++      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
++    fill_computation {
++      zero = f32[] constant(0)
++      ROOT broadcast = f32[16,32]{1,0} broadcast(zero), dimensions={}
++    }
++
++    skip {
++      p = f32[16,32]{1,0} parameter(0)
++      fill = f32[16,32]{1,0} fusion(), kind=kLoop, calls=fill_computation
++      copy.1 = f32[16,32]{1,0} copy(fill)
++      copy.2 = f32[16,32]{1,0} copy(fill)
++      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(copy.1, copy.2)
++    }
++
++    run {
++      p = f32[16,32]{1,0} parameter(0)
++      neg = f32[16,32]{1,0} negate(p)
++      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(p, neg)
++    }
++
++    ENTRY main {
++      taken = pred[] parameter(0)
++      p = f32[16,32]{1,0} parameter(1)
++      ROOT c = (f32[16,32]{1,0}, f32[16,32]{1,0}) conditional(taken, p, p),
++        true_computation=run, false_computation=skip
++    })")));
++  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
++  EXPECT_TRUE(changed);
++  SCOPED_TRACE(module->ToString());
++  const HloInstruction* root =
++      module->GetComputationWithName("skip")->root_instruction();
++  const HloInstruction* fusion = nullptr;
++  ASSERT_THAT(root, GmockMatch(m::Tuple(
++                        m::GetTupleElement(m::Fusion(&fusion), 1),
++                        m::GetTupleElement(m::Fusion(), 2))));
++  EXPECT_THAT(fusion->fused_expression_root(),
++              GmockMatch(m::Tuple(m::Broadcast(), m::Copy(m::Broadcast()),
++                                  m::Copy(m::Broadcast()))));
++}
++
++TEST_F(CopyFusionTest, CopiesOfAFusionReadingALoopParameterStayOutsideIt) {
++  // A loop body's fusion reads the body's parameter, whose buffer its outputs
++  // share: a copy fused into it could write the buffer it reads.
++  ASSERT_OK_AND_ASSIGN(
++      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
++    fused_computation {
++      p0 = f32[16,32]{1,0} parameter(0)
++      ROOT neg = f32[16,32]{1,0} negate(p0)
++    }
++
++    condition {
++      p = (f32[16,32]{1,0}, f32[16,32]{1,0}) parameter(0)
++      ROOT stop = pred[] constant(false)
++    }
++
++    body {
++      p = (f32[16,32]{1,0}, f32[16,32]{1,0}) parameter(0)
++      x = f32[16,32]{1,0} get-tuple-element(p), index=0
++      fusion = f32[16,32]{1,0} fusion(x), kind=kLoop, calls=fused_computation
++      copy.1 = f32[16,32]{1,0} copy(fusion)
++      copy.2 = f32[16,32]{1,0} copy(fusion)
++      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(copy.1, copy.2)
++    }
++
++    ENTRY main {
++      p = f32[16,32]{1,0} parameter(0)
++      init = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(p, p)
++      ROOT loop = (f32[16,32]{1,0}, f32[16,32]{1,0}) while(init),
++        condition=condition, body=body
++    })")));
++  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
++  EXPECT_FALSE(changed);
++}
++
+ }  // namespace gpu
+ }  // namespace xla
