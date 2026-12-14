@@ -447,10 +447,18 @@ index 517f6fd9..15fd9da6 100644
  }
  
 diff --git a/xla/service/gpu/BUILD b/xla/service/gpu/BUILD
-index beaf8c4f..f059d488 100644
+index beaf8c4f..6779683a 100644
 --- a/xla/service/gpu/BUILD
 +++ b/xla/service/gpu/BUILD
-@@ -319,3 +319,39 @@ cc_library(
+@@ -4,6 +4,7 @@
+ load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+ load("@rules_cc//cc:cc_library.bzl", "cc_library")
+ load("//xla:xla.default.bzl", "xla_cc_test")
++load("//xla/tests:build_defs.bzl", "xla_test")
+ load(
+     "//xla/tsl:tsl.bzl",
+     "if_google",
+@@ -319,3 +320,39 @@ cc_library(
          "//xla/service:symbol_repository",
      ],
  )
