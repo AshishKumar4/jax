@@ -40,20 +40,21 @@ class InstalledLibtpuVersionTest(jtu.JaxTestCase):
     with mock.patch.object(
         cloud_tpu_init, "maybe_import_libtpu", return_value=_libtpu("0.0.53.1")):
       self.assertTrue(cloud_tpu_init.is_libtpu_at_least("0.0.55"))
-      self.assertFalse(cloud_tpu_init.is_installed_libtpu_at_least("0.0.55"))
-      self.assertTrue(cloud_tpu_init.is_installed_libtpu_at_least("0.0.53"))
+      self.assertFalse(
+          cloud_tpu_init.is_libtpu_at_least("0.0.55", off_vm=True))
+      self.assertTrue(cloud_tpu_init.is_libtpu_at_least("0.0.53", off_vm=True))
 
   def test_no_installed_libtpu_reads_as_recent(self):
     with mock.patch.object(
         cloud_tpu_init, "maybe_import_libtpu", return_value=None):
-      self.assertTrue(cloud_tpu_init.is_installed_libtpu_at_least("0.0.55"))
+      self.assertTrue(cloud_tpu_init.is_libtpu_at_least("0.0.55", off_vm=True))
 
   def test_another_library_reads_as_recent(self):
     with mock.patch.object(
         cloud_tpu_init, "maybe_import_libtpu", return_value=_libtpu("0.0.53")
     ), mock.patch.object(
         cloud_tpu_init, "get_tpu_library_path", return_value="/opt/libtpu.so"):
-      self.assertTrue(cloud_tpu_init.is_installed_libtpu_at_least("0.0.55"))
+      self.assertTrue(cloud_tpu_init.is_libtpu_at_least("0.0.55", off_vm=True))
 
   def test_kernels_for_an_old_installed_libtpu_serialize_at_version_20(self):
     ctx = mock.Mock()

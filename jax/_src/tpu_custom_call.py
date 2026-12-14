@@ -82,11 +82,9 @@ def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
     return _FWD_COMPAT_VERSION
   if ir_version_override is not None:
     return ir_version_override()
-  if not cloud_tpu_init.is_libtpu_at_least("0.0.55"):
-    return 20
-  # A compile-only TPU compiles with the installed libtpu off a Cloud TPU VM
-  # too, where is_libtpu_at_least assumes a recent one.
-  if not cloud_tpu_init.is_installed_libtpu_at_least("0.0.55"):
+  # off_vm: a compile-only TPU compiles with the installed libtpu off a Cloud
+  # TPU VM too.
+  if not cloud_tpu_init.is_libtpu_at_least("0.0.55", off_vm=True):
     return 20
   return None
 

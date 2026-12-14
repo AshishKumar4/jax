@@ -138,40 +138,27 @@ def _parse_version(v: str) -> tuple[int, ...]:
   return tuple(int(x) for x in m.group(1).split('.'))
 
 
-def is_installed_libtpu_at_least(version_str: str) -> bool:
-  """Returns True if the installed libtpu package is at least `version_str`.
-
-  The package's version is read whether or not this is a Cloud TPU VM: a
-  compile-only TPU (jax.experimental.topologies) compiles with the installed
-  libtpu on any host, where `is_libtpu_at_least` assumes a recent one off a
-  Cloud TPU VM. Returns True where no libtpu package is installed, or where
-  TPU_LIBRARY_PATH names another library, whose version cannot be read.
-  """
-  libtpu = maybe_import_libtpu()
-  if libtpu is None:
-    return True
-  tpu_library_path = get_tpu_library_path()
-  if tpu_library_path and tpu_library_path != libtpu.get_library_path():
-    return True
-  return _parse_version(libtpu.__version__) >= _parse_version(version_str)
-
-
-def is_libtpu_at_least(version_str: str) -> bool:
+def is_libtpu_at_least(version_str: str, *, off_vm: bool = False) -> bool:
   """Returns True if not running on Cloud TPU.
 
   If running on Cloud TPU, returns True if the installed libtpu version
-  is at least `version_str`.
+  is at least `version_str`. With `off_vm`, the installed libtpu package's
+  version is read off a Cloud TPU VM too, where a compile-only TPU
+  (jax.experimental.topologies) compiles with it; with no package installed
+  there, returns True.
 
   Note: This checks the version of the installed `libtpu` Python package.
   If `TPU_LIBRARY_PATH` is set to a different path than the installed
   package's default, a warning will be issued as the loaded library
   might not match the package version we are checking.
   """
-  if not running_in_cloud_tpu_vm:
+  if not running_in_cloud_tpu_vm and not off_vm:
+    return True
+  libtpu = maybe_import_libtpu()
+  if not running_in_cloud_tpu_vm and libtpu is None:
     return True
 
   tpu_library_path = get_tpu_library_path()
-  libtpu = maybe_import_libtpu()
   if libtpu is None:
     if tpu_library_path:
       warnings.warn(
