@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
-index 213b6f04..d757443d 100644
+index a6589a61..b62ad76e 100644
 --- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
 +++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
 @@ -95,6 +95,11 @@ struct SlicedResult {

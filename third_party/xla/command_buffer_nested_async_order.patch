@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
-index 2a356ac6..548c0746 100644
+index ed569b45..8fdcef5c 100644
 --- a/xla/backends/gpu/runtime/BUILD
 +++ b/xla/backends/gpu/runtime/BUILD
 @@ -597,6 +597,7 @@ cc_library(
@@ -96,7 +96,7 @@ index 4e2db0b5..cd96d1ff 100644
      }
      // Sequential thunk does not have any special semantics and we simply inline
 diff --git a/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc b/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc
-index 67c70658..ee1d6ff1 100644
+index d6b03997..1e43e94f 100644
 --- a/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc
 +++ b/xla/backends/gpu/runtime/command_buffer_cmd_emitter_test.cc
 @@ -1397,6 +1397,19 @@ class AsyncCommandBufferCmdEmitterTest : public CommandBufferCmdEmitterTest {
@@ -214,7 +214,7 @@ index 67c70658..ee1d6ff1 100644
  }  // namespace
  }  // namespace xla::gpu
 diff --git a/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.cc b/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.cc
-index fc1eceec..7e19e02e 100644
+index 00c96c69..6c82b4a7 100644
 --- a/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.cc
 +++ b/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.cc
 @@ -28,6 +28,7 @@ limitations under the License.
@@ -251,7 +251,7 @@ index fc1eceec..7e19e02e 100644
 +
  }  // namespace xla::gpu
 diff --git a/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h b/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h
-index 39c88772..f9e62849 100644
+index 6758e85d..49e58a87 100644
 --- a/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h
 +++ b/xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h
 @@ -21,6 +21,7 @@ limitations under the License.

@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/core/autotuner/BUILD b/xla/backends/gpu/core/autotuner/BUILD
-index b36597a2..3384c2fc 100644
+index 7dd60787..b9825965 100644
 --- a/xla/backends/gpu/core/autotuner/BUILD
 +++ b/xla/backends/gpu/core/autotuner/BUILD
 @@ -374,6 +374,7 @@ cc_library(
@@ -11,7 +11,7 @@ index b36597a2..3384c2fc 100644
  )
  
 diff --git a/xla/backends/gpu/core/autotuner/cudnn.cc b/xla/backends/gpu/core/autotuner/cudnn.cc
-index bc10fb30..7fc006d6 100644
+index 5d40784a..129e5125 100644
 --- a/xla/backends/gpu/core/autotuner/cudnn.cc
 +++ b/xla/backends/gpu/core/autotuner/cudnn.cc
 @@ -25,6 +25,7 @@ limitations under the License.

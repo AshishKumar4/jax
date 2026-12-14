@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/hlo/transforms/BUILD b/xla/backends/gpu/hlo/transforms/BUILD
-index 406bb7fa..b512d151 100644
+index ca006f3d..a9a616f8 100644
 --- a/xla/backends/gpu/hlo/transforms/BUILD
 +++ b/xla/backends/gpu/hlo/transforms/BUILD
-@@ -1750,6 +1750,7 @@ xla_cc_test(
+@@ -1764,6 +1764,7 @@ xla_cc_test(
          "//xla:literal",
          "//xla:literal_util",
          "//xla/hlo/evaluator:hlo_evaluator",
@@ -11,7 +11,7 @@ index 406bb7fa..b512d151 100644
          "//xla/hlo/testlib:hlo_hardware_independent_test_base",
          "//xla/hlo/testlib:verified_hlo_module",
 diff --git a/xla/backends/gpu/hlo/transforms/algebraic_simplifier_test.cc b/xla/backends/gpu/hlo/transforms/algebraic_simplifier_test.cc
-index c8981165..045f2514 100644
+index 318179a8..6bfeeff8 100644
 --- a/xla/backends/gpu/hlo/transforms/algebraic_simplifier_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/algebraic_simplifier_test.cc
 @@ -234,8 +234,9 @@ TEST_F(
@@ -199,7 +199,7 @@ index 44a5b9b5..cd5e1a56 100644
  }
  
 diff --git a/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc b/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
-index 05f1f858..0c9179e0 100644
+index f2006baa..12d22a3a 100644
 --- a/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/dot_strength_reduction_test.cc
 @@ -24,6 +24,7 @@ limitations under the License.

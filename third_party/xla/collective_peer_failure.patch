@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/collectives/BUILD b/xla/backends/gpu/collectives/BUILD
-index 4aee6f57..45deec33 100644
+index 41e5cfa7..76d0add8 100644
 --- a/xla/backends/gpu/collectives/BUILD
 +++ b/xla/backends/gpu/collectives/BUILD
 @@ -164,13 +164,17 @@ cc_library(
@@ -277,10 +277,10 @@ index e12d81ae..7b662c9d 100644
    GlobalDeviceId id0 = GlobalDeviceId(0);
    GlobalDeviceId id1 = GlobalDeviceId(1);
 diff --git a/xla/backends/gpu/runtime/collective_kernel_thunk.cc b/xla/backends/gpu/runtime/collective_kernel_thunk.cc
-index 93bd244c..098a9328 100644
+index c59caebf..31d0d321 100644
 --- a/xla/backends/gpu/runtime/collective_kernel_thunk.cc
 +++ b/xla/backends/gpu/runtime/collective_kernel_thunk.cc
-@@ -768,72 +768,102 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+@@ -769,72 +769,102 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
        num_devices, num_parameters, layout.AnyMultimem(),
        uses_io_tables ? buffers_.size() : 0);
  
@@ -444,7 +444,7 @@ index 93bd244c..098a9328 100644
    if (uses_io_tables) {
      StreamState* state =
          per_device_state_.Find(params.executor->device_ordinal());
-@@ -853,14 +883,16 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+@@ -854,14 +884,16 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
      }
      if (state->last_io_table_ptrs != io_ptrs) {
        se::DeviceAddressBase dst = metadata_layout.IoTables(state->metadata);
@@ -466,7 +466,7 @@ index 93bd244c..098a9328 100644
    }
  
    StreamState* state =
-@@ -884,25 +916,42 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+@@ -885,25 +917,42 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
        !state->scratch_symmetric_memory.Expired();
    if (layout.num_symmetric_io_params == 0 &&
        is_scratch_symmetric_memory_valid) {
@@ -520,7 +520,7 @@ index 93bd244c..098a9328 100644
                                state->scratch_allocation.address(),
                                params.collective_params->nccl_window_symmetric));
      ABSL_ASSIGN_OR_RETURN(state->scratch_symmetric_memory,
-@@ -928,10 +977,10 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
+@@ -929,10 +978,10 @@ absl::Status CollectiveKernelThunk::Initialize(const InitializeParams& params) {
      SymmetricMemory* symmetric_memory = nullptr;
      int64_t offset = 0;
      if (i < layout.num_symmetric_io_params) {

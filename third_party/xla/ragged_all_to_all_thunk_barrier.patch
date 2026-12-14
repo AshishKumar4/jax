@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
-index d5857e1b..2a356ac6 100644
+index 9f54850a..ed569b45 100644
 --- a/xla/backends/gpu/runtime/BUILD
 +++ b/xla/backends/gpu/runtime/BUILD
-@@ -2625,6 +2625,7 @@ cc_library(
+@@ -2708,6 +2708,7 @@ cc_library(
          "//xla:xla_data_proto_cc",
          "//xla:xla_proto_cc",
          "//xla/backends/gpu/collectives:gpu_clique_key",
@@ -10,7 +10,7 @@ index d5857e1b..2a356ac6 100644
          "//xla/backends/gpu/collectives:gpu_collectives",
          "//xla/backends/gpu/collectives:gpu_communicator",
          "//xla/backends/gpu/collectives:gxl_communicator",
-@@ -2650,6 +2651,7 @@ cc_library(
+@@ -2734,6 +2735,7 @@ cc_library(
          "//xla/stream_executor/gpu:multi_gpu_barrier_kernel",
          "//xla/stream_executor/gpu:ragged_all_to_all_device_kernel",
          "//xla/stream_executor/gpu:ragged_all_to_all_kernel",
@@ -19,10 +19,10 @@ index d5857e1b..2a356ac6 100644
          "@com_google_absl//absl/base",
          "@com_google_absl//absl/container:flat_hash_map",
 diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
-index 341aa478..7a6d2400 100644
+index dae2e46b..1526081d 100644
 --- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
 +++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.cc
-@@ -43,6 +43,7 @@ limitations under the License.
+@@ -44,6 +44,7 @@ limitations under the License.
  #include "absl/types/span.h"
  #include "tsl/profiler/lib/scoped_annotation.h"
  #include "xla/backends/gpu/collectives/gpu_clique_key.h"
@@ -30,7 +30,7 @@ index 341aa478..7a6d2400 100644
  #include "xla/backends/gpu/collectives/gpu_collectives.h"
  #include "xla/backends/gpu/collectives/gpu_communicator.h"
  #include "xla/backends/gpu/collectives/gxl_communicator.h"
-@@ -170,6 +171,46 @@ absl::Status ZeroBarrierSignalBuffers(
+@@ -172,6 +173,46 @@ absl::Status ZeroBarrierSignalBuffers(
    return stream.BlockHostUntilDone();
  }
  
@@ -77,7 +77,7 @@ index 341aa478..7a6d2400 100644
  absl::StatusOr<std::shared_ptr<std::vector<RaggedAllToAllRendezvousValue>>>
  RendezvousRaggedAllToAllBuffers(
      int device_ordinal, RankId rank, const GpuCliqueKey& clique_key,
-@@ -651,10 +692,11 @@ RecordRaggedAllToAllWithSymmetricMemory(
+@@ -653,10 +694,11 @@ RecordRaggedAllToAllWithSymmetricMemory(
                                  device_buffers[1].destination_buffer));
    auto [output_sym_mem, output_sym_offset] = output_sym;
  
@@ -93,7 +93,7 @@ index 341aa478..7a6d2400 100644
  
    const RaggedAllToAllConfig& config = thunk.ragged_all_to_all_config();
    const int64_t num_ranks = clique_key.num_devices();
-@@ -703,9 +745,12 @@ RecordRaggedAllToAllWithSymmetricMemory(
+@@ -705,9 +747,12 @@ RecordRaggedAllToAllWithSymmetricMemory(
                 : absl::Span<const se::CommandBuffer::Command* const>{};
    };
  
@@ -109,7 +109,7 @@ index 341aa478..7a6d2400 100644
    ABSL_ASSIGN_OR_RETURN(
        const se::CommandBuffer::Command* kernel,
        RecordRaggedAllToAllWithSymmetricMemoryKernel(
-@@ -717,8 +762,10 @@ RecordRaggedAllToAllWithSymmetricMemory(
+@@ -719,8 +764,10 @@ RecordRaggedAllToAllWithSymmetricMemory(
            dep_if_create(kernel_cmd, pre_barrier)));
    ABSL_ASSIGN_OR_RETURN(
        const se::CommandBuffer::Command* post_barrier,
@@ -122,7 +122,7 @@ index 341aa478..7a6d2400 100644
  
    if (std::holds_alternative<Command::RecordCreate>(record_action)) {
      cmd_state->recorded_nodes[post_barrier] =
-@@ -787,11 +834,6 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
+@@ -789,11 +836,6 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
      const int core_count = params.executor->GetDeviceDescription().core_count();
      clique_reqs.dev_comm = DeviceKernelLsaDevCommRequirements(core_count);
    }
@@ -134,7 +134,7 @@ index 341aa478..7a6d2400 100644
    if (config_.enable_gxl) {
      clique_reqs.use_gxl = true;
    }
-@@ -800,118 +842,174 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
+@@ -802,118 +844,174 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
  
  absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
    se::StreamExecutor* executor = params.executor;
@@ -403,7 +403,7 @@ index 341aa478..7a6d2400 100644
    // If the symmetric memory handlers are not initialized, initialize it.
    // This can happen in two scenarios:
    //   1. This is the first time the thunk is initialized.
-@@ -1228,8 +1326,14 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
+@@ -1273,10 +1371,16 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
            FindOutputSymmetricMemory(params.collective_memory, clique_key,
                                      device_buffers[1].destination_buffer));
        auto [output_sym_mem, output_sym_offset] = output_sym;
@@ -412,31 +412,34 @@ index 341aa478..7a6d2400 100644
 +      TF_RET_CHECK(barrier_sym_mem != nullptr)
 +          << "RaggedAllToAllThunk::RunCollective: its barrier's symmetric "
 +             "memory lapsed with its clique since Initialize";
+       ABSL_ASSIGN_OR_RETURN(se::Event * launch_event,
+                             params.TakeLaunchEvent(this, &stream));
        return RunOneShotRaggedAllToAllWithNccl(
 -          clique_key, stream, state->rank, gpu_comm, state->sym_mem_kernel,
 +          clique_key, stream, state->rank, state->sym_mem_kernel,
 +          state->barrier_kernel, barrier_sym_mem.get(), BarrierCounter(*state),
            output_sym_mem, output_sym_offset, config_.num_total_updates,
-           config_.num_input_rows, config_.num_row_elements, device_buffers);
-     }
-@@ -1372,10 +1476,12 @@ struct CharFormatter {
+           config_.num_input_rows, config_.num_row_elements, device_buffers,
+           launch_event);
+@@ -1424,10 +1528,13 @@ struct CharFormatter {
  // 3. Post-Kernel Barrier: Wait until all peers have finished writing.
  absl::Status RunOneShotRaggedAllToAllWithNccl(
      const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
 -    GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
 -    SymmetricMemory* output_sym_mem, size_t output_sym_offset,
 -    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
--    absl::Span<DeviceBufferPair const> buffers) {
+-    absl::Span<DeviceBufferPair const> buffers, se::Event* launch_event) {
 +    RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
 +    se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& barrier_kernel,
 +    SymmetricMemory* barrier_sym_mem,
 +    se::DeviceAddressBase barrier_signal_value, SymmetricMemory* output_sym_mem,
 +    size_t output_sym_offset, int64_t num_total_updates, int64_t num_input_rows,
-+    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers) {
++    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers,
++    se::Event* launch_event) {
    int device_ordinal = stream.parent()->device_ordinal();
    const int64_t num_ranks = clique_key.num_devices();
  
-@@ -1403,7 +1509,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
+@@ -1455,7 +1562,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
    // are ready to receive data. This prevents the kernel from attempting to
    // write to a peer's memory before that peer has completed the rendezvous
    // setup.
@@ -447,7 +450,7 @@ index 341aa478..7a6d2400 100644
  
    // 2. Execution of RunRaggedAllToAllKernel
    const int64_t num_updates_per_replica = num_total_updates / num_ranks;
-@@ -1425,7 +1533,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
+@@ -1477,7 +1586,9 @@ absl::Status RunOneShotRaggedAllToAllWithNccl(
    // We wait for all peers to signal completion.
    // This guarantees that all P2P writes to our output buffer are complete and
    // safe to consume.
@@ -459,13 +462,13 @@ index 341aa478..7a6d2400 100644
    XLA_VLOG_DEVICE(3, device_ordinal)
        << "RaggedAllToAll (One-Shot NCCL) FINISHED. Rank: " << rank.value();
 diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h
-index a3d5e61c..6d4a27ff 100644
+index ac8d4805..fb8a8203 100644
 --- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h
 +++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk.h
-@@ -44,8 +44,10 @@ limitations under the License.
- #include "xla/stream_executor/command_buffer.h"
+@@ -45,8 +45,10 @@ limitations under the License.
  #include "xla/stream_executor/device_address.h"
  #include "xla/stream_executor/device_address_allocator.h"
+ #include "xla/stream_executor/event.h"
 +#include "xla/stream_executor/gpu/multi_gpu_barrier_kernel.h"
  #include "xla/stream_executor/memory_allocation.h"
  #include "xla/stream_executor/stream.h"
@@ -473,7 +476,7 @@ index a3d5e61c..6d4a27ff 100644
  #include "xla/xla.pb.h"
  #include "xla/xla_data.pb.h"
  
-@@ -139,11 +141,13 @@ struct RaggedAllToAllStreamState {
+@@ -140,11 +142,13 @@ struct RaggedAllToAllStreamState {
    se::ScopedDeviceAddress<uint8_t> output_offsets_device_buffer;
  
    // MultiGpuBarrier: Device memory buffer for signal values (one per peer).
@@ -490,7 +493,7 @@ index a3d5e61c..6d4a27ff 100644
    std::unique_ptr<se::MemoryAllocation> barrier_signal_value;
  
    // Device memory buffer to store the output buffer pointers.
-@@ -156,6 +160,17 @@ struct RaggedAllToAllStreamState {
+@@ -157,6 +161,17 @@ struct RaggedAllToAllStreamState {
    // Pre-loaded symmetric-memory kernel for the NCCL one-shot path.
    RaggedAllToAllWithSymmetricMemoryKernelType sym_mem_kernel;
  
@@ -508,25 +511,25 @@ index a3d5e61c..6d4a27ff 100644
    RaggedAllToAllStreamState() = default;
    RaggedAllToAllStreamState(int device_ordinal, RankId rank,
                              GpuCliqueKey clique_key)
-@@ -352,10 +367,12 @@ absl::Status RunOneShotRaggedAllToAll(
+@@ -357,10 +372,12 @@ absl::Status RunOneShotRaggedAllToAll(
  // requiring Event-based coordination, enabling compatibility with CUDA Graphs.
  absl::Status RunOneShotRaggedAllToAllWithNccl(
      const GpuCliqueKey& clique_key, se::Stream& stream, RankId rank,
 -    GpuCommunicator* comm, RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
 -    SymmetricMemory* output_sym_mem, size_t output_sym_offset,
 -    int64_t num_total_updates, int64_t num_input_rows, int64_t num_row_elements,
--    absl::Span<DeviceBufferPair const> buffers);
+-    absl::Span<DeviceBufferPair const> buffers,
 +    RaggedAllToAllWithSymmetricMemoryKernelType& kernel,
 +    se::gpu::MultiGpuBarrierWithNcclKernel::KernelType& barrier_kernel,
 +    SymmetricMemory* barrier_sym_mem,
 +    se::DeviceAddressBase barrier_signal_value, SymmetricMemory* output_sym_mem,
 +    size_t output_sym_offset, int64_t num_total_updates, int64_t num_input_rows,
-+    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers);
++    int64_t num_row_elements, absl::Span<DeviceBufferPair const> buffers,
+     se::Event* launch_event = nullptr);
  
  }  // namespace gpu
- }  // namespace xla
 diff --git a/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc b/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc
-index a6b47414..8509c7c5 100644
+index 8c693f71..605fd492 100644
 --- a/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc
 +++ b/xla/backends/gpu/runtime/ragged_all_to_all_thunk_multigpu_test.cc
 @@ -82,7 +82,8 @@ static constexpr int64_t kNumRowElements = 1;

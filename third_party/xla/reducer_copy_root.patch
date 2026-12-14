@@ -1,5 +1,5 @@
 diff --git a/xla/hlo/transforms/collectives/BUILD b/xla/hlo/transforms/collectives/BUILD
-index 3b694339..ed588c2e 100644
+index 527d1622..1b1d916f 100644
 --- a/xla/hlo/transforms/collectives/BUILD
 +++ b/xla/hlo/transforms/collectives/BUILD
 @@ -660,6 +660,7 @@ cc_library(

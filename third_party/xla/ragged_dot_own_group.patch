@@ -1,8 +1,8 @@
 diff --git a/xla/hlo/transforms/expanders/BUILD b/xla/hlo/transforms/expanders/BUILD
-index 210e23f7..2e7fa824 100644
+index cbdc3bba..4aa3ee69 100644
 --- a/xla/hlo/transforms/expanders/BUILD
 +++ b/xla/hlo/transforms/expanders/BUILD
-@@ -518,7 +518,12 @@ xla_cc_test(
+@@ -519,7 +519,12 @@ xla_cc_test(
      srcs = ["ragged_dot_rewriter_test.cc"],
      deps = [
          ":ragged_dot_rewriter",
@@ -15,7 +15,7 @@ index 210e23f7..2e7fa824 100644
          "//xla/hlo/testlib:hlo_hardware_independent_test_base",
          "//xla/service:decision",
          "//xla/service/gpu:ir_emission_utils",
-@@ -527,7 +532,11 @@ xla_cc_test(
+@@ -528,7 +533,11 @@ xla_cc_test(
          "//xla/stream_executor:semantic_version",
          "//xla/stream_executor/cuda:cuda_compute_capability",
          "//xla/stream_executor/rocm:rocm_compute_capability",

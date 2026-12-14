@@ -1,8 +1,8 @@
 diff --git a/xla/stream_executor/cuda/BUILD b/xla/stream_executor/cuda/BUILD
-index f1f8a961..25d6d4dc 100644
+index ef92e954..7303a96f 100644
 --- a/xla/stream_executor/cuda/BUILD
 +++ b/xla/stream_executor/cuda/BUILD
-@@ -2324,6 +2324,40 @@ cc_library(
+@@ -2329,6 +2329,40 @@ cc_library(
      ],
  )
  
@@ -524,7 +524,7 @@ index 00000000..e19866f6
 +}  // namespace
 +}  // namespace stream_executor::cuda
 diff --git a/xla/stream_executor/cuda/cuda_executor.cc b/xla/stream_executor/cuda/cuda_executor.cc
-index f9a4d8a5..cf88aeeb 100644
+index 57eb0d62..b03309a9 100644
 --- a/xla/stream_executor/cuda/cuda_executor.cc
 +++ b/xla/stream_executor/cuda/cuda_executor.cc
 @@ -1010,7 +1010,21 @@ std::unique_ptr<ActivateContext> CudaExecutor::Activate() {

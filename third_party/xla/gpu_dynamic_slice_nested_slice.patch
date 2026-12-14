@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
-index 6f5e8df3..213b6f04 100644
+index 1cb88fba..a6589a61 100644
 --- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
 +++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
 @@ -609,6 +609,89 @@ void AddDynamicSliceOffsetExpressionInstructions(

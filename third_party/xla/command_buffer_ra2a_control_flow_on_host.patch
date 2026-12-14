@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
-index a4a0b72e..864f18f1 100644
+index 46f71d42..948826dc 100644
 --- a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
 +++ b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
-@@ -283,11 +283,32 @@ bool HasLoopDependentDynamicSliceFusionV2(const ThunkSequence& thunks) {
+@@ -289,11 +289,32 @@ bool HasLoopDependentDynamicSliceFusionV2(const ThunkSequence& thunks) {
    return has_loop_dependent_dsf;
  }
  
@@ -35,7 +35,7 @@ index a4a0b72e..864f18f1 100644
    if (HasLoopDependentDynamicSliceFusionV2(
            while_thunk.body_executor().thunks()) &&
        !(config.enable_loop_unroll && while_thunk.trip_count().has_value())) {
-@@ -307,6 +328,14 @@ bool IsConvertible(const WhileThunk& while_thunk,
+@@ -313,6 +334,14 @@ bool IsConvertible(const WhileThunk& while_thunk,
  // convertible.
  bool IsConvertible(const ConditionalThunk& conditional_thunk,
                     const CommandBufferConfig& config) {
@@ -50,7 +50,7 @@ index a4a0b72e..864f18f1 100644
    return absl::c_all_of(
        conditional_thunk.branch_executors(), [&](const auto& branch) {
          return ThunkSequenceIsConvertible(branch.thunks(), config);
-@@ -613,32 +642,14 @@ size_t CheckAsyncRegion(absl::Span<const std::unique_ptr<Thunk>> thunks,
+@@ -619,32 +648,14 @@ size_t CheckAsyncRegion(absl::Span<const std::unique_ptr<Thunk>> thunks,
  }
  
  // Returns true if `thunk` or any thunk nested in it starts an async region on
@@ -89,11 +89,11 @@ index a4a0b72e..864f18f1 100644
  
  // Returns the index one past the done that joins the start at
 diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
-index a755ba32..99a15ff3 100644
+index cddf9eeb..6a3f4a93 100644
 --- a/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
 +++ b/xla/backends/gpu/runtime/command_buffer_conversion_pass_test.cc
-@@ -2304,6 +2304,94 @@ TEST(CommandBufferConversionPassTest, UsesSliceSizeForRaggedAllToAll) {
-   }
+@@ -2332,6 +2332,94 @@ TEST(CommandBufferConversionPassTest,
+   EXPECT_THAT(thunks, ThunkKindsAre(Thunk::kAsyncStart, Thunk::kAsyncDone));
  }
  
 +// A ragged all-to-all inside a loop: the loop stays a thunk deciding its

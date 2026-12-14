@@ -48,9 +48,9 @@ archive_override(
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
-    integrity = "sha256-Dd+n7leMnA4rTAkzH2vgLwYYhHP90iNjB/VLS5e0sBA=",
-    strip_prefix = "xla-2c6e89b2879476c2f085e044fa1b80e5aca4ac77",
-    urls = ["https://github.com/openxla/xla/archive/2c6e89b2879476c2f085e044fa1b80e5aca4ac77.tar.gz"],
+    integrity = "sha256-wsqF/VDsKaZR+kbM67CvA7jxN6QCZdyvCKig4nCH7gg=",
+    strip_prefix = "xla-4816cb78777b6f51c56cd2a6de83ca86c7b4f25a",
+    urls = ["https://github.com/openxla/xla/archive/4816cb78777b6f51c56cd2a6de83ca86c7b4f25a.tar.gz"],
     patch_strip = 1,
     patches = [
         # Triton's pipeliner gives a load used twice, raw by a local_alloc a wgmma reads and in registers, one
@@ -257,26 +257,6 @@ archive_override(
         # is kept in order as it fuses: only the instructions between a fusion and those it gained out of order
         # are reordered. Delete when upstream's multi-output fusion stops rebuilding its map after each fusion.
         "//third_party:xla/mof_reachability_kept_in_order.patch",
-        # Upstream's 2ef79d4a (openxla/xla PR 53848): a ragged all-to-all's kernel sized its grid by the number of
-        # updates alone, so one large update per peer, as expert parallelism sends, copied on one block per peer. It
-        # stripes each update across blocks by bytes, up to about 128 a launch. Delete at the rebase onto an XLA
-        # holding 2ef79d4a.
-        "//third_party:xla/ragged_all_to_all_striped_copies.patch",
-        # Upstream's b3f4251d: the built-in TopK kernel's warps returned before its barrier, so warp 0 could merge
-        # before the others wrote, and a row's offset wrapped past 2^32 elements; a top_k took wrong values. Delete
-        # at the rebase onto an XLA holding b3f4251d.
-        "//third_party:xla/topk_kernel_barrier_and_wide_offsets.patch",
-        # Upstream's c4fc310f: TopK's rewriter dropped a bounded-dynamic dimension, and the built-in kernel took
-        # shapes past its 32-bit rows. Delete at the rebase onto an XLA holding c4fc310f.
-        "//third_party:xla/topk_passes_dynamic_and_wide_shapes.patch",
-        # Upstream's c58d5322 (openxla/xla PR 50221): the algebraic simplifier reassociated divisions without fast
-        # math, forming a product that overflows or underflows where the quotients do not. Delete at the rebase onto
-        # an XLA holding c58d5322.
-        "//third_party:xla/divide_reassociation_fast_math_only.patch",
-        # Upstream's 08af77e2: an unevenly sharded scatter's -1-padded signed indices stayed marked sorted, so its
-        # sorted lowering overwrote an update it should have combined. Delete at the rebase onto an XLA holding
-        # 08af77e2.
-        "//third_party:xla/spmd_uneven_scatter_indices_unsorted.patch",
         # Multi-phase fusion built a dense reachability map of each computation, its instructions squared in bits,
         # and built it again after every fusion, so a large unrolled program's pass took tens of GB and its square in
         # time per fusion (Dew row 16551). It keeps the multi-output fusion's map in order as stages fuse instead.

@@ -1,8 +1,25 @@
+diff --git a/xla/backends/gpu/executable/gpu_executable.proto b/xla/backends/gpu/executable/gpu_executable.proto
+index 2017f710..4bf805fc 100644
+--- a/xla/backends/gpu/executable/gpu_executable.proto
++++ b/xla/backends/gpu/executable/gpu_executable.proto
+@@ -144,5 +144,12 @@ message GpuExecutableProto {
+   // next ids, which a fork's field would meet.
+   optional MemoryLimitStopProto memory_limit_stop = 100001;
+ 
++  // The large payloads of `thunks`, each once however many thunks hold it: the
++  // custom calls' string attributes and execution states
++  // (CustomCallThunkProto's attribute_payloads, execution_state_payload) and
++  // the custom kernels' loader specs (CustomKernelThunkProto's
++  // kernel_spec_payload).
++  repeated bytes thunk_payloads = 100002;
++
+   reserved 7;
+ }
 diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
-index 548c0746..b6289bba 100644
+index 8fdcef5c..531a6ca7 100644
 --- a/xla/backends/gpu/runtime/BUILD
 +++ b/xla/backends/gpu/runtime/BUILD
-@@ -6692,6 +6692,40 @@ cc_library(
+@@ -6867,6 +6867,40 @@ cc_library(
      ],
  )
  
@@ -43,7 +60,7 @@ index 548c0746..b6289bba 100644
  cc_library(
      name = "gpu_executable",
      srcs = ["gpu_executable.cc"],
-@@ -6719,6 +6753,7 @@ cc_library(
+@@ -6898,6 +6932,7 @@ cc_library(
          ":thunk_buffer_debug_pass",
          ":thunk_executor",
          ":thunk_pass_pipeline",
@@ -52,7 +69,7 @@ index 548c0746..b6289bba 100644
          ":thunk_proto_deserialization",
          "//xla:debug_options_flags",
 diff --git a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
-index ccd8eb9b..3975dad1 100644
+index df9411fa..7a33eafc 100644
 --- a/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
 +++ b/xla/backends/gpu/runtime/gpu_aot_compilation_result.h
 @@ -103,6 +103,13 @@ class GpuAotCompilationResult : public CompiledModule {
@@ -70,10 +87,10 @@ index ccd8eb9b..3975dad1 100644
    const GpuExecutableProto& GetExecutableProto() const;
  
 diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
-index 942a6af6..7d8edeea 100644
+index 607ed672..7bf53aba 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable.cc
-@@ -74,6 +74,7 @@ limitations under the License.
+@@ -80,6 +80,7 @@ limitations under the License.
  #include "xla/backends/gpu/runtime/thunk_buffer_debug_pass.h"
  #include "xla/backends/gpu/runtime/thunk_executor.h"
  #include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
@@ -81,7 +98,7 @@ index 942a6af6..7d8edeea 100644
  #include "xla/backends/gpu/runtime/thunk_proto_deserialization.h"
  #include "xla/client/executable_build_options.h"
  #include "xla/core/collectives/clique_key.h"
-@@ -1931,6 +1932,7 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
+@@ -2049,6 +2050,7 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
    for (const auto& thunk_proto : thunk_sequence_proto) {
      *proto.add_thunks() = thunk_proto;
    }
@@ -89,7 +106,7 @@ index 942a6af6..7d8edeea 100644
  
    proto.set_module_name(module_name_);
    *proto.mutable_program_shape() = program_shape_.ToProto();
-@@ -2145,6 +2147,8 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+@@ -2252,6 +2254,8 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
  
    ThunkSequenceProto thunk_sequence_proto;
    *thunk_sequence_proto.mutable_thunks() = proto.thunks();
@@ -99,7 +116,7 @@ index 942a6af6..7d8edeea 100644
        ThunkSequence thunk_sequence,
        DeserializeThunkSequenceProto(thunk_sequence_proto, params.allocations,
 diff --git a/xla/backends/gpu/runtime/thunk.proto b/xla/backends/gpu/runtime/thunk.proto
-index 00e7dec4..7a64a6a9 100644
+index dcd6d9d3..f23d5b38 100644
 --- a/xla/backends/gpu/runtime/thunk.proto
 +++ b/xla/backends/gpu/runtime/thunk.proto
 @@ -391,6 +391,12 @@ message CustomCallThunkProto {
@@ -511,10 +528,10 @@ index 00000000..b78d59e2
 +}  // namespace
 +}  // namespace xla::gpu
 diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
-index d8278d26..6b9c6536 100644
+index 49102ea8..996cb19b 100644
 --- a/xla/pjrt/c/BUILD
 +++ b/xla/pjrt/c/BUILD
-@@ -689,6 +689,7 @@ cc_library(
+@@ -687,6 +687,7 @@ cc_library(
      deps = [
          "//xla/backends/gpu/runtime:gpu_aot_compilation_result",
          "//xla/backends/gpu/runtime:gpu_executable",
@@ -553,10 +570,10 @@ index a2dda2c2..d0c24148 100644
        [&](const xla::LocalExecutable& loaded) -> absl::Status {
          const auto* gpu_executable =
 diff --git a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
-index 599472c1..6086685f 100644
+index 4c88e1cb..ec152302 100644
 --- a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
 +++ b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
-@@ -2011,7 +2011,11 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
+@@ -2004,7 +2004,11 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
    program->format_size = kHloWithConfigFormat.size();
    PJRT_ASSIGN_OR_RETURN(std::shared_ptr<xla::HloModule> hlo_module,
                          GetOptimizedProgramModule(args));
@@ -569,23 +586,6 @@ index 599472c1..6086685f 100644
    if (program->code == nullptr) {
      program->code_size = proto.ByteSizeLong();
      if (program->code_size >= 2ull * 1024 * 1024 * 1024) {
-diff --git a/xla/service/gpu/gpu_executable.proto b/xla/service/gpu/gpu_executable.proto
-index 66787783..3809f358 100644
---- a/xla/service/gpu/gpu_executable.proto
-+++ b/xla/service/gpu/gpu_executable.proto
-@@ -144,5 +144,12 @@ message GpuExecutableProto {
-   // next ids, which a fork's field would meet.
-   optional MemoryLimitStopProto memory_limit_stop = 100001;
- 
-+  // The large payloads of `thunks`, each once however many thunks hold it: the
-+  // custom calls' string attributes and execution states
-+  // (CustomCallThunkProto's attribute_payloads, execution_state_payload) and
-+  // the custom kernels' loader specs (CustomKernelThunkProto's
-+  // kernel_spec_payload).
-+  repeated bytes thunk_payloads = 100002;
-+
-   reserved 7;
- }
 diff --git a/xla/util/split_proto/split_gpu_executable_writer.cc b/xla/util/split_proto/split_gpu_executable_writer.cc
 index c1775c5a..b3707603 100644
 --- a/xla/util/split_proto/split_gpu_executable_writer.cc
@@ -648,7 +648,7 @@ index c1775c5a..b3707603 100644
    if (!record_writer.Close()) {
      return record_writer.status();
 diff --git a/xla/util/split_proto/split_gpu_executable_writer_test.cc b/xla/util/split_proto/split_gpu_executable_writer_test.cc
-index 1002eab6..aa94b9d9 100644
+index 49833d46..b06418a9 100644
 --- a/xla/util/split_proto/split_gpu_executable_writer_test.cc
 +++ b/xla/util/split_proto/split_gpu_executable_writer_test.cc
 @@ -114,6 +114,32 @@ TEST(SplitGpuExecutableWriterTest, WriteSplitGpuExecutableWithoutHloModule) {

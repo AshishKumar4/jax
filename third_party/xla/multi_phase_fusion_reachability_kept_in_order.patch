@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/hlo/transforms/fusion/BUILD b/xla/backends/gpu/hlo/transforms/fusion/BUILD
-index 636c1bb4..7eecea05 100644
+index 7bd33f8a..1f6d7b2e 100644
 --- a/xla/backends/gpu/hlo/transforms/fusion/BUILD
 +++ b/xla/backends/gpu/hlo/transforms/fusion/BUILD
-@@ -551,7 +551,7 @@ cc_library(
+@@ -552,7 +552,7 @@ cc_library(
          "//xla/backends/gpu/hlo/analysis:gpu_fusible",
          "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
          "//xla/codegen:ir_emission_utils",
@@ -11,7 +11,7 @@ index 636c1bb4..7eecea05 100644
          "//xla/hlo/ir:hlo",
          "//xla/hlo/pass:hlo_pass",
          "//xla/service/gpu:backend_configs_cc",
-@@ -560,6 +560,7 @@ cc_library(
+@@ -561,6 +561,7 @@ cc_library(
          "@com_google_absl//absl/algorithm:container",
          "@com_google_absl//absl/container:flat_hash_map",
          "@com_google_absl//absl/container:flat_hash_set",
@@ -196,7 +196,7 @@ index b408069f..a79b5beb 100644
    }
  
 diff --git a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
-index 7d78e1a9..9c57cffc 100644
+index d9b63db5..9612d1df 100644
 --- a/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/fusion/multi_phase_fusion_test.cc
 @@ -663,6 +663,84 @@ ENTRY main {

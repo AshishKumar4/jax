@@ -126,7 +126,7 @@ index 0348effa..93c4b490 100644
    auto* indices_mask_without_padding =
        parent->AddInstruction(HloInstruction::CreateCompare(
 diff --git a/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc b/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc
-index 1660697d..9a4277be 100644
+index 1660697d..d533b959 100644
 --- a/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/scatter_determinism_expander_test.cc
 @@ -27,6 +27,7 @@ limitations under the License.

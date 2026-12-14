@@ -1,11 +1,11 @@
 diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
-index 6b9c6536..70238bdd 100644
+index 996cb19b..077696ed 100644
 --- a/xla/pjrt/c/BUILD
 +++ b/xla/pjrt/c/BUILD
 @@ -515,6 +515,8 @@ cc_library(
-         "//xla/tsl/framework:allocator",
          "//xla/tsl/platform:errors",
          "//xla/tsl/platform:statusor",
+         "//xla/tsl/util:no_cfi_call",
 +        "//xla/util/split_proto:split_message",
 +        "//xla/util/split_proto:split_proto_riegeli_options",
          "@com_google_absl//absl/base:core_headers",
@@ -20,10 +20,10 @@ index 6b9c6536..70238bdd 100644
          "@tsl//tsl/profiler/lib:context_types_hdrs",
          "@tsl//tsl/profiler/lib:traceme",
 diff --git a/xla/pjrt/c/pjrt_c_api_helpers.cc b/xla/pjrt/c/pjrt_c_api_helpers.cc
-index f9bf9abd..77e2aa57 100644
+index 0d66c0a8..cbfbb5b0 100644
 --- a/xla/pjrt/c/pjrt_c_api_helpers.cc
 +++ b/xla/pjrt/c/pjrt_c_api_helpers.cc
-@@ -71,6 +71,8 @@ namespace pjrt {
+@@ -70,6 +70,8 @@ namespace pjrt {
  constinit const absl::string_view kHloFormat = "hlo";
  constinit const absl::string_view kMlirFormat = "mlir";
  constinit const absl::string_view kHloWithConfigFormat = "hlo_with_config";
@@ -47,7 +47,7 @@ index c9099bab..757a5604 100644
  using PJRT_ClientDeleter = std::function<void(PJRT_Client*)>;
  
 diff --git a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
-index 6086685f..f7ecde97 100644
+index ec152302..eaefc4eb 100644
 --- a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
 +++ b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
 @@ -19,6 +19,7 @@ limitations under the License.
@@ -66,16 +66,16 @@ index 6086685f..f7ecde97 100644
  #include "tsl/profiler/lib/connected_traceme.h"
  #include "tsl/profiler/lib/context_types.h"
  #include "tsl/profiler/lib/traceme.h"
-@@ -90,6 +92,8 @@ limitations under the License.
- #include "xla/tsl/platform/errors.h"
+@@ -91,6 +93,8 @@ limitations under the License.
  #include "xla/tsl/platform/statusor.h"
+ #include "xla/tsl/util/no_cfi_call.h"
  #include "xla/util.h"
 +#include "xla/util/split_proto/split_message.h"
 +#include "xla/util/split_proto/split_proto_riegeli_options.h"
  #include "xla/xla.pb.h"
  #include "xla/xla_data.pb.h"
  
-@@ -2007,8 +2011,6 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
+@@ -2000,8 +2004,6 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
      PJRT_Executable_OptimizedProgram_Args* args) {
    PJRT_RETURN_IF_ERROR(VerifyOptimizedProgramArgs(args));
    PJRT_Program* program = args->program;
@@ -84,7 +84,7 @@ index 6086685f..f7ecde97 100644
    PJRT_ASSIGN_OR_RETURN(std::shared_ptr<xla::HloModule> hlo_module,
                          GetOptimizedProgramModule(args));
    // Each distinct backend config once, as in a serialized executable: a large
-@@ -2016,28 +2018,35 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
+@@ -2009,28 +2011,35 @@ PJRT_Error* PJRT_Executable_OptimizedProgram(
    // many sites, past what a proto holds once per site.
    xla::HloModuleProtoWithConfig proto = hlo_module->ToProtoWithConfig(
        xla::HloProtoOptions{/*deduplicate_backend_config=*/true});
@@ -160,7 +160,7 @@ index a5892153..2fb96eea 100644
  )
  
 diff --git a/xla/pjrt/c_api_client/pjrt_c_api_client.cc b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
-index ae9b3cf1..81bbbeb9 100644
+index 930b6673..dcb6caf8 100644
 --- a/xla/pjrt/c_api_client/pjrt_c_api_client.cc
 +++ b/xla/pjrt/c_api_client/pjrt_c_api_client.cc
 @@ -51,6 +51,7 @@ limitations under the License.
@@ -179,7 +179,7 @@ index ae9b3cf1..81bbbeb9 100644
  #include "xla/xla.pb.h"
  #include "xla/xla_data.pb.h"
  
-@@ -2937,9 +2939,7 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
+@@ -2936,9 +2938,7 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
    RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Executable_OptimizedProgram(&args),
                                c_api);
  
@@ -189,7 +189,7 @@ index ae9b3cf1..81bbbeb9 100644
    std::string code(code_size, ' ');
    args.program->code = code.data();
    RETURN_STATUS_IF_PJRT_ERROR(c_api->PJRT_Executable_OptimizedProgram(&args),
-@@ -2947,9 +2947,11 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
+@@ -2946,9 +2946,11 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
  
    absl::string_view program_format(program.format, program.format_size);
    if (program_format != ::pjrt::kHloWithConfigFormat &&
@@ -202,7 +202,7 @@ index ae9b3cf1..81bbbeb9 100644
          program_format);
    }
  
-@@ -2969,7 +2971,11 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
+@@ -2968,7 +2970,11 @@ absl::StatusOr<std::shared_ptr<HloModule>> PjRtCApiExecutable::GetHloModule()
    }
  
    HloModuleProtoWithConfig proto;
@@ -216,7 +216,7 @@ index ae9b3cf1..81bbbeb9 100644
    }
    return HloModule::CreateFromProtoWithConfig(proto,
 diff --git a/xla/util/split_proto/BUILD b/xla/util/split_proto/BUILD
-index c97b0338..340a1531 100644
+index 7e076513..c3879bd9 100644
 --- a/xla/util/split_proto/BUILD
 +++ b/xla/util/split_proto/BUILD
 @@ -69,6 +69,7 @@ cc_library(

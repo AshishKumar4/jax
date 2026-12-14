@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/thunk_emitter/BUILD b/xla/backends/gpu/thunk_emitter/BUILD
-index 01ce39f9..7db3c0a6 100644
+index 43e7abfe..bc1add06 100644
 --- a/xla/backends/gpu/thunk_emitter/BUILD
 +++ b/xla/backends/gpu/thunk_emitter/BUILD
 @@ -315,6 +315,8 @@ cc_library(
@@ -20,7 +20,7 @@ index 01ce39f9..7db3c0a6 100644
  )
  
 diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
-index 10dd4b82..1d605239 100644
+index 65538f54..d99df11f 100644
 --- a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
 +++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
 @@ -74,6 +74,7 @@ limitations under the License.
@@ -31,7 +31,7 @@ index 10dd4b82..1d605239 100644
  #include "tsl/platform/human_readable_json.h"
  #include "tsl/platform/path.h"
  #include "tsl/profiler/lib/scoped_annotation.h"
-@@ -161,6 +162,7 @@ limitations under the License.
+@@ -166,6 +167,7 @@ limitations under the License.
  #include "xla/core/host_offloading/host_offloading_executable.pb.h"
  #include "xla/ffi/attribute_map.h"
  #include "xla/ffi/attributes.h"
@@ -291,7 +291,7 @@ index 2c55ba43..3dad4a15 100644
  
    absl::StatusOr<ThunkSequence> EmitTriangularSolveCustomCall(
 diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc
-index ea643e74..2519b238 100644
+index e52107cd..a46f668f 100644
 --- a/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc
 +++ b/xla/backends/gpu/thunk_emitter/thunk_emitter_test.cc
 @@ -35,6 +35,7 @@ limitations under the License.
@@ -447,10 +447,10 @@ index 517f6fd9..15fd9da6 100644
  }
  
 diff --git a/xla/service/gpu/BUILD b/xla/service/gpu/BUILD
-index 9b944ebd..8d23a573 100644
+index beaf8c4f..f059d488 100644
 --- a/xla/service/gpu/BUILD
 +++ b/xla/service/gpu/BUILD
-@@ -742,3 +742,39 @@ cc_library(
+@@ -319,3 +319,39 @@ cc_library(
          "//xla/service:symbol_repository",
      ],
  )

@@ -1,8 +1,8 @@
 diff --git a/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc b/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
-index 1e4b341c..bdd608c6 100644
+index f5a5596b..e1019ac0 100644
 --- a/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
 +++ b/xla/hlo/transforms/simplifiers/algebraic_simplifier.cc
-@@ -534,6 +534,19 @@ bool HasNegativePadding(const PaddingConfig& config) {
+@@ -535,6 +535,19 @@ bool HasNegativePadding(const PaddingConfig& config) {
                          });
  }
  
@@ -22,7 +22,7 @@ index 1e4b341c..bdd608c6 100644
  }  // namespace
  
  bool AlgebraicSimplifierVisitor::IsNonNegative(
-@@ -9642,6 +9655,19 @@ absl::Status AlgebraicSimplifierVisitor::HandleReducePrecision(
+@@ -9647,6 +9660,19 @@ absl::Status AlgebraicSimplifierVisitor::HandleReducePrecision(
            primitive_util::ExponentWidth(element_type) &&
        reduce_precision->mantissa_bits() + 1 ==
            primitive_util::SignificandWidth(element_type)) {
@@ -43,7 +43,7 @@ index 1e4b341c..bdd608c6 100644
          /*old_instruction=*/hlo,
          /*new_instruction=*/reduce_precision->mutable_operand(0));
 diff --git a/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc b/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
-index 8aef3cb1..e032f08a 100644
+index c2b8432c..c0287dc5 100644
 --- a/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
 +++ b/xla/hlo/transforms/simplifiers/algebraic_simplifier_test.cc
 @@ -76,6 +76,17 @@ limitations under the License.
@@ -64,7 +64,7 @@ index 8aef3cb1..e032f08a 100644
  namespace xla {
  namespace {
  
-@@ -16525,6 +16536,40 @@ TEST_F(AlgebraicSimplifierTest,
+@@ -16540,6 +16551,40 @@ TEST_F(AlgebraicSimplifierTest,
                GmockMatch(m::Parameter()));
  }
  

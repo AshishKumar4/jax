@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/core/autotuner/cudnn.cc b/xla/backends/gpu/core/autotuner/cudnn.cc
-index 7fc006d6..50415cb2 100644
+index 129e5125..a9c54681 100644
 --- a/xla/backends/gpu/core/autotuner/cudnn.cc
 +++ b/xla/backends/gpu/core/autotuner/cudnn.cc
 @@ -427,13 +427,13 @@ absl::StatusOr<std::unique_ptr<BackendConfig>> CudnnBackend::GetDefaultConfig(

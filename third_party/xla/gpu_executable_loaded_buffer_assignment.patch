@@ -1,8 +1,8 @@
 diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
-index e32157a0..942a6af6 100644
+index dc4f3b2c..607ed672 100644
 --- a/xla/backends/gpu/runtime/gpu_executable.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable.cc
-@@ -2186,6 +2186,11 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
+@@ -2293,6 +2293,11 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
        params.executable_abi_version,
        se::ExecutableAbiVersion::FromProto(proto.executable_abi_version()));
  
@@ -15,10 +15,10 @@ index e32157a0..942a6af6 100644
  }
  
 diff --git a/xla/backends/gpu/runtime/gpu_executable_test.cc b/xla/backends/gpu/runtime/gpu_executable_test.cc
-index 06309ae3..0ffddaa5 100644
+index ccbfe105..236075d1 100644
 --- a/xla/backends/gpu/runtime/gpu_executable_test.cc
 +++ b/xla/backends/gpu/runtime/gpu_executable_test.cc
-@@ -963,6 +963,47 @@ TEST_F(GpuExecutableTest, ProtoConversion) {
+@@ -971,6 +971,47 @@ TEST_F(GpuExecutableTest, ProtoConversion) {
              4);
  }
  

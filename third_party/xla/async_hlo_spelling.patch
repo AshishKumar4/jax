@@ -30,7 +30,7 @@ index 78bc5f24..e1c9bdc2 100644
    //   1. This is a main-thread async computation.
    //   2. It is not a collectives group computation (unique caller with
 diff --git a/xla/hlo/ir/hlo_instruction.cc b/xla/hlo/ir/hlo_instruction.cc
-index 20e5fd83..d1513023 100644
+index 7cef48a4..f66d5c2f 100644
 --- a/xla/hlo/ir/hlo_instruction.cc
 +++ b/xla/hlo/ir/hlo_instruction.cc
 @@ -4348,7 +4348,7 @@ void HloInstruction::PrintWithCanonicalNameMap(
@@ -52,10 +52,10 @@ index 20e5fd83..d1513023 100644
            printer->Append("calls=");
            PrintNameInternal(printer, async_wrapped_computation()->name(),
 diff --git a/xla/hlo/ir/hlo_instructions.cc b/xla/hlo/ir/hlo_instructions.cc
-index 5f5096a5..9053b561 100644
+index 0e0bd896..56de7591 100644
 --- a/xla/hlo/ir/hlo_instructions.cc
 +++ b/xla/hlo/ir/hlo_instructions.cc
-@@ -827,7 +827,7 @@ void HloAsyncStartInstruction::PrintExtraAttributesImpl(
+@@ -814,7 +814,7 @@ void HloAsyncStartInstruction::PrintExtraAttributesImpl(
      });
    }
    if (options.syntax_sugar_async_ops() &&
@@ -65,7 +65,7 @@ index 5f5096a5..9053b561 100644
      nested_options.set_print_frontend_attributes(!has_frontend_attributes());
      async_wrapped_instruction()->PrintExtraAttributes(printer, nested_options);
 diff --git a/xla/hlo/ir/hlo_module.cc b/xla/hlo/ir/hlo_module.cc
-index df10a206..fb67bbd1 100644
+index f04f9dd4..dad25d4d 100644
 --- a/xla/hlo/ir/hlo_module.cc
 +++ b/xla/hlo/ir/hlo_module.cc
 @@ -544,7 +544,7 @@ void HloModule::PrintComputations(Printer* printer,
@@ -117,10 +117,10 @@ index 4745c244..e14edbca 100644
          "//xla/tsl/platform:test_main",
          "//xla/tsl/util/proto:proto_matchers",
 diff --git a/xla/hlo/parser/hlo_parser.cc b/xla/hlo/parser/hlo_parser.cc
-index c239afaf..d37878a1 100644
+index 188c6c80..991e3098 100644
 --- a/xla/hlo/parser/hlo_parser.cc
 +++ b/xla/hlo/parser/hlo_parser.cc
-@@ -8463,12 +8463,7 @@ bool HloParserImpl::ParseOpcode(
+@@ -8474,12 +8474,7 @@ bool HloParserImpl::ParseOpcode(
          // These ops do not support async wrapping.
          // TODO(b/319466293): Remove this logic once these opcodes are migrated.
          if (status_or_result.ok() &&
@@ -135,7 +135,7 @@ index c239afaf..d37878a1 100644
            return false;
          }
 diff --git a/xla/hlo/parser/hlo_parser_test.cc b/xla/hlo/parser/hlo_parser_test.cc
-index cd179f1d..2e7601e1 100644
+index a39e0286..24c26d97 100644
 --- a/xla/hlo/parser/hlo_parser_test.cc
 +++ b/xla/hlo/parser/hlo_parser_test.cc
 @@ -65,12 +65,24 @@ limitations under the License.

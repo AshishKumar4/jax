@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc b/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc
-index 189f4cd9..c6cd3087 100644
+index c3fa6f0b..2a96a337 100644
 --- a/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc
 +++ b/xla/backends/gpu/hlo/transforms/fusion/multi_output_fusion.cc
 @@ -396,6 +396,17 @@ FusionDecision CanFuseSiblings(const HloInstruction& sibling_consumer_1,

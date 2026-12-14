@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
-index 41944c9b..d5857e1b 100644
+index 6101fca3..9f54850a 100644
 --- a/xla/backends/gpu/runtime/BUILD
 +++ b/xla/backends/gpu/runtime/BUILD
 @@ -678,6 +678,7 @@ cc_library(
@@ -11,7 +11,7 @@ index 41944c9b..d5857e1b 100644
          "@com_google_absl//absl/base:core_headers",
          "@com_google_absl//absl/functional:function_ref",
 diff --git a/xla/backends/gpu/runtime/command_buffer_thunk.cc b/xla/backends/gpu/runtime/command_buffer_thunk.cc
-index 61cfbe7b..b8339832 100644
+index cf1dc961..78dcac9e 100644
 --- a/xla/backends/gpu/runtime/command_buffer_thunk.cc
 +++ b/xla/backends/gpu/runtime/command_buffer_thunk.cc
 @@ -16,6 +16,7 @@ limitations under the License.
@@ -148,7 +148,7 @@ index 61cfbe7b..b8339832 100644
      se::StreamExecutor* executor, const ExecutorCommandBuffer* cmd_buffer,
      const CollectiveMemory* collective_memory) {
 diff --git a/xla/backends/gpu/runtime/command_buffer_thunk.h b/xla/backends/gpu/runtime/command_buffer_thunk.h
-index fffd07f7..fb1a210a 100644
+index c32eeb7b..cc0a8315 100644
 --- a/xla/backends/gpu/runtime/command_buffer_thunk.h
 +++ b/xla/backends/gpu/runtime/command_buffer_thunk.h
 @@ -204,6 +204,12 @@ class CommandBufferThunk : public Thunk {
@@ -193,7 +193,7 @@ index fffd07f7..fb1a210a 100644
  };
  
 diff --git a/xla/backends/gpu/runtime/command_buffer_thunk_test.cc b/xla/backends/gpu/runtime/command_buffer_thunk_test.cc
-index 7c7948e6..9671dc05 100644
+index a58afdb1..a4701c88 100644
 --- a/xla/backends/gpu/runtime/command_buffer_thunk_test.cc
 +++ b/xla/backends/gpu/runtime/command_buffer_thunk_test.cc
 @@ -2044,7 +2044,8 @@ TEST(CommandBufferThunkTest, DynamicWarmupRequestInPrepare) {

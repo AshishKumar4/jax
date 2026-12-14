@@ -36,7 +36,7 @@ index 00000000..a8bcc713
 +     const auto numOperands = op.getNumOperands();
 +     const auto numOperandPairs = numOperands / pairSize;
 diff --git a/third_party/stablehlo/workspace.bzl b/third_party/stablehlo/workspace.bzl
-index 7db0d493..6bf997f9 100644
+index 1b1f6c2e..e40c1162 100644
 --- a/third_party/stablehlo/workspace.bzl
 +++ b/third_party/stablehlo/workspace.bzl
 @@ -28,5 +28,6 @@ def repo():

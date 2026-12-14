@@ -17,7 +17,7 @@ index 00000000..8f748e9e
 +   default:
 +     return false;
 diff --git a/third_party/llvm/workspace.bzl b/third_party/llvm/workspace.bzl
-index 32afd1ee..5b6ed258 100644
+index 54724ef0..ce6d296f 100644
 --- a/third_party/llvm/workspace.bzl
 +++ b/third_party/llvm/workspace.bzl
 @@ -36,6 +36,7 @@ def repo(name):
@@ -29,10 +29,10 @@ index 32afd1ee..5b6ed258 100644
          link_files = {"//third_party/llvm:run_lit.sh": "mlir/run_lit.sh"},
      )
 diff --git a/xla/backends/cpu/codegen/BUILD b/xla/backends/cpu/codegen/BUILD
-index 8bec14d4..95803842 100644
+index 30160c16..12b9f7cf 100644
 --- a/xla/backends/cpu/codegen/BUILD
 +++ b/xla/backends/cpu/codegen/BUILD
-@@ -300,6 +300,7 @@ cc_library(
+@@ -323,6 +323,7 @@ cc_library(
          "//xla/codegen:llvm_kernel_source",
          "//xla/codegen:mlir_kernel_source",
          "//xla/codegen:trace_pass_instrumentation",
@@ -226,10 +226,10 @@ index 2b78fd17..aad9b4fc 100644
  // outside the subgraph. By default, the caller subgraph will be determined by
  // searching in 'computation' for the subgraph that contains 'instr'. If
 diff --git a/xla/codegen/xtile/codegen/emitter_helpers.cc b/xla/codegen/xtile/codegen/emitter_helpers.cc
-index 464ae461..1b54c28b 100644
+index 8bd7cd81..d67a86f9 100644
 --- a/xla/codegen/xtile/codegen/emitter_helpers.cc
 +++ b/xla/codegen/xtile/codegen/emitter_helpers.cc
-@@ -833,11 +833,13 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
+@@ -841,11 +841,13 @@ absl::StatusOr<Value> EmitElementwise(mlir::ImplicitLocOpBuilder& b,
            return ma::OrIOp::create(b, inputs[0], inputs[1]);
          }
        }
@@ -261,7 +261,7 @@ index cbb15838..56067b11 100644
        }
      } else {
 diff --git a/xla/hlo/ir/hlo_instruction.cc b/xla/hlo/ir/hlo_instruction.cc
-index 6b273183..20e5fd83 100644
+index c27bb216..7cef48a4 100644
 --- a/xla/hlo/ir/hlo_instruction.cc
 +++ b/xla/hlo/ir/hlo_instruction.cc
 @@ -3406,6 +3406,13 @@ bool HloInstruction::IdenticalInternal(

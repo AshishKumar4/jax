@@ -1,5 +1,5 @@
 diff --git a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
-index 9a70f8dd..2c18d616 100644
+index e80d33dd..26f77c61 100644
 --- a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
 +++ b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
 @@ -18,6 +18,7 @@ limitations under the License.
@@ -10,7 +10,7 @@ index 9a70f8dd..2c18d616 100644
  #include <vector>
  
  #include "absl/container/flat_hash_map.h"
-@@ -563,9 +564,8 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
+@@ -582,9 +583,8 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
  
      ABSL_ASSIGN_OR_RETURN(const std::string fingerprint_without_workspace,
                            FingerprintWithBackendConfig<GpuBackendConfig>(*hlo));
@@ -22,7 +22,7 @@ index 9a70f8dd..2c18d616 100644
        ABSL_ASSIGN_OR_RETURN(
            se::dnn::DnnSupport * dnn_support,
            ResolveCudnnSupport(hlo->GetModule()->config().debug_options(),
-@@ -578,8 +578,14 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
+@@ -597,8 +597,14 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
                                      DynCast<HloCustomCallInstruction>(hlo)));
  
        const int64_t workspace_size = graph.Graph().get_workspace_size();
@@ -39,7 +39,7 @@ index 9a70f8dd..2c18d616 100644
        AddWorkspace(*hlo, workspace_size);
  
        std::vector<uint8_t> serialized_graph;
-@@ -594,7 +600,8 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
+@@ -613,7 +619,8 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
                        serialized_graph.size());
      } else {
        VLOG(4) << "Cache hit.";
@@ -49,7 +49,7 @@ index 9a70f8dd..2c18d616 100644
      }
  
      MarkAsChanged();
-@@ -605,7 +612,14 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
+@@ -624,7 +631,14 @@ class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {
    se::StreamExecutor* stream_exec_;
    const se::DeviceDescription& gpu_device_info_;
    BinaryMap& compilation_results_;

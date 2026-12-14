@@ -365,10 +365,10 @@ index 0f40fccb..8cb7285c 100644
  
  // An executable's metadata: its compiled memory stats, the buffer assignment
 diff --git a/xla/python/BUILD b/xla/python/BUILD
-index 4bfd9a66..680fe1dc 100644
+index 17d5dab4..ee6d2a0c 100644
 --- a/xla/python/BUILD
 +++ b/xla/python/BUILD
-@@ -685,6 +685,7 @@ cc_library(
+@@ -688,6 +688,7 @@ cc_library(
          "//xla/tsl/platform:env",
          "//xla/tsl/platform:types",
          "//xla/tsl/profiler/convert:xla_op_utils",

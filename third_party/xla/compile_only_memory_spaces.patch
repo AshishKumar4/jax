@@ -1,8 +1,8 @@
 diff --git a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
-index c7b12ea1..599472c1 100644
+index 90e6410d..4c88e1cb 100644
 --- a/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
 +++ b/xla/pjrt/c/pjrt_c_api_wrapper_impl.cc
-@@ -1672,6 +1672,19 @@ PJRT_Error* PJRT_DeviceDescription_DebugString(
+@@ -1665,6 +1665,19 @@ PJRT_Error* PJRT_DeviceDescription_DebugString(
    return nullptr;
  }
  
@@ -22,7 +22,7 @@ index c7b12ea1..599472c1 100644
  PJRT_Error* PJRT_DeviceDescription_MemoryDescriptions(
      PJRT_DeviceDescription_MemoryDescriptions_Args* args) {
    PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
-@@ -1682,11 +1695,11 @@ PJRT_Error* PJRT_DeviceDescription_MemoryDescriptions(
+@@ -1675,11 +1688,11 @@ PJRT_Error* PJRT_DeviceDescription_MemoryDescriptions(
    absl::Span<const xla::PjRtMemorySpaceDescription* const> memory_spaces =
        args->device_description->device_description->memory_spaces();
  
@@ -38,7 +38,7 @@ index c7b12ea1..599472c1 100644
  
    absl::StatusOr<const xla::PjRtMemorySpaceDescription*> default_memory =
        args->device_description->device_description->default_memory_space();
-@@ -1718,11 +1731,16 @@ PJRT_Error* PJRT_MemoryDescription_Kind(
+@@ -1711,11 +1724,16 @@ PJRT_Error* PJRT_MemoryDescription_Kind(
    PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
        "PJRT_MemoryDescription_Kind_Args",
        PJRT_MemoryDescription_Kind_Args_STRUCT_SIZE, args->struct_size));
@@ -58,7 +58,7 @@ index c7b12ea1..599472c1 100644
    return nullptr;
  }
  
-@@ -3676,6 +3694,8 @@ static void PopulatePjrtClientDevices(PJRT_Client* c_client) {
+@@ -3671,6 +3689,8 @@ static void PopulatePjrtClientDevices(PJRT_Client* c_client) {
      c_device->client = c_client;
      c_device->description.attributes =
          PopulatePjrtAttributes(device->description().Attributes());
@@ -67,7 +67,7 @@ index c7b12ea1..599472c1 100644
      c_client->devices.push_back(c_device);
      if (device->IsAddressable()) {
        c_client->addressable_devices.push_back(c_device);
-@@ -3775,6 +3795,8 @@ PJRT_TopologyDescription* CreateWrapperDeviceTopology(
+@@ -3769,6 +3789,8 @@ PJRT_TopologyDescription* CreateWrapperDeviceTopology(
          &c_topology->descriptions.back());
      c_topology->descriptions.back().attributes =
          PopulatePjrtAttributes(description->Attributes());
@@ -77,7 +77,7 @@ index c7b12ea1..599472c1 100644
    c_topology->attributes =
        PopulatePjrtAttributes(c_topology->topology->Attributes());
 diff --git a/xla/pjrt/c/pjrt_c_api_wrapper_impl.h b/xla/pjrt/c/pjrt_c_api_wrapper_impl.h
-index 3b955baa..ae96dc52 100644
+index c010fa34..5d0dae4c 100644
 --- a/xla/pjrt/c/pjrt_c_api_wrapper_impl.h
 +++ b/xla/pjrt/c/pjrt_c_api_wrapper_impl.h
 @@ -88,9 +88,6 @@ struct PJRT_Client {
@@ -102,10 +102,10 @@ index 3b955baa..ae96dc52 100644
  
  // PJRT_Devices are owned by their corresponding PJRT_Client.
 diff --git a/xla/pjrt/gpu/se_gpu_pjrt_client.cc b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
-index 94a47f0d..c877dd17 100644
+index a8bf53d5..cae9b3a7 100644
 --- a/xla/pjrt/gpu/se_gpu_pjrt_client.cc
 +++ b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
-@@ -2284,27 +2284,34 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
+@@ -2395,27 +2395,34 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
    std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
    devices_copy.reserve(devices.size());
    std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;
@@ -282,10 +282,10 @@ index 7f3b9ae5..f002d224 100644
    std::shared_ptr<xla::GpuTopology> gpu_topology =
        std::make_shared<xla::GpuTopology>(
 diff --git a/xla/pjrt/se/BUILD b/xla/pjrt/se/BUILD
-index cc63c753..115d0f06 100644
+index 249eaeac..5c69fe85 100644
 --- a/xla/pjrt/se/BUILD
 +++ b/xla/pjrt/se/BUILD
-@@ -393,6 +393,8 @@ cc_library(
+@@ -403,6 +403,8 @@ cc_library(
          "//xla/pjrt:pjrt_device_description",
          "//xla/pjrt:utils",
          "@com_google_absl//absl/container:flat_hash_map",
