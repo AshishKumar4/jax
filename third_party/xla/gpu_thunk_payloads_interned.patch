@@ -528,7 +528,7 @@ index 00000000..b78d59e2
 +}  // namespace
 +}  // namespace xla::gpu
 diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
-index 49102ea8..996cb19b 100644
+index 6109219f..bb1b4090 100644
 --- a/xla/pjrt/c/BUILD
 +++ b/xla/pjrt/c/BUILD
 @@ -687,6 +687,7 @@ cc_library(

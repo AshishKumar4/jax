@@ -43,7 +43,7 @@ index 1d0dbd92..318d2c66 100644
      return definition_plan_;
    }
 diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
-index f7a3ce71..49102ea8 100644
+index f7a3ce71..6109219f 100644
 --- a/xla/pjrt/c/BUILD
 +++ b/xla/pjrt/c/BUILD
 @@ -685,6 +685,10 @@ cc_library(
@@ -79,11 +79,21 @@ index f7a3ce71..49102ea8 100644
          ":pjrt_c_api_hdrs",
          ":pjrt_c_api_helpers",
          ":pjrt_c_api_test_base",
+@@ -849,7 +857,9 @@ xla_test(
+         "//xla/pjrt/proto:executable_metadata_proto_cc",
+         "//xla/service:hlo_proto_cc",
+         "//xla/tsl/platform:statusor",
++        "@com_google_absl//absl/strings",
+         "@com_google_googletest//:gtest_main",
++        "@com_google_protobuf//:protobuf",
+     ],
+ )
+ 
 diff --git a/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc b/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc
-index 9d30514e..9af7b664 100644
+index 9d30514e..f2955350 100644
 --- a/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc
 +++ b/xla/pjrt/c/pjrt_c_api_gpu_executable_metadata_test.cc
-@@ -14,13 +14,20 @@ limitations under the License.
+@@ -14,17 +14,26 @@ limitations under the License.
  ==============================================================================*/
  
  #include <memory>
@@ -93,6 +103,7 @@ index 9d30514e..9af7b664 100644
  
  #include <gtest/gtest.h>
 +#include "absl/status/status.h"
++#include "absl/strings/str_join.h"
 +#include "absl/strings/string_view.h"
  #include "xla/pjrt/c/pjrt_c_api.h"
  #include "xla/pjrt/c/pjrt_c_api_gpu.h"
@@ -104,7 +115,12 @@ index 9d30514e..9af7b664 100644
  #include "xla/pjrt/extensions/executable_metadata/executable_metadata_extension.h"
  #include "xla/pjrt/proto/executable_metadata.pb.h"
  #include "xla/service/hlo.pb.h"
-@@ -73,5 +80,64 @@ TEST_F(PjrtCApiGpuExecutableMetadataTest,
+ #include "xla/tsl/platform/statusor.h"
++#include "google/protobuf/descriptor.h"
+ 
+ namespace pjrt {
+ namespace {
+@@ -73,5 +82,77 @@ TEST_F(PjrtCApiGpuExecutableMetadataTest,
    EXPECT_GT(assignment.logical_buffers_size(), 0);
  }
  
@@ -129,19 +145,32 @@ index 9d30514e..9af7b664 100644
 +  ASSERT_EQ(extension->get_carried_thunks(&args), nullptr);
 +
 +  // The test's program launches its computation as a kernel: each carried
-+  // thunk is a thunk of its own, none a sequence, the kernel's named.
++  // thunk is a thunk of its own, none a sequence, the kernel's named. XLA's
++  // fusion emitters launch a kernel as a custom kernel thunk (a shared cubin's
++  // loader spec names it); a kernel thunk names its own.
 +  ASSERT_FALSE(carried.empty());
 +  bool launches_a_kernel = false;
++  std::vector<std::string> kinds;
 +  for (const auto& [kernel_name, serialized] : carried) {
 +    xla::gpu::ThunkProto thunk;
 +    ASSERT_TRUE(thunk.ParseFromString(serialized));
 +    EXPECT_FALSE(thunk.has_sequential_thunk());
++    const google::protobuf::FieldDescriptor* kind =
++        thunk.GetReflection()->GetOneofFieldDescriptor(
++            thunk, thunk.GetDescriptor()->FindOneofByName("impl"));
++    kinds.push_back(kind == nullptr ? "none" : std::string(kind->name()));
 +    if (thunk.has_kernel_thunk()) {
 +      EXPECT_EQ(kernel_name, thunk.kernel_thunk().kernel_name());
 +      launches_a_kernel = true;
++    } else if (thunk.has_custom_kernel_thunk()) {
++      EXPECT_EQ(kernel_name, thunk.custom_kernel_thunk()
++                                 .custom_kernel()
++                                 .kernel_spec()
++                                 .kernel_name());
++      launches_a_kernel = true;
 +    }
 +  }
-+  EXPECT_TRUE(launches_a_kernel);
++  EXPECT_TRUE(launches_a_kernel) << absl::StrJoin(kinds, ", ");
 +}
 +
 +TEST(CarriedThunksTest, AKernelADynamicSliceFusionEmbedsIsCarriedByName) {

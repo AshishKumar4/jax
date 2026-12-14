@@ -1,5 +1,5 @@
 diff --git a/xla/pjrt/c/BUILD b/xla/pjrt/c/BUILD
-index 996cb19b..077696ed 100644
+index bb1b4090..1ca598b4 100644
 --- a/xla/pjrt/c/BUILD
 +++ b/xla/pjrt/c/BUILD
 @@ -515,6 +515,8 @@ cc_library(
