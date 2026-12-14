@@ -1092,6 +1092,36 @@ class InterpretTest(jtu.JaxTestCase):
     acc = jax.device_put(jnp.full((8, 128), 2.0, dtype=jnp.float32), sharded)
     np.testing.assert_array_equal(accumulate(x, acc), x + acc)
 
+  def test_vmap_batches_an_operand_aliased_to_its_output(self):
+    # mpmd_map's batching rule batches an unbatched operand aliased to an
+    # output, as every output is batched.
+    kernel = self._accumulating_kernel()
+    xs = jnp.ones((3, 8, 128), dtype=jnp.float32)
+    acc = jnp.full((8, 128), 2.0, dtype=jnp.float32)
+    np.testing.assert_array_equal(
+        jax.vmap(kernel, in_axes=(0, None))(xs, acc), xs + acc[None])
+
+  @parameterized.named_parameters(
+      ('negative_input_index', {-1: 0}, 'outside the range'),
+      ('input_index_past_the_operands', {2: 0}, 'outside the range'),
+      ('output_index_past_the_outputs', {1: 1}, 'outside the range'),
+      ('different_shapes', {0: 0}, 'different abstract value'),
+  )
+  def test_a_malformed_alias_is_refused(self, aliases, message):
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+        input_output_aliases=aliases,
+        interpret=pltpu.InterpretParams(),
+    )
+    def kernel(x_ref, acc_ref, o_ref):
+      pltpu.sync_copy(acc_ref, o_ref)
+
+    x = jnp.ones((8, 64), dtype=jnp.float32)
+    acc = jnp.full((8, 128), 2.0, dtype=jnp.float32)
+    with self.assertRaisesRegex(ValueError, message):
+      kernel(x, acc)
+
   def test_kernel_under_disable_jit(self):
     disable_jit_seen = []
 

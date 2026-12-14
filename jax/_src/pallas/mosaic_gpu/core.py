@@ -478,6 +478,18 @@ def kernel(
   @wrapper.def_vmap
   def _vmap_rule(axis_size, in_batched, *args):
     axis_name = object()
+    # Every output is batched, so an operand aliased to one is too.
+    flat_args, args_tree = tree_util.tree_flatten(args)
+    flat_batched = tree_util.tree_leaves(in_batched)
+    for index in input_output_aliases:
+      if not flat_batched[index]:
+        shape = tuple(flat_args[index].shape)
+        flat_args[index] = lax.broadcast_in_dim(
+            flat_args[index], (axis_size, *shape), tuple(range(1, len(shape) + 1))
+        )
+        flat_batched[index] = True
+    args = tuple(args_tree.unflatten(flat_args))
+    in_batched = type(in_batched)(args_tree.unflatten(flat_batched))
 
     def batched_body(*refs, **scratch_ref_kwargs):
       idx = lax.axis_index(axis_name)
@@ -505,6 +517,7 @@ def kernel(
     out = kernel(
         batched_body,
         out_type=tree_util.tree_map(add_batch_dim, out_type_),
+        input_output_aliases=input_output_aliases,
         scratch_types=scratch_types,
         compiler_params=compiler_params,
         cost_estimate=batched_cost_estimate,

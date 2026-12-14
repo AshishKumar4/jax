@@ -23,6 +23,7 @@ from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax._src import core as jax_core
 from jax._src import test_util as jtu
 from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic_gpu.interpret import interpret_pallas_call as mosaic_interpret
@@ -273,6 +274,39 @@ class InterpretTest(jtu.JaxTestCase):
 
     x = jnp.arange(128 * 64, dtype=jnp.float32).reshape(128, 64)
     np.testing.assert_array_equal(_kernel(x), (x * 2).at[:16, 8:24].set(0))
+
+  def _accumulating_kernel(self):
+    # The kernel adds its first operand into its second, which it writes in
+    # place as its output.
+    @functools.partial(
+        plgpu.kernel,
+        out_type=jax.ShapeDtypeStruct((128, 64), jnp.float32),
+        input_output_aliases={1: 0},
+        interpret=InterpretParams(),
+    )
+    def _kernel(x_ref, acc_ref, o_ref):
+      plgpu.store(o_ref, acc_ref[...] + x_ref[...], optimized=False)
+
+    return _kernel
+
+  def test_vmap_keeps_an_alias_of_an_unbatched_operand(self):
+    # Under vmap every output is batched, so the operand aliased to one is
+    # broadcast and batched with it, and the alias kept.
+    kernel = self._accumulating_kernel()
+    xs = jnp.arange(3 * 128 * 64, dtype=jnp.float32).reshape(3, 128, 64)
+    acc = jnp.full((128, 64), 2.0, dtype=jnp.float32)
+    batched = jax.vmap(kernel, in_axes=(0, None))
+
+    def aliases(jaxpr):
+      for eqn in jaxpr.eqns:
+        if 'input_output_aliases' in eqn.params:
+          yield dict(eqn.params['input_output_aliases'])
+        for sub in jax_core.jaxprs_in_params(eqn.params):
+          yield from aliases(sub)
+
+    self.assertEqual(
+        list(aliases(jax.make_jaxpr(batched)(xs, acc).jaxpr)), [{1: 0}])
+    np.testing.assert_array_equal(batched(xs, acc), xs + acc[None])
 
   @jtu.parameterized.parameters(False, True)
   def test_store_participates_in_race_detection(self, with_race):

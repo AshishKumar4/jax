@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import contextlib
 import functools
 import itertools as it
-from typing import Any, Hashable
+from typing import Any, Hashable, cast
 from collections.abc import Generator
 
 from jax._src import api
@@ -536,6 +536,17 @@ def _mpmd_map_batching_rule(
         **params,
     )
     return out, (None,) * len(out)
+
+  # Every output is batched along axis 0, so an operand aliased to one is too:
+  # broadcast where it is not batched, its batch axis moved to 0 where it is.
+  # Refs among the operands pass through as they are.
+  broadcast_args, dims = pallas_call._broadcast_input_output_aliases(
+      args,
+      dims,
+      input_output_aliases=tuple(input_output_aliases.items()),
+      axis_size=axis_data.size,
+  )
+  args = cast(Sequence[Any], broadcast_args)
 
   for jaxpr in jaxprs:
     for var, dim in zip(jaxpr.invars[: len(args)], dims):
@@ -1086,8 +1097,6 @@ def _mpmd_map(
       out_types
   )
   out_paths, flat_out_types = util.unzip2(flat_out_types_with_paths)
-  # TODO(sharadmv): Use out_paths for debugging info.
-  del out_paths
   flat_out_avals = tuple(
       map(pallas_core._convert_out_shape_to_aval, flat_out_types)
   )
@@ -1104,8 +1113,11 @@ def _mpmd_map(
               "Cannot pass the same ref into a mpmd map multiple times"
           )
         seen_ref_ids.add(id(arg))
-    # TODO(sharadmv): Use in_paths for debugging info.
     flat_avals = tuple(map(jax_core.typeof, flat_args))
+    in_paths = [path for path, _ in tree_util.tree_flatten_with_path(args)[0]]
+    pallas_call.check_input_output_aliases(
+        input_output_aliases, flat_avals, in_paths, flat_out_avals, out_paths
+    )
 
     external_meshes = []
     meshes = tuple(mesh for mesh, _ in meshes_and_fns)

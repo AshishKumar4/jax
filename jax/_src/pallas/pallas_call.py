@@ -385,6 +385,37 @@ def _batch_block_mapping(
                                index_map_out_tree=out_avals.tree)
 
 
+def check_input_output_aliases(
+    input_output_aliases: Mapping[int, int],
+    flat_in_avals: Sequence[Any],
+    in_paths: Sequence[tree_util.KeyPath],
+    flat_out_avals: Sequence[Any],
+    out_paths: Sequence[tree_util.KeyPath],
+) -> None:
+  """Refuses an alias of an input or output index out of range, or of an input
+  and an output of different shapes or dtypes."""
+  for i_idx, o_idx in input_output_aliases.items():
+    if i_idx not in range(len(flat_in_avals)):
+      raise ValueError(
+          f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' with "
+          f"input index {i_idx} outside the range "
+          f"[0, {len(flat_in_avals)})")
+    if o_idx not in range(len(flat_out_avals)):
+      raise ValueError(
+          f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' with "
+          f"output index {o_idx} outside the range "
+          f"[0, {len(flat_out_avals)})")
+    in_aval = flat_in_avals[i_idx]
+    out_aval = flat_out_avals[o_idx]
+    if in_aval.shape != out_aval.shape or in_aval.dtype != out_aval.dtype:  # pyrefly: ignore[missing-attribute]
+      raise ValueError(
+          f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' "
+          f"referring to input{tree_util.keystr(in_paths[i_idx])} with "
+          f"abstract value {in_aval} "
+          f"and to output{tree_util.keystr(out_paths[o_idx])} with "
+          f"a different abstract value {out_aval}.")
+
+
 def _broadcast_input_output_aliases(
     args: Sequence[jax_typing.Array],
     dims: Sequence[int | batching.NotMapped],
@@ -1297,26 +1328,9 @@ def _pallas_call(
     jaxpr, consts = _trace_kernel_to_jaxpr(
         kernel, kernel_dbg, grid_mapping, flat_kernel_avals
     )
-    for i_idx, o_idx in input_output_aliases.items():
-      if i_idx not in range(len(flat_in_avals)):
-        raise ValueError(
-            f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' with "
-            f"input index {i_idx} outside the range "
-            f"[0, {len(flat_in_avals)})")
-      if o_idx not in range(len(flat_out_avals)):
-        raise ValueError(
-            f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' with "
-            f"output index {o_idx} outside the range "
-            f"[0, {len(flat_out_avals)})")
-      in_aval = flat_in_avals[i_idx]
-      out_aval = flat_out_avals[o_idx]
-      if in_aval.shape != out_aval.shape or in_aval.dtype != out_aval.dtype:  # pyrefly: ignore[missing-attribute]
-        raise ValueError(
-            f"input_output_aliases contains the mapping '{i_idx}:{o_idx}' "
-            f"referring to input{tree_util.keystr(in_paths[i_idx])} with "
-            f"abstract value {in_aval} "
-            f"and to output{tree_util.keystr(out_paths[o_idx])} with "
-            f"a different abstract value {out_aval}.")
+    check_input_output_aliases(
+        input_output_aliases, flat_in_avals, in_paths, flat_out_avals,
+        out_paths)
 
     index_args, rest_args = split_list(flat_args, [grid_mapping.num_index_operands])
     ctx = (
