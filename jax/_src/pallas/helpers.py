@@ -13,7 +13,7 @@
 # limitations under the License.
 """Pallas helper functions."""
 
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 import functools
 from typing import Any, cast, overload
 
@@ -155,6 +155,7 @@ def kernel(
     out_type: object = (),
     *,
     mesh: pl_core.Mesh | Sequence[pl_core.Mesh],
+    input_output_aliases: Mapping[int, int] = {},
     scratch_types: pl_core.ScratchShapeTree = (),
     compiler_params: pl_core.CompilerParams | None = None,
     interpret: Any = False,
@@ -204,6 +205,9 @@ def kernel(
       ``jax.ShapeDtypeStruct`` or JAX types.
     mesh: The mesh to run the kernel on. Must be a sequence of meshes if
       ``body`` is a sequence of callables.
+    input_output_aliases: A mapping from the index of an input operand to the
+      index of the output it is written into, as ``pallas_call``'s: the output
+      takes the operand's buffer and its type, varying manual axes included.
     scratch_types: The types of the scratch ``Ref``\s to allocate. Should be a
       PyTree of ``jax.ShapeDtypeStruct`` or JAX types.
     compiler_params: The compiler parameters to pass to the backend.
@@ -226,6 +230,7 @@ def kernel(
   make_kernel = functools.partial(
       mpmd.mpmd_map,
       out_types=out_type,
+      input_output_aliases=input_output_aliases,
       scratch_types=scratch_types,
       compiler_params=compiler_params,
       interpret=(

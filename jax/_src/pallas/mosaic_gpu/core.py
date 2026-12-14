@@ -341,6 +341,7 @@ def kernel(
     body: Callable[..., None] | api.NotSpecified = api.NotSpecified(),
     *,
     out_type: object = (),
+    input_output_aliases: Mapping[int, int] = {},
     scratch_types: ScratchShapeTree = (),
     compiler_params: pallas_core.CompilerParams | None = None,
     cost_estimate: pallas_core.CostEstimate | None = None,
@@ -365,6 +366,9 @@ def kernel(
       respectively.
     out_type: The type of the output. Should be a PyTree of
       ``jax.ShapeDtypeStruct`` or JAX types.
+    input_output_aliases: A mapping from the index of an input operand to the
+      index of the output it is written into, as ``pallas_call``'s: the output
+      takes the operand's buffer and its type, varying manual axes included.
     scratch_types: The types of the scratch ``Ref``\s to allocate. Should be a
       PyTree of ``jax.ShapeDtypeStruct`` or JAX types.
     compiler_params: Additional compiler options. See the `CompilerParams`
@@ -394,6 +398,7 @@ def kernel(
     return lambda fun: kernel(
         fun,
         out_type=out_type,
+        input_output_aliases=input_output_aliases,
         scratch_types=scratch_types,
         compiler_params=compiler_params,
         cost_estimate=cost_estimate,
@@ -461,6 +466,7 @@ def kernel(
           kernel_body,
           out_type=out_type,
           mesh=mesh,
+          input_output_aliases=input_output_aliases,
           compiler_params=compiler_params,
           cost_estimate=cost_estimate,
           interpret=interpret,

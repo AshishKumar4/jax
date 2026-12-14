@@ -1047,6 +1047,51 @@ class InterpretTest(jtu.JaxTestCase):
     with self.assertRaises(jax.errors.JaxRuntimeError):
       kernel(x).block_until_ready()
 
+  def _accumulating_kernel(self):
+    # The kernel adds its first operand into its second, which it writes in
+    # place as its output.
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((8, 128), jnp.float32),
+        mesh=pltpu.TensorCoreMesh(axis_name='core', num_cores=1),
+        input_output_aliases={1: 0},
+        scratch_types=[pltpu.VMEM((8, 128), jnp.float32)] * 2,
+        interpret=pltpu.InterpretParams(),
+    )
+    def kernel(x_ref, acc_ref, o_ref, x_vmem, acc_vmem):
+      pltpu.sync_copy(x_ref, x_vmem)
+      pltpu.sync_copy(acc_ref, acc_vmem)
+      acc_vmem[...] += x_vmem[...]
+      pltpu.sync_copy(acc_vmem, o_ref)
+
+    return kernel
+
+  def test_kernel_writes_an_operand_aliased_to_its_output(self):
+    kernel = self._accumulating_kernel()
+    x = jnp.ones((8, 128), dtype=jnp.float32)
+    acc = jnp.full((8, 128), 2.0, dtype=jnp.float32)
+    (eqn,) = [e for e in jax.make_jaxpr(kernel)(x, acc).eqns
+              if 'input_output_aliases' in e.params]
+    self.assertEqual(dict(eqn.params['input_output_aliases']), {1: 0})
+    np.testing.assert_array_equal(kernel(x, acc), x + acc)
+
+  def test_an_aliased_output_varies_as_its_operand_under_shard_map(self):
+    # Under check_vma, the output written into a varying operand varies as the
+    # operand does, which an output of its own (unvarying) would not.
+    kernel = self._accumulating_kernel()
+    mesh = jax.make_mesh((1,), ('x',), axis_types=(jax.sharding.AxisType.Explicit,))
+    spec = jax.sharding.PartitionSpec('x')
+
+    @jax.jit
+    @functools.partial(jax.shard_map, mesh=mesh, in_specs=(spec, spec),
+                       out_specs=spec, check_vma=True)
+    def accumulate(x, acc):
+      return kernel(x, acc)
+
+    sharded = jax.sharding.NamedSharding(mesh, spec)
+    x = jax.device_put(jnp.ones((8, 128), dtype=jnp.float32), sharded)
+    acc = jax.device_put(jnp.full((8, 128), 2.0, dtype=jnp.float32), sharded)
+    np.testing.assert_array_equal(accumulate(x, acc), x + acc)
+
   def test_kernel_under_disable_jit(self):
     disable_jit_seen = []
 
