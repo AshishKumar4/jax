@@ -1903,6 +1903,10 @@ class DynamicJaxprTrace(core.Trace):
     fun_jaxpr, out_avals, consts = trace_to_jaxpr_dynamic(fun, in_avals, lower=self.requires_low)
     self.frame.is_high |= fun_jaxpr.is_high
     closed_fun_jaxpr = convert_constvars_jaxpr(fun_jaxpr)
+    # The thunk lives in the equation's params, as long as any jaxpr holding
+    # the equation (a cached trace's): it holds what it reads of this trace,
+    # never the trace, whose frame holds every tracer and equation it made.
+    requires_low = self.requires_low
 
     @partial(lu.wrap_init, debug_info=jvp.debug_info)
     @_memoize
@@ -1912,7 +1916,7 @@ class DynamicJaxprTrace(core.Trace):
       jvp_, out_zeros = _jvp_jaxpr_zeros(jvp, in_zeros, tuple(zero_avals))
       in_avals_ = (*in_avals, *nz_tangent_avals)
       jaxpr, _, out_consts = trace_to_jaxpr_dynamic(jvp_.with_unknown_names(),
-                                                    in_avals_, lower=self.requires_low)
+                                                    in_avals_, lower=requires_low)
       return jaxpr, out_consts, out_zeros()
 
     const_tracers = map(to_jaxpr_tracer, consts)
@@ -1950,6 +1954,9 @@ class DynamicJaxprTrace(core.Trace):
     self.frame.is_high |= fun_jaxpr.is_high
     num_consts = len(consts)
     closed_fun_jaxpr = convert_constvars_jaxpr(fun_jaxpr)
+    # As a custom_jvp's thunk (`process_custom_jvp_call`): the forward's holds
+    # this trace weakly, which a tracer of it closed over keeps alive.
+    requires_low, this_trace = self.requires_low, self._weakref
 
     @_memoize
     def traced_from_zeros(*zeros):
@@ -1958,9 +1965,9 @@ class DynamicJaxprTrace(core.Trace):
       # trace's write and another's.
       traced = lu.with_fresh_stores(fwd)
       fwd_ = _interleave_fun(traced.with_unknown_names(), zeros)
-      jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=self.requires_low)
+      jaxpr, _, consts = trace_to_jaxpr_dynamic(fwd_, in_avals, lower=requires_low)
       for c in consts:
-        if isinstance(c, DynamicJaxprTracer) and c._trace is self:
+        if isinstance(c, DynamicJaxprTracer) and c._trace is this_trace():
           raise _custom_vjp_closure_error(fun.debug_info.func_name, c)
       return jaxpr, consts, traced.stores
 

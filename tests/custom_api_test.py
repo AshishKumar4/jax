@@ -18,11 +18,13 @@ import concurrent.futures
 import copy
 import dataclasses
 import functools
+import gc
 from functools import partial
 import itertools as it
 import re
 import sys
 import unittest
+import unittest.mock
 import textwrap
 import threading
 
@@ -6063,6 +6065,44 @@ class CustomVmapTest(jtu.JaxTestCase):
 
 class CustomApiTest(jtu.JaxTestCase):
   """Test interactions among the custom_{vmap,jvp,vjp,transpose,*} APIs"""
+
+  def _traces_left_by(self, fun, *args):
+    """The jaxpr `fun` stages at `args`, and the traces staging it made that
+    are still alive with it held."""
+    made = []
+    init = pe.DynamicJaxprTrace.__init__
+    def recording(trace, *a, **k):
+      init(trace, *a, **k)
+      made.append(trace._weakref)
+    with unittest.mock.patch.object(pe.DynamicJaxprTrace, "__init__", recording):
+      jaxpr = jax.make_jaxpr(fun)(*args)
+    gc.collect()
+    return jaxpr, [trace for trace in (ref() for ref in made) if trace is not None]
+
+  def test_a_staged_custom_jvp_holds_no_trace_that_staged_it(self):
+    # Its jvp thunk lives in the equation's params, as long as the jaxpr (a
+    # cached trace's): it once held the whole trace, every tracer and equation
+    # of the function staged around it.
+    @jax.custom_jvp
+    def f(x):
+      return jnp.sin(x)
+    f.defjvp(lambda primals, tangents: (f(*primals), jnp.cos(*primals) * tangents[0]))
+
+    jaxpr, alive = self._traces_left_by(lambda x: f(x) * 2., 1.)
+    self.assertIn("custom_jvp_call", str(jaxpr))
+    self.assertEqual(alive, [])
+    self.assertAllClose(jax.grad(lambda x: jax.jit(f)(x))(1.), np.cos(1.))
+
+  def test_a_staged_custom_vjp_holds_no_trace_that_staged_it(self):
+    @jax.custom_vjp
+    def f(x):
+      return jnp.sin(x)
+    f.defvjp(lambda x: (jnp.sin(x), jnp.cos(x)), lambda cos, g: (cos * g,))
+
+    jaxpr, alive = self._traces_left_by(lambda x: f(x) * 2., 1.)
+    self.assertIn("custom_vjp_call", str(jaxpr))
+    self.assertEqual(alive, [])
+    self.assertAllClose(jax.grad(lambda x: jax.jit(f)(x))(1.), np.cos(1.))
 
   def test_method_forwarding(self):
     @jax.custom_batching.custom_vmap
