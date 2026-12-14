@@ -276,6 +276,11 @@ archive_override(
         # 148-multiprocessor part one update a peer reached a tenth of the link (Dew row 16593). Its budget is four
         # blocks a multiprocessor. Delete when upstream's ragged all-to-all sizes its grid from the device.
         "//third_party:xla/ragged_all_to_all_blocks_per_multiprocessor.patch",
+        # A convolution compiled without its GPU ran on whatever engine its execution picked, tensor cores allowed
+        # whatever its precision: on an H100 a float convolution of HIGHEST precision ran a TF32 engine, 3.26e-4
+        # from its reference (Dew row 16721). Its default config states the convolution's TF32 permission as the
+        # autotuner derives it, and its execution's engine filter reads it.
+        "//third_party:xla/cudnn_conv_deviceless_tf32.patch",
     ],
 )
 
