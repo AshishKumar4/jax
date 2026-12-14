@@ -29,6 +29,7 @@ from jax._src import gpu_info as gpu_info_lib
 from jax._src.pallas import core as pallas_core
 from jax._src.pallas.triton import core as triton_core
 from jax._src.pallas.triton import lowering
+from jax._src.pallas.triton import lowering_provider
 
 
 CUSTOM_CALL_TARGET_NAME: Final = custom_call_targets.TRITON
@@ -117,23 +118,28 @@ def pallas_call_lowering(
   # Sanitize the name to conform to NVPTX requirements. We do this here
   # to avoid the need to fetch the new name from PTX post compilation.
   name = mlir.sanitize_name(debug_info.func_name)
-  lowering_result = lowering.lower_jaxpr_to_triton_module(
-      jaxpr, grid_mapping, lowering_platform, compute_capability or None,
-      mlir_ctx=ctx.module_context
-  )
-  module_op = lowering_result.module.operation
-  if debug:
-    print(f"\nThe Triton module for pallas_call {debug_info.func_src_info}:")
-    print(module_op.get_asm(enable_debug_info=True, pretty_debug_info=True))
-
-  grid_x, grid_y, grid_z = normalize_grid(lowering_result.grid)
   # The kernel's locations name where its body and helpers were traced, and a
   # helper traced once a process (a reduction's combiner, a scan's) keeps its
   # first caller's: one kernel would serialize apart across processes and call
   # orders, its program with it. XLA strips them before LLVM anyway, reading
-  # them only for its diagnostics; `debug` keeps them.
-  serialized = (mlir.module_to_bytecode(lowering_result.module) if debug
-                else mlir.location_free_bytecode(module_op))
+  # them only for its diagnostics; `debug` keeps them, and lowers its kernel
+  # here. Without it, the lowering is asked of the process's provider first.
+  if debug:
+    lowering_result = lowering.lower_jaxpr_to_triton_module(
+        jaxpr, grid_mapping, lowering_platform, compute_capability or None,
+        mlir_ctx=ctx.module_context
+    )
+    print(f"\nThe Triton module for pallas_call {debug_info.func_src_info}:")
+    print(lowering_result.module.operation.get_asm(
+        enable_debug_info=True, pretty_debug_info=True))
+    grid = lowering_result.grid
+    serialized = mlir.module_to_bytecode(lowering_result.module)
+  else:
+    grid, serialized = lowering_provider.lowered(
+        jaxpr, grid_mapping, lowering_platform, compute_capability or None,
+        ctx.module_context
+    )
+  grid_x, grid_y, grid_z = normalize_grid(grid)
 
   serialized_metadata = None
   if metadata is not None:

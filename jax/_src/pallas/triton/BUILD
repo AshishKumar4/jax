@@ -84,11 +84,23 @@ pytype_strict_library(
 )
 
 pytype_strict_library(
+    name = "lowering_provider",
+    srcs = ["lowering_provider.py"],
+    deps = [
+        ":lowering",
+        "//jax/_src:core",
+        "//jax/_src:mlir",
+        "//jax/_src/pallas",
+    ],
+)
+
+pytype_strict_library(
     name = "pallas_call_registration",
     srcs = ["pallas_call_registration.py"],
     deps = [
         ":core",
         ":lowering",
+        ":lowering_provider",
         "//jax/_src:core",
         "//jax/_src:custom_call_targets",
         "//jax/_src:deprecations",
