@@ -55,24 +55,29 @@ archive_override(
     patches = [
         # Triton's pipeliner gives a load used twice, raw by a local_alloc a wgmma reads and in registers, one
         # async-copy buffer, which the next cp.async overwrites while the wgmma still reads it (Dew ledger 3521).
+        # Delete when upstream's Triton pipeliner gives such a load a buffer of its own.
         "//third_party:xla/triton_pipeliner_multiuse_load.patch",
         # A deviceless compile's cuDNN device description states the global memory bus width, which cuDNN
         # 9.27 requires of one ("!json_object.HasMember(key)" without it: every cuDNN graph compiled with no
-        # device failed, Dew's FS-CUDNNPROPS-gh200).
+        # device failed, Dew row 5818). Delete when upstream's deviceless device description states the bus width.
         "//third_party:xla/cudnn_device_props_memory_bus_width.patch",
         # A cuDNN call the custom call compiler fingerprints as one it compiled takes that one's backend config
         # too, which the compile set (a backward's force_deterministic under deterministic ops): otherwise its
-        # thunk's fingerprint names no serialized graph (Dew ledger 5322).
+        # thunk's fingerprint names no serialized graph (Dew ledger 5322). Delete when upstream's cache hit takes the
+        # compiled call's backend config.
         "//third_party:xla/cudnn_graph_cache_hit_config.patch",
         # A reducer rooted in a copy of its reduction (Shardy's export holds a region root's sharding so)
         # reduces by the copied operation: AllReducePromotion aborted a CPU bf16 psum's compile on it, and
-        # MatchReductionComputation read it as no reduction (Dew row 5900).
+        # MatchReductionComputation read it as no reduction (Dew row 5900). Delete when upstream's reducer matching
+        # looks through a copy root.
         "//third_party:xla/reducer_copy_root.patch",
         # cuDNN frontend 1.32.3: the packed d256 attention backward's plan holds 577 MiB of engine workspace
-        # where 1.26.0's held 9.68 GB at a 12,288-token call (Dew row 5916).
+        # where 1.26.0's held 9.68 GB at a 12,288-token call (Dew row 5916). Delete when upstream XLA's cuDNN frontend
+        # is 1.32.3 or newer (4816cb78's is 1.26.0).
         "//third_party:xla/cudnn_frontend_1_32_3.patch",
         # The CUDA plugin serves its executables' metadata (PJRT_ExecutableMetadata_Extension), and the C API
-        # client reads their buffer assignment from it into memory_analysis().
+        # client reads their buffer assignment from it into memory_analysis() (Dew rows 13727, 16346). Delete when
+        # upstream's CUDA plugin serves PJRT_ExecutableMetadata_Extension.
         "//third_party:xla/executable_metadata_gpu.patch",
         # A typed FFI handler that may instantiate concurrently (XLA_FFI_HANDLER_TRAITS_INSTANTIATE_CONCURRENTLY,
         # Mosaic GPU's) builds its thunk from the call's one descriptor on a pool of its own while emission
@@ -93,7 +98,7 @@ archive_override(
         # YNNPACK keeps a bf16 rounding the program states when excess precision is off: its convert rewrite moved
         # a narrowing into its producer's output and, on its next pass, widened that producer back to f32, so a
         # SiLU-times-up product read its activation unrounded (Dew row 14606: 79.2479 where the rounded program is
-        # 79.7788).
+        # 79.7788). Delete when upstream XNNPACK's convert rewrite keeps a rounding it moves.
         "//third_party:xla/ynn_strict_bf16_widening.patch",
         # Triton folds a float add of a dot's result into the dot's accumulator only where the add's fastmath
         # allows reassociation; XLA's emitter states none, so a fusion's residual add keeps its order (Dew row
@@ -101,6 +106,7 @@ archive_override(
         "//third_party:xla/triton_dot_add_reassoc.patch",
         # HloEvaluator's float32 dot over an empty contraction is zeros, where its Eigen contraction divided by
         # the depth: XLA:CPU's constant folding died of SIGFPE on one with the algebraic simplifier off (row 6942).
+        # Delete when upstream's evaluator returns zeros for an empty contraction.
         "//third_party:xla/evaluator_empty_contraction.patch",
         # A float add, subtract or multiply labeled xla_no_contract (jax.experimental.xla_metadata) rounds on its
         # own on the CPU, fenced (llvm.arithmetic.fence) where XLA:CPU makes its arithmetic contractible, its
@@ -114,7 +120,8 @@ archive_override(
         "//third_party:xla/dot_algorithm_strength_reduction.patch",
         # A sliced parameter whose slice reads a buffer another of the hero's sliced parameters makes (a slice
         # of a dynamic slice) stays an operand of its dynamic-slice fusion: planned in, its slice was cloned
-        # before that buffer's chain and CreateFusionBody threw std::out_of_range (Dew's 4B step on one GH200).
+        # before that buffer's chain and CreateFusionBody threw std::out_of_range (a 4B step on one GPU, Dew row
+        # 16139). Delete when upstream's dynamic-slice fusion keeps such a slice an operand.
         "//third_party:xla/gpu_dynamic_slice_nested_slice.patch",
         # A compile-only GPU device states the client's memory spaces (device, pinned_host), so a program compiled
         # ahead for one keeps its host offloads, which canonicalizing "pinned_host" to the default memory dropped
@@ -134,7 +141,8 @@ archive_override(
         "//third_party:xla/reduce_degenerate_variadic.patch",
         # A reduce no result of which is used, kept by dead code elimination for its reducer's function call,
         # is left as it is: StableHLO's ReduceOpUnusedResultCanon rebuilt it with no inputs, and type inference
-        # read the first input's type of none, a SIGSEGV converting the program to HLO on every backend.
+        # read the first input's type of none, a SIGSEGV converting the program to HLO on every backend (Dew row
+        # 16140). Delete when upstream's canonicalization leaves a reduce of no used result.
         "//third_party:xla/stablehlo_reduce_unused_results.patch",
         # A scatter's indices are flattened in their own type: ScatterDeterminismExpander's S64 strides made S32
         # indices an s32 x s64 dot, which the elemental emitter multiplied as `arith.muli (i32, i64)` and LLVM IR
@@ -152,7 +160,8 @@ archive_override(
         # barriers launch as it makes its first command buffer and holds
         # them, so recording a graph loads no module: one loaded there under
         # the driver's lock never returned where another GPU's graph of the
-        # process waited in a collective for this one.
+        # process waited in a collective for this one (Dew row 16147). Delete
+        # when upstream's executor loads those kernels before any recording.
         "//third_party:xla/command_buffer_kernels_held.patch",
         # One pre-submit protocol for a command buffer with thunks to run in its place: its graph is created,
         # its kernels loaded, recorded and instantiated only by Initialize, between the rendezvous around an
@@ -169,7 +178,8 @@ archive_override(
         # mesh's axes) and a collective permute's pairs, so a reader of a compiled module takes XLA's groups rather
         # than decoding replica_groups itself (row 5856). Delete when upstream's HloInstruction binding states them.
         "//third_party:xla/instruction_device_groups.patch",
-        # Keep generic async wrappers unambiguous in printed HLO (row 8815).
+        # Keep generic async wrappers unambiguous in printed HLO (row 8815). Delete when upstream's printer
+        # names a generic async wrapper's computation unambiguously.
         "//third_party:xla/async_hlo_spelling.patch",
         # A ragged dot's row reads its own group's matrix alone where XLA expands it (RaggedDotRewriter, the
         # non-contracting mode no cuDNN, cuBLASLt or Triton backend claims): a loop over the groups, each step
@@ -185,7 +195,8 @@ archive_override(
         "//third_party:xla/cpu_fusion_budget_multi_output.patch",
         # A PjRt CPU buffer's canonical shape keeps the memory space its given layout states: a jit's pinned or
         # unpinned host output copied to device memory failed "Unsupported layout used for PjRt CPU buffers:
-        # {0:S(5)}". Delete when upstream's layout-checked canonicalization keeps a layout's memory space.
+        # {0:S(5)}" (Dew row 16141). Delete when upstream's layout-checked canonicalization keeps a layout's memory
+        # space.
         "//third_party:xla/cpu_buffer_memory_space.patch",
         # A GPU executable loaded from its proto states the buffer assignment it was serialized with through
         # Executable's, which a PjRt client's CompiledMemoryStats read (Dew rows 14089-14091: a warm start's live
@@ -223,7 +234,7 @@ archive_override(
         "//third_party:xla/dynamic_slice_fusion_read_back.patch",
         # A convolution compiled with no algorithm (algo_id -1, which a compile without its GPU keeps) runs
         # the first deterministic engine cuDNN's heuristics give it that takes no workspace; refused where none
-        # exists. Delete when upstream's runtime resolves an unresolved convolution.
+        # exists (Dew row 16088). Delete when upstream's runtime resolves an unresolved convolution.
         "//third_party:xla/cudnn_conv_default_engine.patch",
         # A cuDNN convolution compiled without its GPU keeps no algorithm, as upstream's default is, instead of
         # being refused there: the refusal fell to the native emitter, whose Cast of the call to a fusion
@@ -279,7 +290,8 @@ archive_override(
         # A convolution compiled without its GPU ran on whatever engine its execution picked, tensor cores allowed
         # whatever its precision: on an H100 a float convolution of HIGHEST precision ran a TF32 engine, 3.26e-4
         # from its reference (Dew row 16721). Its default config states the convolution's TF32 permission as the
-        # autotuner derives it, and its execution's engine filter reads it.
+        # autotuner derives it, and its execution's engine filter reads it. Delete with cudnn_conv_default_engine,
+        # or when upstream's deviceless default config states its TF32 permission.
         "//third_party:xla/cudnn_conv_deviceless_tf32.patch",
     ],
 )
