@@ -307,7 +307,8 @@ archive_override(
         # upstream's pass takes them.
         "//third_party:xla/while_loop_all_reduce_code_motion_commuting_ops.patch",
         # The Python HLO bindings name a module's entry computation, its input-output alias and buffer donor
-        # configs (each its own small proto), and a computation's unique id: a reader walks a compiled module one
+        # configs (each its own small proto), a computation's unique id, and whether a schedule holds a
+        # computation's sequence: a reader walks a compiled module one
         # instruction's proto at a time instead of serializing it whole, which a large program's per-site kernel
         # configs carried past the 2 GiB protobuf holds (Dew row 16549). Delete when upstream's bindings name them.
         "//third_party:xla/python_hlo_module_walk.patch",

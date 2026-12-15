@@ -1,5 +1,5 @@
 diff --git a/xla/python/_hlo.pyi b/xla/python/_hlo.pyi
-index c27cbbae..9e1bd0df 100644
+index c27cbbae..e584515a 100644
 --- a/xla/python/_hlo.pyi
 +++ b/xla/python/_hlo.pyi
 @@ -586,6 +586,8 @@ class HloInstruction:
@@ -11,7 +11,15 @@ index c27cbbae..9e1bd0df 100644
    def render_html(self, arg: str, /) -> None: ...
    def root_instruction(self) -> HloInstruction: ...
    def instructions(self) -> list[HloInstruction]: ...
-@@ -618,6 +620,9 @@ class HloModule:
+@@ -598,6 +600,7 @@ class HloComputation:
+ 
+ class HloSchedule:
+   def to_string(self) -> str: ...
++  def is_computation_scheduled(self, arg: HloComputation, /) -> bool: ...
+   def sequence(self, arg: HloComputation, /) -> list[HloInstruction]: ...
+   def set_sequence(
+       self, arg0: HloComputation, arg1: Sequence[HloInstruction], /
+@@ -618,6 +621,9 @@ class HloModule:
        min_backend_config_size: int = ...,
    ) -> bytes: ...
    def from_serialized_hlo_module_proto(self) -> HloModule: ...
@@ -22,7 +30,7 @@ index c27cbbae..9e1bd0df 100644
    def make_nonfusion_computations(self) -> list[HloComputation]: ...
    @property
 diff --git a/xla/python/hlo.cc b/xla/python/hlo.cc
-index 85297bfa..96a6c22a 100644
+index 85297bfa..bfccd46c 100644
 --- a/xla/python/hlo.cc
 +++ b/xla/python/hlo.cc
 @@ -914,6 +914,12 @@ NB_MODULE(_hlo, m) {
@@ -38,7 +46,20 @@ index 85297bfa..96a6c22a 100644
        .def("render_html", &ComputationWrapper::render_html)
        .def("root_instruction",
             [](const std::shared_ptr<ComputationWrapper> c)
-@@ -1045,6 +1051,27 @@ NB_MODULE(_hlo, m) {
+@@ -982,6 +988,12 @@ NB_MODULE(_hlo, m) {
+ 
+   nb::class_<ScheduleWrapper> hlo_schedule_class(m, "HloSchedule");
+   hlo_schedule_class.def("to_string", &ScheduleWrapper::to_string)
++      .def("is_computation_scheduled",
++           [](const ScheduleWrapper& s, const ComputationWrapper& c) {
++             return s.schedule().is_computation_scheduled(c.comp());
++           },
++           "Whether the schedule holds a sequence for the computation: "
++           "sequence() is the computation's only where it does.")
+       .def("sequence",
+            [](const ScheduleWrapper& s, const ComputationWrapper& c)
+                -> std::vector<std::shared_ptr<InstructionWrapper>> {
+@@ -1045,6 +1057,27 @@ NB_MODULE(_hlo, m) {
             nb::arg("min_backend_config_size") = 0)
        .def("from_serialized_hlo_module_proto",
             xla::ValueOrThrowWrapper(HloModuleFromSerializedProto))
