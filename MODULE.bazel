@@ -318,6 +318,11 @@ archive_override(
         # JaxRuntimeError.payloads, so Dew reads them instead of the messages (Dew's brittleness audit #26-#31).
         # Delete when upstream's refusals carry their facts as payloads.
         "//third_party:xla/structured_error_payloads.patch",
+        # A dynamic slice fusion passes a slice to its custom call in place of the buffer it slices only where every
+        # byte offset it starts at is a multiple of the alignment XLA allocates buffers with, as a kernel reading
+        # it may require (a Mosaic GPU kernel refuses an input 256 bytes misaligned): a sequence's targets,
+        # tokens[:, 1:], start 4 bytes in. Delete when upstream's IsAlignedSlice checks offsets.
+        "//third_party:xla/dynamic_slice_fusion_aligned_offsets.patch",
     ],
 )
 

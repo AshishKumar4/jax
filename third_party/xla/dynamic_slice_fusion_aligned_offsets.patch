@@ -1,0 +1,215 @@
+diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
+index b62ad76e..94208a00 100644
+--- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
++++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.cc
+@@ -15,6 +15,7 @@ limitations under the License.
+ 
+ #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2.h"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <map>
+ #include <memory>
+@@ -124,22 +125,76 @@ bool HasDynamicSliceConfig(const HloInstruction* instr) {
+   return config->has_dynamic_slice_config();
+ }
+ 
++bool IsAligned(int64_t bytes) {
++  return bytes % kXlaAllocatedBufferAlignBytes == 0;
++}
++
++// Whether every byte offset `config` starts a slice of `slice_bytes` at, in a
++// buffer of `buffer_bytes`, is aligned: each offset as the thunk takes it,
++// clamped to [0, buffer_bytes - slice_bytes].
++bool IsAlignedOffset(const DynamicSliceConfig& config, int64_t buffer_bytes,
++                     int64_t slice_bytes) {
++  const int64_t last = buffer_bytes - slice_bytes;
++  auto aligned = [&](int64_t offset) {
++    return IsAligned(std::clamp(offset, int64_t{0}, last));
++  };
++  if (config.has_table()) {
++    return absl::c_all_of(config.table().offsets(), aligned);
++  }
++  if (!config.has_linear()) {
++    return false;
++  }
++  const DynamicSliceConfig::Linear& linear = config.linear();
++  if (linear.byte_stride() == 0) {
++    return aligned(linear.byte_offset());
++  }
++  // A loop's iterations step the offset by its stride, as many times as the
++  // loop runs, each clamped: at the start, at a stride's multiple past it, or
++  // at either end of the buffer.
++  return IsAligned(linear.byte_offset()) && IsAligned(linear.byte_stride()) &&
++         IsAligned(last);
++}
++
++// Whether a slice passed in place of the buffer it slices keeps the alignment
++// XLA allocates every buffer with (kXlaAllocatedBufferAlignBytes), which a
++// kernel reading or writing it may require: its size, and every byte offset it
++// starts at, a multiple of it. A slice's offset is its start's; a dynamic
++// slice's or update's, each its annotated offsets may take (its
++// DynamicSliceConfig, which the caller has checked it holds).
+ bool IsAlignedSlice(const HloInstruction* instr) {
+   if (!IsContiguousSlice(*instr)) {
+     return false;
+   }
+ 
+-  const Shape& slice_shape = instr->opcode() == HloOpcode::kDynamicUpdateSlice
+-                                 ? instr->operand(1)->shape()
+-                                 : instr->shape();
++  const bool is_update = instr->opcode() == HloOpcode::kDynamicUpdateSlice;
++  const Shape& buffer_shape =
++      is_update ? instr->shape() : instr->operand(0)->shape();
++  const Shape& slice_shape =
++      is_update ? instr->operand(1)->shape() : instr->shape();
+ 
+-  auto byte_strides = ShapeUtil::ByteStrides(slice_shape);
++  auto byte_strides = ShapeUtil::ByteStrides(buffer_shape);
+   if (!byte_strides.has_value()) {
+     return false;
+   }
+ 
+   int64_t slice_bytes = ShapeUtil::ByteSizeOfElements(slice_shape);
+-  return slice_bytes % kXlaAllocatedBufferAlignBytes == 0;
++  if (!IsAligned(slice_bytes)) {
++    return false;
++  }
++
++  if (auto* slice = DynCast<HloSliceInstruction>(instr)) {
++    int64_t start_bytes = 0;
++    for (int64_t dim = 0; dim < buffer_shape.dimensions().size(); ++dim) {
++      start_bytes += slice->slice_starts(dim) * (*byte_strides)[dim];
++    }
++    return IsAligned(start_bytes);
++  }
++
++  auto config = instr->backend_config<GpuBackendConfig>();
++  return config.ok() && config->has_dynamic_slice_config() &&
++         IsAlignedOffset(config->dynamic_slice_config(),
++                         ShapeUtil::ByteSizeOfElements(buffer_shape),
++                         slice_bytes);
+ }
+ 
+ const HloInstruction* StripBitcasts(const HloInstruction* instr) {
+diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
+index 6644deaf..32e0956d 100644
+--- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
++++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
+@@ -273,6 +273,116 @@ TEST_F(DynamicSliceFusionRewriterV2Test, NotContiguousSliceNotFused) {
+   RunAndFilecheckHloRewrite(hlo, MakePipeline(), std::nullopt);
+ }
+ 
++// A slice of a whole number of aligned blocks starting one element in (a
++// sequence's targets, its tokens after the first) would hand the custom call a
++// buffer 4 bytes past an aligned one.
++TEST_F(DynamicSliceFusionRewriterV2Test, SliceStartingUnalignedNotFused) {
++  const char* hlo = R"(
++    HloModule test
++
++    ENTRY main {
++      %p0 = s32[1,32769]{1,0} parameter(0)
++      %targets = s32[1,32768]{1,0} slice(%p0), slice={[0:1], [1:32769]}
++      ROOT %hero = s32[1,32768]{1,0} custom-call(%targets),
++        custom_call_target="fake_target"
++    }
++  )";
++
++  RunAndFilecheckHloRewrite(hlo, MakePipeline(), std::nullopt);
++}
++
++TEST_F(DynamicSliceFusionRewriterV2Test, SliceStartingAlignedIsFused) {
++  const char* hlo = R"(
++    HloModule test
++
++    ENTRY main {
++      %p0 = s32[1,32832]{1,0} parameter(0)
++      %targets = s32[1,32768]{1,0} slice(%p0), slice={[0:1], [64:32832]}
++      ROOT %hero = s32[1,32768]{1,0} custom-call(%targets),
++        custom_call_target="fake_target"
++    }
++  )";
++
++  const char* expected = R"(
++    ; CHECK:     ENTRY %main{{.*}} {
++    ; CHECK:       ROOT {{.*}} fusion(%p0),
++    ; CHECK:              kind=kCustom
++    ; CHECK:              "name":"dynamic_slice_fusion"
++    ; CHECK:     }
++  )";
++
++  RunAndFilecheckHloRewrite(hlo, MakePipeline(), expected);
++}
++
++TEST_F(DynamicSliceFusionRewriterV2Test, DSStartingUnalignedNotFused) {
++  const char* hlo = R"(
++    HloModule test
++
++    ENTRY main {
++      %p0 = f32[320]{0} parameter(0)
++      %c1 = s32[] constant(1)
++      %ds = f32[64]{0} dynamic-slice(%p0, %c1), dynamic_slice_sizes={64}
++      ROOT %hero = f32[64]{0} custom-call(%ds),
++        custom_call_target="fake_target"
++    }
++  )";
++
++  // The annotator may state the offset; no fusion takes the slice.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
++  ASSERT_TRUE(MakePipeline().Run(module.get()).ok());
++  EXPECT_EQ(CountInstructionsWithOpcode(module->entry_computation(),
++                                        HloOpcode::kFusion),
++            0)
++      << module->ToString();
++}
++
++// The offset a dynamic slice is given is clamped to the buffer's end, where it
++// starts one element past an aligned one.
++TEST_F(DynamicSliceFusionRewriterV2Test, DSClampedToAnUnalignedEndNotFused) {
++  const char* hlo = R"(
++    HloModule test
++
++    ENTRY main {
++      %p0 = f32[65]{0} parameter(0)
++      %c64 = s32[] constant(64)
++      %ds = f32[64]{0} dynamic-slice(%p0, %c64), dynamic_slice_sizes={64}
++      ROOT %hero = f32[64]{0} custom-call(%ds),
++        custom_call_target="fake_target"
++    }
++  )";
++
++  // The annotator may state the offset; no fusion takes the slice.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
++  ASSERT_TRUE(MakePipeline().Run(module.get()).ok());
++  EXPECT_EQ(CountInstructionsWithOpcode(module->entry_computation(),
++                                        HloOpcode::kFusion),
++            0)
++      << module->ToString();
++}
++
++TEST_F(DynamicSliceFusionRewriterV2Test, DUSStartingUnalignedNotFused) {
++  const char* hlo = R"(
++    HloModule test
++
++    ENTRY main {
++      %p0 = f32[64]{0} parameter(0)
++      %p1 = f32[320]{0} parameter(1)
++      %hero = f32[64]{0} custom-call(%p0),
++        custom_call_target="fake_target"
++      %c1 = s32[] constant(1)
++      ROOT %dus = f32[320]{0} dynamic-update-slice(%p1, %hero, %c1)
++    }
++  )";
++
++  // The annotator may state the offset; no fusion takes the slice.
++  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
++  ASSERT_TRUE(MakePipeline().Run(module.get()).ok());
++  EXPECT_EQ(CountInstructionsWithOpcode(module->entry_computation(),
++                                        HloOpcode::kFusion),
++            0)
++      << module->ToString();
++}
++
+ TEST_F(DynamicSliceFusionRewriterV2Test, NonNoOpInSliceChainNotFused) {
+   const char* hlo = R"(
+     HloModule test
