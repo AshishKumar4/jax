@@ -373,9 +373,125 @@ def _serialize_ir(m: ir.Module, ignore_custom_partitioning: bool) -> bytes:
   return output.getvalue()
 
 
+def _symbol_references(attr: ir.Attribute, names: list[str]) -> None:
+  """Appends the symbols `attr` references: a flat symbol reference's, alone
+  or in arrays and dictionaries."""
+  if isinstance(attr, ir.FlatSymbolRefAttr):
+    names.append(attr.value)
+  elif isinstance(attr, ir.ArrayAttr):
+    for element in attr:
+      _symbol_references(element, names)
+  elif isinstance(attr, ir.DictAttr):
+    for i in range(len(attr)):
+      _symbol_references(attr[i].attr, names)
+
+
+def _references(op: ir.Operation) -> list[str]:
+  """The symbols `op` and the operations in it reference, each once, in the
+  order of a walk."""
+  names: list[str] = []
+
+  def visit(inner: ir.Operation) -> ir.WalkResult:
+    attributes = inner.attributes
+    for i in range(len(attributes)):
+      _symbol_references(attributes[i].attr, names)
+    return ir.WalkResult.ADVANCE
+
+  op.walk(visit)
+  return list(dict.fromkeys(names))
+
+
+def _symbol_name(op: ir.Operation) -> str:
+  return ir.StringAttr(op.attributes["sym_name"]).value
+
+
+def _private_function(op: ir.Operation) -> bool:
+  return (op.name == "func.func"
+          and "sym_visibility" in op.attributes
+          and ir.StringAttr(op.attributes["sym_visibility"]).value == "private")
+
+
+def _canonical_private_functions(m: ir.Module) -> None:
+  """Names `m`'s private functions by their place in its call graph and keeps
+  one of each alike set, so that a program states its private functions alike
+  whatever its lowering did. A nested jit lowers once per jaxpr traced (the
+  lowering caches it by the jaxpr object), so a process that traced one again
+  states two alike functions where another states one, each process numbering
+  them in the order it made them.
+
+  The unreferenced are dropped (`symbol-dce`). Then each private function, in
+  the post order of the call graph from the module's other operations (its
+  public functions, in order), has its references renamed to its callees' new
+  names and is printed without its own name. The first of each printing is
+  named `private.<n>`, n counting the printings (a name no symbol of `m` had);
+  each later one is erased, and its references renamed to the first's. A
+  function is referenced by flat symbol references in operations' attributes,
+  alone or in arrays and dictionaries: a call's callee, a custom call's
+  `called_computations`, a composite's decomposition."""
+  pm.PassManager.parse("builtin.module(symbol-dce)").run(m.operation)
+  tops = [op.operation for op in m.body.operations]
+  private = {_symbol_name(op): op for op in tops if _private_function(op)}
+  if not private:
+    return
+  taken = {_symbol_name(op) for op in tops if "sym_name" in op.attributes}
+  callees = {name: [ref for ref in _references(op) if ref in private]
+             for name, op in private.items()}
+  roots = [(op, [ref for ref in _references(op) if ref in private])
+           for op in tops if not _private_function(op)]
+
+  # The post order of the private functions from the roots' references.
+  order: list[str] = []
+  entered: set[str] = set()
+  for _, refs in roots:
+    for ref in refs:
+      if ref in entered:
+        continue
+      entered.add(ref)
+      stack = [(ref, iter(callees[ref]))]
+      while stack:
+        name, pending = stack[-1]
+        for callee in pending:
+          if callee not in entered:
+            entered.add(callee)
+            stack.append((callee, iter(callees[callee])))
+            break
+        else:
+          stack.pop()
+          order.append(name)
+
+  renamed: dict[str, str] = {}
+
+  def rename_references(op: ir.Operation, refs: list[str]) -> None:
+    for ref in refs:
+      if ref in renamed:
+        ir.SymbolTable.replace_all_symbol_uses(ref, renamed[ref], op)
+
+  firsts: dict[bytes, str] = {}
+  for name in order:
+    op = private[name]
+    rename_references(op, callees[name])
+    ir.SymbolTable.set_symbol_name(op, "")
+    printing = hashlib.sha256(type_cast(bytes, op.get_asm(
+        binary=True, use_local_scope=True, assume_verified=True))).digest()
+    first = firsts.get(printing)
+    if first is None:
+      first = f"private.{len(firsts)}"
+      while first in taken:
+        first += "_"
+      taken.add(first)
+      firsts[printing] = first
+      ir.SymbolTable.set_symbol_name(op, first)
+    else:
+      op.erase()
+    renamed[name] = first
+  for op, refs in roots:
+    rename_references(op, refs)
+
+
 def _canonical(m_original: ir.Module) -> ir.Module:
-  """A copy of `m_original` without its debug info, its embedded kernels' too;
-  the caller holds its context."""
+  """A copy of `m_original` without its debug info, its embedded kernels' too,
+  its private functions named and merged alike in every process
+  (`_canonical_private_functions`); the caller holds its context."""
   m = type_cast(ir.Module, m_original.operation.clone(ip=False))
   pm.PassManager.parse("builtin.module(strip-debuginfo)").run(m.operation)
   _strip_mosaic_debug_info(m)
@@ -383,6 +499,7 @@ def _canonical(m_original: ir.Module) -> ir.Module:
                            dialect=_triton_dialect)
   _strip_kernel_debug_info(m, custom_call_targets.MOSAIC_GPU, "module",
                            digest="kernel_hash", dialect=_mosaic_gpu_dialect)
+  _canonical_private_functions(m)
   return m
 
 

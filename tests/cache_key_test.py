@@ -484,6 +484,47 @@ class CacheKeyTest(jtu.JaxTestCase):
     self.assertEqual(program("/home/ubuntu/s/trees/caea5dc4fa46-1"),
                      program("/home/ubuntu/s/trees/b7bd6a6dbee7-1"))
 
+  def test_a_nested_jit_traced_again_states_its_program_alike(self):
+    # A nested jit lowers once per jaxpr traced: a process that traced it again
+    # (its trace cache had dropped it) states two alike private functions where
+    # another states one, numbered apart. Every process states it alike, or
+    # their persistent-cache reads never agree.
+    def nested():
+      def raw_fields(x):
+        return jax.numpy.sin(x) * 2.0
+      return jax.jit(raw_fields)
+
+    x = np.zeros((8,), np.float32)
+
+    def program(first, second):
+      return jax.jit(
+          lambda x: second(first(x)) + first(x)).lower(x).compiler_ir()
+
+    once = nested()
+    traced_once = program(once, once)
+    traced_twice = program(nested(), nested())
+
+    def private_functions(module):
+      return [op for op in module.body.operations
+              if "sym_visibility" in op.attributes
+              and "private" in str(op.attributes["sym_visibility"])]
+
+    self.assertLen(private_functions(traced_once), 1)
+    self.assertLen(private_functions(traced_twice), 2)
+    for digest in ("shared", "keyed"):
+      self.assertEqual(
+          getattr(cache_key.ComputationDigests(traced_once, False), digest),
+          getattr(cache_key.ComputationDigests(traced_twice, False), digest))
+
+  def test_programs_calling_their_functions_in_another_order_key_apart(self):
+    add = jax.jit(lambda x: x + 1.0)
+    scale = jax.jit(lambda x: x * 3.0)
+    x = np.zeros((8,), np.float32)
+    first = jax.jit(lambda x: add(x) - scale(x)).lower(x).compiler_ir()
+    second = jax.jit(lambda x: scale(x) - add(x)).lower(x).compiler_ir()
+    self.assertNotEqual(cache_key.ComputationDigests(first, False).shared,
+                        cache_key.ComputationDigests(second, False).shared)
+
   def test_a_mosaic_gpu_kernel_written_at_two_places_keys_alike(self):
     # A real Pallas Mosaic GPU kernel, lowered for an H100 on any host, its
     # source lines moved: its module carries their locations, which the key
