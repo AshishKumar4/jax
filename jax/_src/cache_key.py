@@ -23,7 +23,7 @@ import os
 import platform
 import sys
 from collections.abc import Callable
-from typing import cast as type_cast
+from typing import Any, cast as type_cast
 
 from jax import version as jax_version_module
 from jax._src import config
@@ -373,17 +373,30 @@ def _serialize_ir(m: ir.Module, ignore_custom_partitioning: bool) -> bytes:
   return output.getvalue()
 
 
-def _symbol_references(attr: ir.Attribute, names: list[str]) -> None:
+def _item(items: Any, i: int) -> ir.Attribute | None:
+  """The attribute `items[i]` holds (`items` an operation's attributes, an
+  array or a dictionary: a named attribute's value, an array's element), which
+  the bindings hand over cast to its own class; None for an
+  elements attribute whose element type they cast to none (complex): they
+  refuse it with a TypeError, and it references no symbol."""
+  try:
+    item = items[i]
+    return item.attr if isinstance(item, ir.NamedAttribute) else item
+  except TypeError:
+    return None
+
+
+def _symbol_references(attr: ir.Attribute | None, names: list[str]) -> None:
   """Appends the symbols `attr` references: a flat symbol reference's, alone
   or in arrays and dictionaries."""
   if isinstance(attr, ir.FlatSymbolRefAttr):
     names.append(attr.value)
   elif isinstance(attr, ir.ArrayAttr):
-    for element in attr:
-      _symbol_references(element, names)
+    for i in range(len(attr)):
+      _symbol_references(_item(attr, i), names)
   elif isinstance(attr, ir.DictAttr):
     for i in range(len(attr)):
-      _symbol_references(attr[i].attr, names)
+      _symbol_references(_item(attr, i), names)
 
 
 def _symbol_table(op: ir.Operation) -> bool:
@@ -407,7 +420,7 @@ def _references(op: ir.Operation) -> list[str]:
   def visit(inner: ir.Operation) -> ir.WalkResult:
     attributes = inner.attributes
     for i in range(len(attributes)):
-      _symbol_references(attributes[i].attr, names)
+      _symbol_references(_item(attributes, i), names)
     if _symbol_table(inner):
       return ir.WalkResult.SKIP
     return ir.WalkResult.ADVANCE

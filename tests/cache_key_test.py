@@ -594,6 +594,28 @@ class CacheKeyTest(jtu.JaxTestCase):
 
     self.assertEqual(program("helper"), program("other"))
 
+  def test_a_program_of_complex_constants_states_its_functions_alike(self):
+    # A complex constant is an elements attribute the bindings cast to no class
+    # of theirs; the functions holding them are named and merged as any.
+    def program(name):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @{name}(%a: tensor<complex<f32>>) -> tensor<complex<f32>> {{
+            %c = stablehlo.constant dense<(0.0, 1.0)> : tensor<complex<f32>>
+            %0 = stablehlo.add %a, %c : tensor<complex<f32>>
+            return %0 : tensor<complex<f32>>
+          }}
+          func.func public @main(%x: tensor<complex<f32>>, %y: tensor<complex<f64>>)
+              -> (tensor<complex<f32>>, tensor<complex<f64>>) {{
+            %c = stablehlo.constant dense<(2.0, 0.0)> : tensor<complex<f64>>
+            %0 = func.call @{name}(%x) : (tensor<complex<f32>>) -> tensor<complex<f32>>
+            %1 = stablehlo.multiply %y, %c : tensor<complex<f64>>
+            return %0, %1 : tensor<complex<f32>>, tensor<complex<f64>>
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertEqual(program("helper"), program("other"))
+
   def test_a_private_function_s_own_name_is_not_its_canonical_one(self):
     # A function already named as a canonical name would be is named as any.
     def program(name):
