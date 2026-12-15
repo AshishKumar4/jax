@@ -40,6 +40,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "google/protobuf/descriptor.h"
+#include "google/protobuf/descriptor.pb.h"
 #include "nanobind/nanobind.h"
 #include "nanobind/nb_defs.h"
 #include "nanobind/stl/function.h"  // IWYU pragma: keep
@@ -82,6 +84,8 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_attribute_map_util.h"
 #include "xla/python/pjrt_ifrt/transfer_server_interface.h"
 #include "xla/python/version.h"
+#include "xla/stream_executor/error_payloads.h"
+#include "xla/stream_executor/error_payloads.pb.h"
 #include "xla/tsl/python/lib/core/numpy.h"  // NOLINT
 
 #if defined(__linux__)
@@ -534,6 +538,44 @@ NB_MODULE(_jax, m) {
       nb::arg("get_local_topology_timeout_minutes").none() = std::nullopt,
       nb::arg("get_global_topology_timeout_minutes").none() = std::nullopt,
       nb::arg("transfer_server_factory").none() = std::nullopt);
+  // The schema of the payloads an error carries (JaxRuntimeError.payloads),
+  // as compiled into this jaxlib: its serialized FileDescriptorProto, from
+  // which a reader builds the messages the producers serialized; and the
+  // message each payload key holds, by key.
+  m.def(
+      "error_payloads_descriptor",
+      []() {
+        google::protobuf::FileDescriptorProto file;
+        stream_executor::MemoryAllocationFailure::descriptor()->file()->CopyTo(
+            &file);
+        std::string serialized;
+        file.SerializeToString(&serialized);
+        return nb::bytes(serialized.data(), serialized.size());
+      },
+      "The serialized FileDescriptorProto of the error payloads' schema "
+      "(stream_executor/error_payloads.proto) this jaxlib's runtime "
+      "serializes them with.");
+  {
+    nb::dict messages;
+    auto add = [&](absl::string_view key,
+                   const google::protobuf::Descriptor* descriptor) {
+      messages[nb::str(key.data(), key.size())] =
+          nb::str(descriptor->full_name().data(),
+                  descriptor->full_name().size());
+    };
+    add(stream_executor::kMemoryAllocationFailurePayloadKey,
+        stream_executor::MemoryAllocationFailure::descriptor());
+    add(stream_executor::kAutotuneExhaustedPayloadKey,
+        stream_executor::AutotuneExhausted::descriptor());
+    add(stream_executor::kRedzoneCheckFailurePayloadKey,
+        stream_executor::RedzoneCheckFailure::descriptor());
+    add(stream_executor::kKernelResourceExceededPayloadKey,
+        stream_executor::KernelResourceExceeded::descriptor());
+    add(stream_executor::kKernelLaunchFailurePayloadKey,
+        stream_executor::KernelLaunchFailure::descriptor());
+    m.attr("error_payload_messages") = messages;
+  }
+
   m.def("pjrt_plugin_loaded", [](std::string platform_name) -> bool {
     absl::StatusOr<const PJRT_Api*> pjrt_api = pjrt::PjrtApi(platform_name);
     return pjrt_api.ok();

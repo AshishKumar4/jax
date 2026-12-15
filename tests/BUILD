@@ -2565,6 +2565,13 @@ jax_multiplatform_test(
 )
 
 jax_multiplatform_test(
+    name = "error_payloads_test",
+    srcs = ["error_payloads_test.py"],
+    enable_backends = ["cpu"],
+    deps = py_deps("absl/testing"),
+)
+
+jax_multiplatform_test(
     name = "no_contract_test",
     srcs = ["no_contract_test.py"],
     enable_backends = ["cpu"],

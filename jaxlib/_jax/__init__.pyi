@@ -778,6 +778,10 @@ def get_tfrt_cpu_client(
     get_global_topology_timeout_minutes: int | None = ...,
     transfer_server_factory: TransferServerInterfaceFactory | None = ...,
 ) -> Client: ...
+def error_payloads_descriptor() -> bytes: ...
+
+error_payload_messages: dict[str, str]
+
 def pjrt_plugin_loaded(arg: str, /) -> bool: ...
 def load_pjrt_plugin(
     platform_name: str,
