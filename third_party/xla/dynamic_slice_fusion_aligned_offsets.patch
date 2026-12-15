@@ -93,10 +93,10 @@ index b62ad76e..94208a00 100644
  
  const HloInstruction* StripBitcasts(const HloInstruction* instr) {
 diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
-index 6644deaf..32e0956d 100644
+index 6644deaf..4b4753b9 100644
 --- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
-@@ -273,6 +273,116 @@ TEST_F(DynamicSliceFusionRewriterV2Test, NotContiguousSliceNotFused) {
+@@ -273,6 +273,117 @@ TEST_F(DynamicSliceFusionRewriterV2Test, NotContiguousSliceNotFused) {
    RunAndFilecheckHloRewrite(hlo, MakePipeline(), std::nullopt);
  }
  
@@ -171,14 +171,15 @@ index 6644deaf..32e0956d 100644
 +
 +    ENTRY main {
 +      %p0 = f32[65]{0} parameter(0)
-+      %c64 = s32[] constant(64)
-+      %ds = f32[64]{0} dynamic-slice(%p0, %c64), dynamic_slice_sizes={64}
++      %start = s32[] constant(64)
++      %ds = f32[64]{0} dynamic-slice(%p0, %start), dynamic_slice_sizes={64}
 +      ROOT %hero = f32[64]{0} custom-call(%ds),
 +        custom_call_target="fake_target"
 +    }
 +  )";
 +
-+  // The annotator may state the offset; no fusion takes the slice.
++  // Start 64 is 256 bytes in, but clamped to 1 it reads 4 bytes in: no fusion
++  // takes the slice.
 +  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
 +  ASSERT_TRUE(MakePipeline().Run(module.get()).ok());
 +  EXPECT_EQ(CountInstructionsWithOpcode(module->entry_computation(),

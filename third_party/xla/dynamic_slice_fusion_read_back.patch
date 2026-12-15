@@ -133,7 +133,7 @@ index a6589a61..b62ad76e 100644
  
    if (sliced_results.size() > 1) {
 diff --git a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
-index a20fe05e..6644deaf 100644
+index a20fe05e..0dc87b2d 100644
 --- a/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
 +++ b/xla/backends/gpu/hlo/transforms/dynamic_slice_fusion_rewriter_v2_test.cc
 @@ -2923,6 +2923,66 @@ TEST_F(DynamicSliceFusionRewriterV2Test, TupleOutputOneDUS) {
@@ -203,3 +203,75 @@ index a20fe05e..6644deaf 100644
  TEST_F(DynamicSliceFusionRewriterV2Test, TupleOutputNoDUS) {
    // Hero produces (f32[8,8], f32[8,8]). Neither output has DUS — both are
    // passthrough. With a sliced input, the rewriter should still fuse.
+@@ -3660,7 +3720,8 @@ TEST_F(DynamicSliceFusionRewriterV2Test,
+ TEST_F(DynamicSliceFusionRewriterV2Test,
+        HeroWithDusAndExternalUserNotDuplicated) {
+   // When a non-tuple hero with no sliced inputs feeds both a DUS and an
+-  // external user, it must not absorb the DUS and leave a duplicate hero.
++  // external user, the DUS is fused and the external user reads the hero's
++  // result back from the slice the DUS wrote: no duplicate hero is left.
+   const char* hlo = R"(
+     HloModule test
+ 
+@@ -3700,21 +3761,31 @@ TEST_F(DynamicSliceFusionRewriterV2Test,
+   )";
+ 
+   const char* expected = R"(
+-    ; CHECK-NOT: dynamic-slice-fusion
+-    ; CHECK:     body
++    ; CHECK:     %dynamic-slice-fusion{{.*}} {
+     ; CHECK:       {{.*}} custom-call(
++    ; CHECK:       ROOT {{.*}} dynamic-update-slice(
++    ; CHECK:     }
++    ; CHECK:     %body
++    ; CHECK:       %[[I:.+]] = s32[] get-tuple-element(%param), index=0
++    ; CHECK-NOT:   custom-call(
++    ; CHECK:       %[[FUSION:.+]] = f32[4,64]{1,0} fusion({{.*}}), kind=kCustom
+     ; CHECK-NOT:   custom-call(
++    ; CHECK:       %[[READ:.+]] = f32[1,64]{1,0} dynamic-slice(%[[FUSION]], %[[I]], %{{.+}}), dynamic_slice_sizes={1,64}
++    ; CHECK:       %[[HERO:.+]] = f32[64]{0} bitcast(%[[READ]])
++    ; CHECK:       add(%{{.+}}, %[[HERO]])
++    ; CHECK-NOT:   custom-call(
++    ; CHECK:     }
+   )";
+ 
+   RunAndFilecheckHloRewrite(hlo, MakePipeline(), expected);
+ }
+ 
+ TEST_F(DynamicSliceFusionRewriterV2Test,
+-       TupleOutputDusLeafWithExternalUserBecomesPassthrough) {
++       TupleOutputDusLeafWithExternalUserIsReadBack) {
+   // Hero produces (f32[8,8], f32[8,8]) from a sliced input. Output 0 feeds
+   // both a DUS and an external user (`add`), while output 1 feeds only a DUS.
+-  // Output 0 must become a passthrough output (replacing all uses of `gte0`)
+-  // and output 1's DUS is fused, leaving no duplicate hero in `body`.
++  // Both DUSes are fused, and the external user reads output 0 back from the
++  // slice its DUS wrote, leaving no duplicate hero in `body`.
+   const char* hlo = R"(
+     HloModule test
+ 
+@@ -3772,13 +3843,19 @@ TEST_F(DynamicSliceFusionRewriterV2Test,
+     ; CHECK:       {{.*}} dynamic-slice(
+     ; CHECK:       {{.*}} custom-call(
+     ; CHECK:       {{.*}} dynamic-update-slice(
+-    ; CHECK:       ROOT {{.*}} = (f32[8,8]{1,0}, f32[4,8,8]{2,1,0}) tuple(
++    ; CHECK:       {{.*}} dynamic-update-slice(
++    ; CHECK:       ROOT {{.*}} = (f32[4,8,8]{2,1,0}, f32[4,8,8]{2,1,0}) tuple(
+     ; CHECK:     }
+-    ; CHECK:     body
++    ; CHECK:     %body
++    ; CHECK:       %[[IVAR:.+]] = s32[] get-tuple-element(%p0), index=0
+     ; CHECK-NOT:   custom-call(
+-    ; CHECK:       {{.*}} fusion(
+-    ; CHECK-SAME:         kind=kCustom
+-    ; CHECK-SAME:         "name":"dynamic_slice_fusion"
++    ; CHECK:       %[[FUSION:.+]] = (f32[4,8,8]{2,1,0}, f32[4,8,8]{2,1,0}) fusion({{.*}}), kind=kCustom
++    ; CHECK-NOT:   custom-call(
++    ; CHECK:       %[[OUT0:.+]] = f32[4,8,8]{2,1,0} get-tuple-element(%[[FUSION]]), index=0
++    ; CHECK-NOT:   custom-call(
++    ; CHECK:       %[[READ:.+]] = f32[1,8,8]{2,1,0} dynamic-slice(%[[OUT0]], %[[IVAR]], %{{.+}}, %{{.+}}), dynamic_slice_sizes={1,8,8}
++    ; CHECK:       %[[GTE0:.+]] = f32[8,8]{1,0} bitcast(%[[READ]])
++    ; CHECK:       add(%{{.+}}, %[[GTE0]])
+     ; CHECK-NOT:   custom-call(
+     ; CHECK:     }
+   )";
