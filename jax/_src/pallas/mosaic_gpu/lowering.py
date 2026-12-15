@@ -865,7 +865,7 @@ def lowering_inputs(
         mesh=jax_mesh,
         known_multihost_mesh=bool(
             mgpu_core._is_known_multihost_mesh(jax_mesh)),
-        smem_size_bound=mgpu_core._SMEM_SIZE_BOUND,
+        smem_size_bound=mgpu_core._smem_size_bound(),
     )
   except (ValueError, RuntimeError, IndexError):
     return None

@@ -79,6 +79,15 @@ def artificial_shared_memory_limit(limit):
     finally:
         _SMEM_SIZE_BOUND = old_limit
 
+
+def _smem_size_bound() -> int | None:
+  """The bound on a block's shared memory `artificial_shared_memory_limit`
+  sets, or the one the lowering's inputs state where they are set
+  (`lowering_inputs.using`)."""
+  if (inputs := lowering_inputs.current()) is not None:
+    return inputs.smem_size_bound
+  return _SMEM_SIZE_BOUND
+
 # This tracks the latest Mosaic GPU IR version with a monthly delay.
 FWD_COMPAT_IR_VERSION = 9
 
@@ -943,10 +952,7 @@ def _launch(
     smem_bytes = profiler_start + profiler_spec.smem_bytes(block=block)
 
   max_smem_bytes = _max_smem_bytes()
-  if (inputs := lowering_inputs.current()) is not None:
-    smem_size_bound = inputs.smem_size_bound
-  else:
-    smem_size_bound = _SMEM_SIZE_BOUND
+  smem_size_bound = _smem_size_bound()
   if smem_size_bound is not None:
     max_smem_bytes = min(max_smem_bytes, smem_size_bound)
   if smem_bytes > max_smem_bytes:

@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU-runnable: a Mosaic GPU lowering asked of a provider and handed to it."""
 
+import dataclasses
 import json
 
 from absl.testing import absltest
@@ -22,6 +23,7 @@ from jax._src.pallas.mosaic_gpu import lowering_provider
 from jax._src.lib.mlir import ir
 import jax.experimental.mosaic.gpu as mgpu
 from jax.experimental.mosaic.gpu import core as mgpu_core
+from jax.experimental.mosaic.gpu import lowering_inputs
 from jax.experimental.pallas import mosaic_gpu as plgpu
 import jax.numpy as jnp
 
@@ -141,6 +143,17 @@ class LoweringProviderTest(jtu.JaxTestCase):
     first, second = self.provider.lookups
     self.assertEqual((first.name, second.name), ("scaled", "scaled"))
     self.assertNotEqual(str(first.jaxpr), str(second.jaxpr))
+
+  def test_a_request_states_the_shared_memory_bound_its_lowering_reads(self):
+    # A worker lowering under another process's inputs (`using`) reads their
+    # bound, not its own process's: its request states the one it reads.
+    _lowered(_kernel(2.0))
+    (request,) = self.provider.lookups
+    self.assertIsNone(request.inputs.smem_size_bound)
+    held = dataclasses.replace(request.inputs, smem_size_bound=100_000)
+    with lowering_inputs.using(held):
+      _lowered(_kernel(2.0))
+    self.assertEqual(self.provider.lookups[1].inputs.smem_size_bound, 100_000)
 
   def test_a_request_states_its_serialization_mode(self):
     _lowered(_kernel(2.0))

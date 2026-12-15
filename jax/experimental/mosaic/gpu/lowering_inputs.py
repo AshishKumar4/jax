@@ -20,7 +20,7 @@ lowering cache keys those answers, so every read inside the lowering it caches
 must give the answer it keyed. ``using`` sets them for the duration of the
 lowering, and each reader (``utils._infer_arch``, ``core._max_smem_bytes``,
 ``core.is_single_process_multi_device_topology``, ``core.is_nvshmem_available``,
-``core._is_known_multihost_mesh``, and ``core._SMEM_SIZE_BOUND``) consults
+``core._is_known_multihost_mesh``, and ``core._smem_size_bound``) consults
 ``current()`` before it reads the process.
 
 While they are set the lowering is a cache's: it carries no source locations
@@ -49,7 +49,7 @@ class LoweringInputs:
   # A call about another mesh (or none) is not this mesh's answer.
   mesh: Any
   known_multihost_mesh: bool
-  # ``core._SMEM_SIZE_BOUND``.
+  # ``core._smem_size_bound()``.
   smem_size_bound: int | None
 
 
