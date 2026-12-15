@@ -332,6 +332,7 @@ NB_MODULE(_jax_mlir_ext, m) {
 
         if (register_pipelines) {
           mlirMosaicGpuRegisterSerdePass();
+          mlirMosaicGpuRegisterDropRepeatedCollectiveBarriersPass();
           mlirRegisterTransformsPasses();
           // For Shardy
           mlirRegisterAllSdyPassesAndPipelines();

@@ -142,6 +142,19 @@ cc_test(
 )
 
 cc_library(
+    name = "collective_barriers",
+    srcs = ["collective_barriers.cc"],
+    hdrs = ["collective_barriers.h"],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
+        "@xla//xla/mosaic:pass_boilerplate",
+    ],
+)
+
+cc_library(
     name = "serde",
     srcs = ["serde.cc"],
     hdrs = ["serde.h"],
@@ -228,6 +241,7 @@ cc_library(
     srcs = CAPI_SOURCES,
     hdrs = CAPI_HEADERS,
     deps = [
+        ":collective_barriers",
         ":serde",
         "@llvm-project//mlir:CAPIIRHeaders",
     ],

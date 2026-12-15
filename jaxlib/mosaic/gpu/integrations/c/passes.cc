@@ -15,9 +15,14 @@ limitations under the License.
 
 #include "jaxlib/mosaic/gpu/integrations/c/passes.h"
 
+#include "jaxlib/mosaic/gpu/collective_barriers.h"
 #include "jaxlib/mosaic/gpu/serde.h"
 
 extern "C" {
 
 void mlirMosaicGpuRegisterSerdePass() { mosaic::gpu::registerSerdePass(); }
+
+void mlirMosaicGpuRegisterDropRepeatedCollectiveBarriersPass() {
+  mosaic::gpu::registerDropRepeatedCollectiveBarriersPass();
+}
 }

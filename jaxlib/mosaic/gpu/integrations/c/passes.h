@@ -24,6 +24,9 @@ extern "C" {
 
 MLIR_CAPI_EXPORTED void mlirMosaicGpuRegisterSerdePass();
 
+MLIR_CAPI_EXPORTED void
+mlirMosaicGpuRegisterDropRepeatedCollectiveBarriersPass();
+
 #ifdef __cplusplus
 }
 #endif
