@@ -1092,6 +1092,40 @@ class InterpretTest(jtu.JaxTestCase):
     acc = jax.device_put(jnp.full((8, 128), 2.0, dtype=jnp.float32), sharded)
     np.testing.assert_array_equal(accumulate(x, acc), x + acc)
 
+  def test_a_kernel_of_two_cores_runs_under_a_checked_shard_map(self):
+    # Each core's grid is traced apart, outside the map, where the operands'
+    # variance over the map's axis names an axis no trace binds.
+    core_mesh = pltpu.TensorCoreMesh(axis_name='core', num_cores=2)
+
+    def add_core_index(x):
+      @pl.kernel(
+          out_type=x,
+          mesh=core_mesh,
+          scratch_types=[
+              pltpu.VMEM((4, 128), x.dtype),
+              pltpu.SemaphoreType.DMA,
+          ],
+          interpret=pltpu.InterpretParams(),
+      )
+      def kernel(x_ref, y_ref, vmem_ref, dma_sem):
+        core_index = jax.lax.axis_index('core')
+        slc = pl.ds(core_index * 4, 4)
+        pltpu.async_copy(x_ref.at[slc], vmem_ref, dma_sem).wait()
+        vmem_ref[...] = vmem_ref[...] + core_index.astype(x.dtype)
+        pltpu.async_copy(vmem_ref, y_ref.at[slc], dma_sem).wait()
+      return kernel(x)
+
+    mesh = jax.make_mesh((1,), ('data',),
+                         axis_types=(jax.sharding.AxisType.Explicit,))
+    spec = jax.sharding.PartitionSpec('data')
+    mapped = jax.jit(jax.shard_map(add_core_index, mesh=mesh, in_specs=spec,
+                                   out_specs=spec, check_vma=True))
+    x = jax.device_put(jnp.zeros((8, 128), dtype=jnp.float32),
+                       jax.sharding.NamedSharding(mesh, spec))
+    np.testing.assert_array_equal(
+        mapped(x), np.repeat(np.arange(2, dtype=np.float32), 4)[:, None]
+        * np.ones((1, 128), dtype=np.float32))
+
   def test_vmap_batches_an_operand_aliased_to_its_output(self):
     # mpmd_map's batching rule batches an unbatched operand aliased to an
     # output, as every output is batched.

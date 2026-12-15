@@ -18,6 +18,7 @@ import functools
 import jax
 from jax._src import cache_key
 from jax._src import callback
+from jax._src import config
 from jax._src import core
 from jax._src import util
 import jax.core as jax_core
@@ -184,6 +185,26 @@ def _call_threadmap_callback(token, device_id, jaxpr, num_threads, consts,
   )
 
 
+def _plain_binders(jaxpr: core.Jaxpr) -> core.Jaxpr:
+  """`jaxpr` with its constants and arguments typed as the plain arrays a
+  thread map's callback hands it, varying over no manual axes."""
+  plain = {
+      var: core.Var(core.ShapedArray(var.aval.shape, var.aval.dtype,
+                                     weak_type=var.aval.weak_type))
+      for var in (*jaxpr.constvars, *jaxpr.invars)
+      if isinstance(var.aval, core.ShapedArray)}
+
+  def bound(atom):
+    return plain.get(atom, atom) if isinstance(atom, core.Var) else atom
+
+  return jaxpr.replace(
+      constvars=[bound(var) for var in jaxpr.constvars],
+      invars=[bound(var) for var in jaxpr.invars],
+      eqns=[eqn.replace(invars=[bound(atom) for atom in eqn.invars])
+            for eqn in jaxpr.eqns],
+      outvars=[bound(atom) for atom in jaxpr.outvars])
+
+
 def thread_map(
     f,
     num_threads,
@@ -206,7 +227,12 @@ def thread_map(
     # (instead of the caller's `token`) to make this more clear.
     return f(core_or_thread_index, jnp.int32(NESTED_TOKEN_VALUE), *args)
 
-  jaxpr = jax.make_jaxpr(_f)(jnp.int32(0), *args)
+  # Traced with no variance checked, its binders typed as plain arrays: the
+  # threads run `f` on host arrays apart from the caller, outside any shard_map
+  # the caller is in, over whose axes the caller's values vary.
+  with config._check_vma(False):
+    jaxpr = jax.make_jaxpr(_f)(jnp.int32(0), *args)
+  jaxpr = jaxpr.replace(jaxpr=_plain_binders(jaxpr.jaxpr))
 
   # Its constants go as operands, the jaxpr the callback holds bare: inside an
   # outer trace (a warp-specialized kernel's block body) they are that trace's
