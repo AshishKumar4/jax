@@ -189,10 +189,17 @@ class TypedNdArray(np.ndarray):
     return f'{prefix}{s},{sep}{dtype_str}'
 
   def __reduce__(self):
-    return (TypedNdArray, (np.asarray(self), self.aval.weak_type))
+    return (_typed_ndarray, (np.asarray(self), self.aval.weak_type))
 
-  def __getnewargs__(self):
-    return (np.asarray(self), self.aval.weak_type)
+
+def _typed_ndarray(val: np.ndarray, weak_type: bool) -> TypedNdArray:
+  """A pickled TypedNdArray, made again from its value and weak type.
+
+  Its aval is made from them when read, as a pickled jax.Array's is.
+  """
+  obj = TypedNdArray(val)
+  obj._weak_type = weak_type
+  return obj
 
 
 _jax.set_typed_ndarray_type(TypedNdArray)

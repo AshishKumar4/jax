@@ -19,6 +19,7 @@ import functools
 from functools import partial
 import itertools
 import operator
+import pickle
 import types
 
 from absl.testing import absltest
@@ -561,6 +562,15 @@ class DtypesTest(jtu.JaxTestCase):
     self.assertEqual(dtypes.dtype(TypedComplex(0, np.dtype(np.complex64))), np.dtype(np.complex64))
     self.assertEqual(dtypes.dtype(TypedNdArray(np.array([0], dtype=np.int32))), np.dtype(np.int32))
     self.assertEqual(dtypes.dtype(TypedNdArray(np.array([0], dtype=np.int64))), np.dtype(np.int64))
+
+  @parameterized.parameters(False, True)
+  def testTypedNdArrayUnpicklesAsPickled(self, weak_type):
+    aval = core.ShapedArray((2,), np.dtype(np.int32), weak_type=weak_type)
+    x = TypedNdArray(np.array([6, 7], np.int32), aval=aval)
+    y = pickle.loads(pickle.dumps(x))
+    self.assertIsInstance(y, TypedNdArray)
+    self.assertEqual(y.aval, x.aval)
+    self.assertArraysEqual(jax.device_put(y), np.array([6, 7], np.int32))
 
   @parameterized.parameters(all_dtypes)
   def testDtypeFromValue(self, dtype):
