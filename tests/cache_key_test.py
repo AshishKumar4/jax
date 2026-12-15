@@ -616,6 +616,53 @@ class CacheKeyTest(jtu.JaxTestCase):
 
     self.assertEqual(program("helper"), program("other"))
 
+  def test_functions_attributes_naming_a_private_function_key_as_any(self):
+    # A function's own attributes name a private function too, renamed with it.
+    def program(name):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @{name}(%a: tensor<f32>) -> tensor<f32> {{
+            %0 = stablehlo.add %a, %a : tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          func.func private @wrapper(%a: tensor<f32>) -> tensor<f32>
+              attributes {{test.uses = @{name}}} {{
+            return %a : tensor<f32>
+          }}
+          func.func public @main(%x: tensor<f32>) -> tensor<f32>
+              attributes {{test.uses = @{name}}} {{
+            %0 = func.call @wrapper(%x) : (tensor<f32>) -> tensor<f32>
+            return %0 : tensor<f32>
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertEqual(program("helper"), program("other"))
+
+  def test_a_nested_reference_s_parts_are_its_tables_names(self):
+    # @inner::@helper names the nested module's @helper whatever the outer
+    # module's private function is named.
+    def program(name):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @{name}(%a: tensor<f32>) -> tensor<f32> {{
+            %0 = stablehlo.add %a, %a : tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          func.func public @main(%x: tensor<f32>) -> tensor<f32>
+              attributes {{test.uses = @inner::@helper}} {{
+            %0 = func.call @{name}(%x) : (tensor<f32>) -> tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          module @inner {{
+            func.func @helper(%a: tensor<f32>) -> tensor<f32> {{
+              %0 = stablehlo.negate %a : tensor<f32>
+              return %0 : tensor<f32>
+            }}
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertEqual(program("helper"), program("other"))
+
   def test_a_private_function_s_own_name_is_not_its_canonical_one(self):
     # A function already named as a canonical name would be is named as any.
     def program(name):

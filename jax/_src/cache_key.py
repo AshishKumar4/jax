@@ -23,7 +23,7 @@ import os
 import platform
 import sys
 from collections.abc import Callable
-from typing import Any, cast as type_cast
+from typing import cast as type_cast
 
 from jax import version as jax_version_module
 from jax._src import config
@@ -373,202 +373,13 @@ def _serialize_ir(m: ir.Module, ignore_custom_partitioning: bool) -> bytes:
   return output.getvalue()
 
 
-def _item(items: Any, i: int) -> ir.Attribute | None:
-  """The attribute `items[i]` holds (`items` an operation's attributes, an
-  array or a dictionary: a named attribute's value, an array's element), which
-  the bindings hand over cast to its own class; None for an
-  elements attribute whose element type they cast to none (complex): they
-  refuse it with a TypeError, and it references no symbol."""
-  try:
-    item = items[i]
-    return item.attr if isinstance(item, ir.NamedAttribute) else item
-  except TypeError:
-    return None
-
-
-def _symbol_references(attr: ir.Attribute | None, names: list[str]) -> None:
-  """Appends the symbols `attr` references: a flat symbol reference's, alone
-  or in arrays and dictionaries."""
-  if isinstance(attr, ir.FlatSymbolRefAttr):
-    names.append(attr.value)
-  elif isinstance(attr, ir.ArrayAttr):
-    for i in range(len(attr)):
-      _symbol_references(_item(attr, i), names)
-  elif isinstance(attr, ir.DictAttr):
-    for i in range(len(attr)):
-      _symbol_references(_item(attr, i), names)
-
-
-def _symbol_table(op: ir.Operation) -> bool:
-  """Whether `op` is a symbol table: a scope whose operations' flat symbol
-  references name its own symbols, not its parent's."""
-  if not len(op.regions):
-    return False
-  try:
-    ir.SymbolTable(op)
-  except TypeError:  # The binding's refusal of an operation that is none.
-    return False
-  return True
-
-
-def _references(op: ir.Operation) -> list[str]:
-  """The symbols `op` and the operations in its scope reference, each once, in
-  the order of a walk: of a symbol table, `op` or one in it, its attributes
-  alone, as its operations' references name its own symbols."""
-  names: list[str] = []
-
-  def visit(inner: ir.Operation) -> ir.WalkResult:
-    attributes = inner.attributes
-    for i in range(len(attributes)):
-      _symbol_references(_item(attributes, i), names)
-    if _symbol_table(inner):
-      return ir.WalkResult.SKIP
-    return ir.WalkResult.ADVANCE
-
-  op.walk(visit, ir.WalkOrder.PRE_ORDER)
-  return list(dict.fromkeys(names))
-
-
-def _symbol_name(op: ir.Operation) -> str:
-  return ir.StringAttr(op.attributes["sym_name"]).value
-
-
-def _private_function(op: ir.Operation) -> bool:
-  """Whether `op` is a private function with a body: one named by its module
-  alone. A declaration's name is what links it."""
-  return (op.name == "func.func"
-          and "sym_visibility" in op.attributes
-          and ir.StringAttr(op.attributes["sym_visibility"]).value == "private"
-          and len(op.regions[0].blocks) > 0)
-
-
-def _canonical_private_functions(m: ir.Module) -> None:
-  """Names `m`'s private functions by their place in its call graph and keeps
-  one of each alike set, so that a program states its private functions alike
-  whatever its lowering did. A nested jit lowers once per jaxpr traced (the
-  lowering caches it by the jaxpr object), so a process that traced one again
-  states two alike functions where another states one, each process numbering
-  them in the order it made them.
-
-  The unreferenced are dropped (`symbol-dce`). Then each private function, in
-  the post order of the call graph from the module's other operations (its
-  public functions, in order), has its references renamed to its callees' new
-  names and is printed without its own name. The first of each printing
-  survives and each later one is erased, its references renamed to the
-  first's. The survivors are named `private.<n>` in that order, n counting
-  them, with no name a
-  symbol that stays has (a public function's, a declaration's), whatever names
-  the functions had, through temporary names no symbol had; and they are
-  defined in that order, after every other operation of `m`. A
-  function is referenced by flat symbol references in operations' attributes,
-  alone or in arrays and dictionaries: a call's callee, a custom call's
-  `called_computations`, a composite's decomposition. Declarations keep their
-  names, which link them. A symbol table nested in `m` is a scope of its own:
-  its operations' references name its symbols, and are left as they are, while
-  its own attributes' name `m`'s."""
-  pm.PassManager.parse("builtin.module(symbol-dce)").run(m.operation)
-  tops = [op.operation for op in m.body.operations]
-  private = {_symbol_name(op): op for op in tops if _private_function(op)}
-  if not private:
-    return
-  callees = {name: [ref for ref in _references(op) if ref in private]
-             for name, op in private.items()}
-  roots = [(op, [ref for ref in _references(op) if ref in private])
-           for op in tops if not _private_function(op)]
-
-  # The post order of the private functions from the roots' references.
-  order: list[str] = []
-  entered: set[str] = set()
-  for _, refs in roots:
-    for ref in refs:
-      if ref in entered:
-        continue
-      entered.add(ref)
-      stack = [(ref, iter(callees[ref]))]
-      while stack:
-        name, pending = stack[-1]
-        for callee in pending:
-          if callee not in entered:
-            entered.add(callee)
-            stack.append((callee, iter(callees[callee])))
-            break
-        else:
-          stack.pop()
-          order.append(name)
-
-  # The names that stay: every symbol of `m` but the private functions named
-  # here, alike in every process of a program.
-  names = {_symbol_name(op) for op in tops if "sym_name" in op.attributes}
-  staying = names - set(order)
-  # The functions named here are first named by temporary names no symbol of
-  # `m` starts with, so no reference is renamed to a name another still holds.
-  temporary = "canonical."
-  while any(name.startswith(temporary) for name in names):
-    temporary += "_"
-
-  def scope(op: ir.Operation) -> ir.Operation:
-    """Where `op`'s references to private functions are renamed from: `op`,
-    or `m` where `op` is a symbol table, as renaming from one renames in its
-    body, whose references name its own symbols, too; renamed from `m` its own
-    attributes are, its body not."""
-    return m.operation if _symbol_table(op) else op
-
-  renamed: dict[str, str] = {}
-
-  def rename_references(op: ir.Operation, refs: list[str]) -> None:
-    for ref in refs:
-      if ref in renamed:
-        ir.SymbolTable.replace_all_symbol_uses(ref, renamed[ref], scope(op))
-
-  firsts: dict[bytes, str] = {}
-  survivors: list[tuple[str, ir.Operation]] = []
-  for name in order:
-    op = private[name]
-    rename_references(op, callees[name])
-    ir.SymbolTable.set_symbol_name(op, "")
-    printing = hashlib.sha256(type_cast(bytes, op.get_asm(
-        binary=True, use_local_scope=True, assume_verified=True))).digest()
-    first = firsts.get(printing)
-    if first is None:
-      first = firsts[printing] = f"{temporary}{len(firsts)}"
-      ir.SymbolTable.set_symbol_name(op, first)
-      survivors.append((name, op))
-    else:
-      op.erase()
-    renamed[name] = first
-  for op, refs in roots:
-    rename_references(op, refs)
-
-  # Each surviving function's final name, private.<n> by its order (a name no
-  # symbol that stays has), its references renamed to it from the temporary
-  # one, and the functions defined in that order after every other operation.
-  final: dict[str, str] = {}
-  for n, (_, op) in enumerate(survivors):
-    final_name = f"private.{n}"
-    while final_name in staying:
-      final_name += "_"
-    final[_symbol_name(op)] = final_name
-
-  def finalize_references(op: ir.Operation, refs: list[str]) -> None:
-    for temporary_name in dict.fromkeys(
-        renamed[ref] for ref in refs if ref in renamed):
-      ir.SymbolTable.replace_all_symbol_uses(
-          temporary_name, final[temporary_name], scope(op))
-
-  for name, op in survivors:
-    finalize_references(op, callees[name])
-    ir.SymbolTable.set_symbol_name(op, final[_symbol_name(op)])
-  for op, refs in roots:
-    finalize_references(op, refs)
-  for _, op in survivors:
-    op.detach_from_parent()
-    ir.InsertionPoint(m.body).insert(op)
-
-
 def _canonical(m_original: ir.Module) -> ir.Module:
   """A copy of `m_original` without its debug info, its embedded kernels' too,
-  its private functions named and merged alike in every process
-  (`_canonical_private_functions`); the caller holds its context."""
+  and its unreferenced private symbols, its private functions named by their
+  place in its call graph, each alike set merged and defined in that order, so
+  that every process states a program alike however often it traced its
+  nested jits (jaxlib's jax-canonical-private-functions); the caller holds its
+  context."""
   m = type_cast(ir.Module, m_original.operation.clone(ip=False))
   pm.PassManager.parse("builtin.module(strip-debuginfo)").run(m.operation)
   _strip_mosaic_debug_info(m)
@@ -576,7 +387,10 @@ def _canonical(m_original: ir.Module) -> ir.Module:
                            dialect=_triton_dialect)
   _strip_kernel_debug_info(m, custom_call_targets.MOSAIC_GPU, "module",
                            digest="kernel_hash", dialect=_mosaic_gpu_dialect)
-  _canonical_private_functions(m)
+  pipeline = pm.PassManager.parse(
+      "builtin.module(symbol-dce,jax-canonical-private-functions)")
+  pipeline.enable_verifier(False)
+  pipeline.run(m.operation)
   return m
 
 

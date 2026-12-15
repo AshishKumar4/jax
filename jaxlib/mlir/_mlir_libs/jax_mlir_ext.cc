@@ -58,6 +58,7 @@ limitations under the License.
 #include "nanobind/stl/string_view.h"  // IWYU pragma: keep
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/integrations/c/passes.h"
+#include "jaxlib/mlir/_mlir_libs/canonical_private_functions.h"
 #include "jaxlib/mlir/_mlir_libs/traceback_to_location.h"
 #include "jaxlib/mosaic/gpu/integrations/c/passes.h"
 #include "stablehlo/dialect/VhloOps.h"
@@ -333,6 +334,7 @@ NB_MODULE(_jax_mlir_ext, m) {
         if (register_pipelines) {
           mlirMosaicGpuRegisterSerdePass();
           mlirMosaicGpuRegisterDropRepeatedCollectiveBarriersPass();
+          RegisterCanonicalPrivateFunctionsPass();
           mlirRegisterTransformsPasses();
           // For Shardy
           mlirRegisterAllSdyPassesAndPipelines();
