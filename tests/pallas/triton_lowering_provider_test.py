@@ -13,11 +13,13 @@
 # limitations under the License.
 """CPU-runnable: a Pallas Triton lowering asked of a provider and handed to it."""
 
+import json
 import sys
 
 from absl.testing import absltest
 import jax
 from jax._src import test_util as jtu
+from jax._src.lib.mlir import ir
 from jax.experimental import pallas as pl
 import jax.numpy as jnp
 
@@ -120,6 +122,71 @@ class LoweringProviderTest(jtu.JaxTestCase):
     _lowered(_scaled(2.0, debug=True))
     self.assertEmpty(self.provider.lookups)
     self.assertEmpty(self.provider.artifacts)
+
+
+def _backend_configs(kernel, *shapes) -> list[dict]:
+  """The backend configs of the Triton calls `kernel`'s program lowers to, for
+  an H100, read off the lowered module (a dictionary, which a custom call
+  holds as mhlo.backend_config)."""
+  device = jax.sharding.AbstractDevice(
+      device_kind="NVIDIA H100 80GB HBM3", platform="gpu", num_cores=132,
+      compute_capability="9.0",
+  )
+  mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+  with jax.sharding.use_abstract_mesh(mesh):
+    module = jax.jit(kernel).trace(*shapes).lower(
+        lowering_platforms=("cuda",)).compiler_ir("stablehlo")
+  configs = []
+
+  def visit(op):
+    if (op.name == "stablehlo.custom_call"
+        and "triton" in ir.StringAttr(op.attributes["call_target_name"]).value):
+      config = op.attributes["mhlo.backend_config"]
+      configs.append({config[i].name: config[i].attr
+                      for i in range(len(config))})
+    return ir.WalkResult.ADVANCE
+
+  module.operation.walk(visit)
+  return configs
+
+
+@jtu.with_config(jax_traceback_filtering="off")
+class CostEstimateTest(jtu.JaxTestCase):
+
+  def setUp(self):
+    if sys.platform == "win32":
+      self.skipTest("Pallas Triton is not available on Windows")
+    super().setUp()
+    self.enter_context(jtu.ignore_warning(
+        category=DeprecationWarning,
+        message="The Pallas Triton backend is deprecated"))
+
+  def test_a_calls_cost_estimate_is_on_its_custom_call_scaled_by_vmap(self):
+    def kernel(x_ref, o_ref):
+      o_ref[...] = x_ref[...] * 2.0
+
+    call = pl.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct((128,), jnp.float32),
+        compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=1),
+        cost_estimate=pl.CostEstimate(
+            flops=128, transcendentals=0, bytes_accessed=1024),
+    )
+    (config,) = _backend_configs(
+        call, jax.ShapeDtypeStruct((128,), jnp.float32))
+    self.assertEqual(
+        json.loads(ir.StringAttr(config["cost_estimate_json"]).value),
+        dict(flops=128, transcendentals=0, bytes_accessed=1024,
+             remote_bytes_transferred=0))
+    (batched,) = _backend_configs(
+        jax.vmap(call), jax.ShapeDtypeStruct((3, 128), jnp.float32))
+    self.assertEqual(
+        json.loads(ir.StringAttr(batched["cost_estimate_json"]).value)["flops"],
+        3 * 128)
+
+  def test_a_call_with_no_cost_estimate_states_none(self):
+    (config,) = _backend_configs(
+        _scaled(2.0), jax.ShapeDtypeStruct((128,), jnp.float32))
+    self.assertNotIn("cost_estimate_json", config)
 
 
 if __name__ == "__main__":

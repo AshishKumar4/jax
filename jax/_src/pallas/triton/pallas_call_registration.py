@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Final
 
@@ -62,7 +63,7 @@ def pallas_call_lowering(
     metadata: frozen_dict.FrozenDict[str, str] | None,
     name: str | None,
 ):
-  del interpret, out_avals, cost_estimate, name
+  del interpret, out_avals, name
 
   deprecations.warn(
       "jax-pallas-triton",
@@ -165,6 +166,14 @@ def pallas_call_lowering(
     # This field is unstable and may be removed in the future.
     backend_config["serialized_metadata"] = ir.StringAttr.get(
         serialized_metadata
+    )
+  if cost_estimate is not None:
+    # The call's cost as its caller estimated it, scaled by the transforms
+    # applied since (pallas_call's JVP and batching rules), for a reader of the
+    # lowered program to count its work by; XLA's Triton call reads it not, as
+    # Mosaic GPU's leaves the same key.
+    backend_config["cost_estimate_json"] = ir.StringAttr.get(
+        json.dumps(dataclasses.asdict(cost_estimate))
     )
   return mlir.custom_call(
       call_target_name=CUSTOM_CALL_TARGET_NAME,
