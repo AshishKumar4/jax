@@ -44,6 +44,7 @@ from jax._src import distributed
 from jax._src import monitoring
 from jax._src import path as pathlib
 from jax._src import test_util as jtu
+from jax._src.lib import _jax
 from jax._src import test_warning_util
 from jax._src import xla_bridge
 from jax._src.compilation_cache_interface import CacheInterface
@@ -1171,6 +1172,42 @@ class CompilationCacheDisabledTest(CompilationCacheTestCase):
       self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_kernel_cache_file, "")
       self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_per_fusion_autotune_cache_dir, "")
       self.assertEqual(compile_options.executable_build_options.debug_options.xla_gpu_experimental_autotune_cache_mode, xc.AutotuneCacheMode.UPDATE)
+
+class _PeerSilentClient:
+  """A distributed runtime client whose store holds what this process sets
+  alone: every peer stays silent."""
+
+  def __init__(self):
+    self.store = {}
+
+  def key_value_set(self, key, value):
+    self.store[key] = value
+
+  def blocking_key_value_get(self, key, timeout_ms):
+    del timeout_ms  # A peer's vote never comes.
+    if key not in self.store:
+      raise _jax.JaxRuntimeError(f"DEADLINE_EXCEEDED: {key}")
+    return self.store[key]
+
+  def key_value_dir_get(self, prefix):
+    return [(key, value) for key, value in self.store.items()
+            if key.startswith(prefix)]
+
+
+class CacheReadAgreementTimeoutTest(jtu.JaxTestCase):
+
+  def test_a_silent_peer_is_refused_with_the_votes_the_service_holds(self):
+    agreement = compiler._Agreement(
+        _PeerSilentClient(), process_id=0, processes=(0, 1), program="p",
+        occurrences=compiler._Occurrences())
+    with config.agree_cache_reads_between_hosts_timeout_ms(1):
+      with self.assertRaisesRegex(
+          RuntimeError,
+          r"processes \[1\] did not state .*\(read vote 1 on program p in "
+          r"this session\); the votes the coordination service holds: "
+          r"\[\('jax_cache_votes/read/p/1/0', 'key\|\|1'\)\]"):
+        agreement.holding("f", "read", "key", None, held=True)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

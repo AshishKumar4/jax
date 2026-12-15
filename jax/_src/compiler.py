@@ -1003,6 +1003,8 @@ class _Agreement:
     no round goes while a peer, on any of its threads, has yet to read it."""
     rounds = f"jax_cache_votes/{kind}/{self.program}"
     number = self.occurrences.next(self.client, rounds)
+    logger.debug("Process %d states its %s vote %d on program %s",
+                 self.process_id, kind, number, self.program)
     self.client.key_value_set(f"{rounds}/{number}/{self.process_id}",
                               f"{cache_key or ''}|{shared_key or ''}|"
                               f"{int(held)}")
@@ -1020,7 +1022,8 @@ class _Agreement:
       raise RuntimeError(
           f"processes {silent} did not state within {timeout_ms / 1000:.0f} s "
           f"whether their persistent compilation cache holds '{module_name}' "
-          f"({kind} vote {number} on it in this session)")
+          f"({kind} vote {number} on program {self.program} in this session); "
+          f"the votes the coordination service holds: {self._held_votes()}")
     if self.client.key_value_increment(
         f"{rounds}/{number}/read", 1) == len(self.processes):
       self.client.key_value_delete(f"{rounds}/{number}")
@@ -1041,6 +1044,15 @@ class _Agreement:
         holders, list(self.processes),
         "reads" if read else "compiles" + ("" if shared else " apart"))
     return _Vote(read, shared)
+
+  def _held_votes(self) -> str:
+    """Every vote the coordination service holds, by key: where a peer that
+    did not state voted instead, on another program or under another number,
+    or that it voted on none. What the service says where it reads none."""
+    try:
+      return repr(sorted(self.client.key_value_dir_get("jax_cache_votes/")))
+    except _jax.JaxRuntimeError as error:
+      return f"none read ({error})"
 
 
 class _Vote(NamedTuple):
