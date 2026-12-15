@@ -46,6 +46,13 @@ auto* AssemblerOrThrow() {
   return jax::ValueOrThrow(mosaic::gpu::GetAssemblyToBinaryCompilationProvider());
 }
 
+// CUPTI's one subscription is another's (Nsight Systems' or Compute's, a
+// profile capture's): raised to Python as CuptiHeldError.
+class CuptiHeld : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 #define THROW(...)                                                 \
   do {                                                             \
     throw std::runtime_error(                                      \
@@ -178,6 +185,9 @@ class CuptiSubscriber {
 struct {
   CuptiSubscriber subscriber;
   bool active = false;
+  // A V1 measurement attached CUPTI to the process and no finalize has
+  // detached it since.
+  bool v1_attached = false;
   std::vector<std::tuple<const char* /*kernel_name*/, double /*ms*/>> timings;
 } profiler_state;
 
@@ -373,15 +383,16 @@ void InitCuptiV1() {
   auto subscribe_result =
       cuptiSubscribe(&handle, /*callback=*/nullptr, /*userdata=*/nullptr);
   if (subscribe_result == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED) {
-    THROW(
-        "Attempted to subscribe to CUPTI while another subscriber, such as "
-        "Nsight Systems or Nsight Compute, is active. CUPTI backend of the "
-        "Mosaic GPU profiler cannot be used in that mode since CUPTI does "
-        "not support multiple subscribers.");
+    throw CuptiHeld(
+        "Mosaic GPU profiler error: Attempted to subscribe to CUPTI while "
+        "another subscriber, such as Nsight Systems or Nsight Compute, is "
+        "active. CUPTI backend of the Mosaic GPU profiler cannot be used in "
+        "that mode since CUPTI does not support multiple subscribers.");
   }
   THROW_IF_CUPTI_ERROR(subscribe_result, "failed to subscribe to CUPTI");
 
   CuptiSubscriber candidate(handle, CuptiApi::kV1);
+  profiler_state.v1_attached = true;
   THROW_IF_CUPTI_ERROR(
       cuptiActivityRegisterCallbacks(callback_request_v1, callback_complete_v1),
       "failed to register CUPTI activity callbacks");
@@ -437,7 +448,20 @@ NB_MODULE(_mosaic_gpu_ext, m) {
       }
     }
   });
+  nb::exception<CuptiHeld>(m, "CuptiHeldError", PyExc_RuntimeError);
   m.def("_cupti_v2_available", [] { return CanUseCuptiV2(); });
+  // Detaches CUPTI from the process, as a finalizing measurement's end does,
+  // so another subscriber may take its one subscription: none to detach where
+  // no V1 measurement attached it (a V2 one unsubscribes at its end).
+  m.def("_cupti_finalize", []() {
+    THROW_IF(profiler_state.active,
+             "Mosaic CUPTI profiling is active: finalize after its timings.");
+    if (!profiler_state.v1_attached) {
+      return;
+    }
+    THROW_IF_CUPTI_ERROR(cuptiFinalize(), "failed to finalize");
+    profiler_state.v1_attached = false;
+  });
   m.def("_cupti_init", []() {
     THROW_IF(profiler_state.active,
              "Nested or concurrent Mosaic CUPTI profiling is not supported.");
@@ -474,6 +498,7 @@ NB_MODULE(_mosaic_gpu_ext, m) {
             "failed to flush activity buffers");
         if (profiler_state.subscriber.api() == CuptiApi::kV1 && finalize) {
           THROW_IF_CUPTI_ERROR(cuptiFinalize(), "failed to finalize");
+          profiler_state.v1_attached = false;
         }
         THROW_IF_CUPTI_ERROR(profiler_state.subscriber.Close(),
                              "failed to unsubscribe");

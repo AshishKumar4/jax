@@ -1,0 +1,1026 @@
+diff --git a/xla/backends/core/autotuner/BUILD b/xla/backends/core/autotuner/BUILD
+index de41153e..22242c8c 100644
+--- a/xla/backends/core/autotuner/BUILD
++++ b/xla/backends/core/autotuner/BUILD
+@@ -276,6 +276,7 @@ xla_cc_test(
+         ":config_assigner",
+         ":mock_codegen_backend",
+         ":profiler",
++        "//xla/backends/gpu/core/autotuner:autotuner_status_key",
+         "//xla:literal_util",
+         "//xla/hlo/ir:hlo",
+         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+@@ -294,6 +295,7 @@ xla_cc_test(
+         "@com_google_absl//absl/status:status_matchers",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings",
++        "@com_google_absl//absl/strings:cord",
+         "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/time",
+         "@com_google_absl//absl/types:span",
+@@ -580,6 +582,8 @@ cc_library(
+     deps = [
+         ":backends_proto_cc",
+         ":config_runner",
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "@com_google_absl//absl/algorithm:container",
+         "@com_google_absl//absl/log",
+         "@com_google_absl//absl/status",
+@@ -599,9 +603,12 @@ xla_cc_test(
+         ":config_runner",
+         ":config_selector",
+         ":mock_codegen_backend",
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "//xla/tsl/platform:test",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_matchers",
++        "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/time",
+         "@com_google_googletest//:gtest_main",
+diff --git a/xla/backends/core/autotuner/autotuner.cc b/xla/backends/core/autotuner/autotuner.cc
+index e4806d79..eb2ce8d0 100644
+--- a/xla/backends/core/autotuner/autotuner.cc
++++ b/xla/backends/core/autotuner/autotuner.cc
+@@ -215,7 +215,8 @@ tsl::Future<Autotuner::Config> Autotuner::GetTunedConfig(
+                 {std::move(maybe_candidate.config),
+                  ConfigRunner::Failure{
+                      ConfigRunner::FailureKind::kCompilationFailed,
+-                     maybe_candidate.executable.status().ToString()}});
++                     maybe_candidate.executable.status().ToString(),
++                     maybe_candidate.executable.status()}});
+           }
+         }
+ 
+diff --git a/xla/backends/core/autotuner/config_assigner.cc b/xla/backends/core/autotuner/config_assigner.cc
+index 6dcd4640..75d5e7a7 100644
+--- a/xla/backends/core/autotuner/config_assigner.cc
++++ b/xla/backends/core/autotuner/config_assigner.cc
+@@ -360,8 +360,10 @@ ConfigAssigner::GetForcedOrCachedConfig(const HloInstruction* instr) {
+   if (options_.expect_all_instructions_in_cache) {
+     absl::Status s = absl::NotFoundError(absl::StrCat(
+         "No cached config found for HLO instr: ", instr->ToString()));
++    // The payload names the instruction the cache holds no config for.
+     tsl::errors::InsertPayloads(
+-        s, {{std::string(gpu::kAutotuneCacheRequiredErrorPayloadKey), ""}});
++        s, {{std::string(gpu::kAutotuneCacheRequiredErrorPayloadKey),
++             std::string(instr->name())}});
+     return s;
+   }
+ 
+diff --git a/xla/backends/core/autotuner/config_assigner_test.cc b/xla/backends/core/autotuner/config_assigner_test.cc
+index 45eb6803..169a14ee 100644
+--- a/xla/backends/core/autotuner/config_assigner_test.cc
++++ b/xla/backends/core/autotuner/config_assigner_test.cc
+@@ -27,6 +27,7 @@ limitations under the License.
+ #include "absl/status/status.h"
+ #include "absl/status/status_matchers.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/cord.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/time/time.h"
+@@ -40,6 +41,7 @@ limitations under the License.
+ #include "xla/backends/core/autotuner/codegen_orchestrator.h"
+ #include "xla/backends/core/autotuner/mock_codegen_backend.h"
+ #include "xla/backends/core/autotuner/profiler.h"
++#include "xla/backends/gpu/core/autotuner/autotuner_status_key.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
+ #include "xla/hlo/ir/hlo_opcode.h"
+ #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+@@ -370,8 +372,11 @@ TEST_F(ConfigAssignerTest, ExpectAllInstructionsInCache) {
+                        CreateConfigAssigner(std::move(backends), nullptr,
+                                             config_, std::move(cache_manager)));
+   auto dummy_instr = HloInstruction::CreateConstant(LiteralUtil::CreateR0(1));
+-  EXPECT_THAT(config_assigner->AssignConfig(dummy_instr.get()),
+-              StatusIs(absl::StatusCode::kNotFound));
++  absl::Status status = config_assigner->AssignConfig(dummy_instr.get());
++  EXPECT_THAT(status, StatusIs(absl::StatusCode::kNotFound));
++  // The payload names the instruction the cache holds no config for.
++  EXPECT_EQ(status.GetPayload(gpu::kAutotuneCacheRequiredErrorPayloadKey),
++            absl::Cord(dummy_instr->name()));
+ }
+ 
+ TEST_F(ConfigAssignerTest, AutotuningDisabledSelectsFirstConfig) {
+diff --git a/xla/backends/core/autotuner/config_runner.cc b/xla/backends/core/autotuner/config_runner.cc
+index 965c867d..dc643c11 100644
+--- a/xla/backends/core/autotuner/config_runner.cc
++++ b/xla/backends/core/autotuner/config_runner.cc
+@@ -157,7 +157,9 @@ ConfigRunner::ConfigProfile ConfigRunner::ProfileCandidate(
+             : FailureKind::kExecutionFailed;
+     return ConfigProfile{
+         /*config=*/std::move(candidate.config),
+-        /*failure=*/Failure{failure_kind, profile_result.status().ToString()},
++        /*failure=*/
++        Failure{failure_kind, profile_result.status().ToString(),
++                profile_result.status()},
+     };
+   }
+ 
+diff --git a/xla/backends/core/autotuner/config_runner.h b/xla/backends/core/autotuner/config_runner.h
+index cecf0efb..b10e857b 100644
+--- a/xla/backends/core/autotuner/config_runner.h
++++ b/xla/backends/core/autotuner/config_runner.h
+@@ -23,6 +23,7 @@ limitations under the License.
+ #include <vector>
+ 
+ #include "absl/base/thread_annotations.h"
++#include "absl/status/status.h"
+ #include "absl/status/statusor.h"
+ #include "absl/synchronization/mutex.h"
+ #include "absl/time/time.h"
+@@ -71,6 +72,8 @@ class ConfigRunner {
+   struct Failure {
+     FailureKind kind;
+     std::string message;
++    // The status the failure is, where one said it: a compile's or a run's.
++    absl::Status status = absl::OkStatus();
+ 
+     std::string ToString() const;
+     AutotuneResult::FailureResult ToProto() const;
+diff --git a/xla/backends/core/autotuner/config_selector.cc b/xla/backends/core/autotuner/config_selector.cc
+index e9641140..4425012f 100644
+--- a/xla/backends/core/autotuner/config_selector.cc
++++ b/xla/backends/core/autotuner/config_selector.cc
+@@ -31,8 +31,29 @@ limitations under the License.
+ #include "absl/types/span.h"
+ #include "xla/backends/core/autotuner/backends.pb.h"
+ #include "xla/backends/core/autotuner/config_runner.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ 
+ namespace xla {
++namespace {
++
++// The outcome of a config whose profiling failed so.
++stream_executor::AutotuneExhausted::Outcome OutcomeOf(
++    ConfigRunner::FailureKind kind) {
++  switch (kind) {
++    case ConfigRunner::FailureKind::kCompilationFailed:
++      return stream_executor::AutotuneExhausted::COMPILATION_FAILED;
++    case ConfigRunner::FailureKind::kExecutionFailed:
++      return stream_executor::AutotuneExhausted::EXECUTION_FAILED;
++    case ConfigRunner::FailureKind::kRedzoneCheckFailed:
++      return stream_executor::AutotuneExhausted::REDZONE_CHECK_FAILED;
++    case ConfigRunner::FailureKind::kWrongResults:
++      return stream_executor::AutotuneExhausted::WRONG_RESULTS;
++  }
++  return stream_executor::AutotuneExhausted::OUTCOME_UNSPECIFIED;
++}
++
++}  // namespace
+ 
+ absl::StatusOr<ConfigRunner::ConfigProfile> PickBestConfig(
+     std::vector<ConfigRunner::ConfigProfile>& results,
+@@ -64,14 +85,31 @@ absl::StatusOr<ConfigRunner::ConfigProfile> PickBestConfig(
+   absl::Duration min_duration = absl::InfiniteDuration();
+   ConfigRunner::ConfigProfile* best_result = nullptr;
+   std::vector<std::string> failures;
++  // Each config's outcome, for the caller to read off the status if none wins.
++  stream_executor::AutotuneExhausted exhausted;
+   for (ConfigRunner::ConfigProfile& result : results) {
+     if (result.failure.has_value()) {
+       failures.push_back(result.failure->ToString());
++      stream_executor::AutotuneExhausted::Candidate& candidate =
++          *exhausted.add_candidates();
++      candidate.set_config(result.config.ToString());
++      candidate.set_outcome(OutcomeOf(result.failure->kind));
++      candidate.set_status_code(
++          static_cast<int32_t>(result.failure->status.code()));
++      candidate.set_out_of_memory(
++          result.failure->status
++              .GetPayload(stream_executor::kMemoryAllocationFailurePayloadKey)
++              .has_value());
+     } else if (is_excluded(result)) {
+       failures.push_back(absl::StrCat(
+           result.config.ToString(), ": Backend excluded from selection (",
+           autotuner::Backend_Name(result.config.codegen_backend->backend()),
+           ")"));
++      stream_executor::AutotuneExhausted::Candidate& candidate =
++          *exhausted.add_candidates();
++      candidate.set_config(result.config.ToString());
++      candidate.set_outcome(
++          stream_executor::AutotuneExhausted::BACKEND_EXCLUDED);
+     } else if (is_eligible(result) && result.duration < min_duration) {
+       min_duration = result.duration;
+       best_result = &result;
+@@ -85,7 +123,9 @@ absl::StatusOr<ConfigRunner::ConfigProfile> PickBestConfig(
+       absl::StrAppend(&message, "\nFailures (", failures.size(), "):\n",
+                       absl::StrJoin(failures, "\n"));
+     }
+-    return absl::NotFoundError(message);
++    return stream_executor::WithPayload(
++        absl::NotFoundError(message),
++        stream_executor::kAutotuneExhaustedPayloadKey, exhausted);
+   }
+ 
+   const ConfigRunner::ConfigProfile* fastest_result = best_result;
+diff --git a/xla/backends/core/autotuner/config_selector_test.cc b/xla/backends/core/autotuner/config_selector_test.cc
+index 8e9d5727..aa210209 100644
+--- a/xla/backends/core/autotuner/config_selector_test.cc
++++ b/xla/backends/core/autotuner/config_selector_test.cc
+@@ -18,17 +18,21 @@ limitations under the License.
+ #include <gmock/gmock.h>
+ #include <gtest/gtest.h>
+ 
++#include <cstdint>
+ #include <optional>
+ #include <vector>
+ 
+ #include "absl/status/status.h"
+ #include "absl/status/status_matchers.h"
++#include "absl/status/statusor.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/time/time.h"
+ #include "xla/backends/core/autotuner/backends.pb.h"
+ #include "xla/backends/core/autotuner/codegen_backend.h"
+ #include "xla/backends/core/autotuner/config_runner.h"
+ #include "xla/backends/core/autotuner/mock_codegen_backend.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/tsl/platform/test.h"
+ 
+ namespace xla {
+@@ -96,6 +100,39 @@ TEST(ConfigSelectorTest, FailsWhenAllConfigsFail) {
+               StatusIs(absl::StatusCode::kNotFound));
+ }
+ 
++TEST(ConfigSelectorTest, AllFailedConfigsAreStatedOnTheStatus) {
++  MockCodegenBackend backend;
++  std::vector<ConfigRunner::ConfigProfile> profiles;
++  profiles.push_back(CreateProfile(
++      &backend, "test_config_1", absl::Seconds(1), /*scratch_bytes=*/0,
++      ConfigRunner::Failure{
++          ConfigRunner::FailureKind::kExecutionFailed, "out of memory",
++          stream_executor::MemoryAllocationFailureError(
++              /*device_ordinal=*/0, /*requested_bytes=*/1 << 20,
++              /*host=*/false, "GPU_0_bfc", "out of memory")}));
++  profiles.push_back(CreateProfile(
++      &backend, "test_config_2", absl::Seconds(2), /*scratch_bytes=*/0,
++      ConfigRunner::Failure{ConfigRunner::FailureKind::kWrongResults,
++                            "mismatch"}));
++
++  absl::StatusOr<ConfigRunner::ConfigProfile> best =
++      PickBestConfig(profiles, /*scratch_bytes_window_size_us=*/0);
++  ASSERT_THAT(best, StatusIs(absl::StatusCode::kNotFound));
++  std::optional<stream_executor::AutotuneExhausted> exhausted =
++      stream_executor::GetPayload<stream_executor::AutotuneExhausted>(
++          best.status(), stream_executor::kAutotuneExhaustedPayloadKey);
++  ASSERT_TRUE(exhausted.has_value());
++  ASSERT_EQ(exhausted->candidates_size(), 2);
++  EXPECT_EQ(exhausted->candidates(0).outcome(),
++            stream_executor::AutotuneExhausted::EXECUTION_FAILED);
++  EXPECT_EQ(exhausted->candidates(0).status_code(),
++            static_cast<int32_t>(absl::StatusCode::kResourceExhausted));
++  EXPECT_TRUE(exhausted->candidates(0).out_of_memory());
++  EXPECT_EQ(exhausted->candidates(1).outcome(),
++            stream_executor::AutotuneExhausted::WRONG_RESULTS);
++  EXPECT_FALSE(exhausted->candidates(1).out_of_memory());
++}
++
+ TEST(ConfigSelectorTest, OptimizesScratchBytesWithinWindow) {
+   MockCodegenBackend backend;
+   std::vector<ConfigRunner::ConfigProfile> profiles;
+diff --git a/xla/backends/gpu/codegen/triton/BUILD b/xla/backends/gpu/codegen/triton/BUILD
+index 7cbdc1f3..ef1a6e85 100644
+--- a/xla/backends/gpu/codegen/triton/BUILD
++++ b/xla/backends/gpu/codegen/triton/BUILD
+@@ -273,6 +273,8 @@ cc_library(
+         ":lowering_util",
+         ":triton_kernel_source",
+         ":triton_wrapper_result",
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "//xla:autotuning_proto_cc",
+         "//xla:comparison_util",
+         "//xla:frontend_attributes",
+diff --git a/xla/backends/gpu/codegen/triton/tests/BUILD b/xla/backends/gpu/codegen/triton/tests/BUILD
+index ccfc8a35..fb5631cb 100644
+--- a/xla/backends/gpu/codegen/triton/tests/BUILD
++++ b/xla/backends/gpu/codegen/triton/tests/BUILD
+@@ -129,6 +129,8 @@ xla_cc_test(
+     srcs = ["fusion_emitter_deviceless_test.cc"],
+     tags = ["no_oss"],  # Doesn't pass in OSS when building with the `fusion_emitter_stub`.
+     deps = [
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "//xla:comparison_util",
+         "//xla:xla_data_proto_cc",
+         "//xla:xla_proto_cc",
+diff --git a/xla/backends/gpu/codegen/triton/tests/fusion_emitter_deviceless_test.cc b/xla/backends/gpu/codegen/triton/tests/fusion_emitter_deviceless_test.cc
+index 5b3b1987..18bbdcd2 100644
+--- a/xla/backends/gpu/codegen/triton/tests/fusion_emitter_deviceless_test.cc
++++ b/xla/backends/gpu/codegen/triton/tests/fusion_emitter_deviceless_test.cc
+@@ -17,6 +17,7 @@ limitations under the License.
+ #include <gtest/gtest.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ 
+@@ -47,6 +48,8 @@ limitations under the License.
+ #include "xla/service/gpu/backend_configs.pb.h"
+ #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+ #include "xla/stream_executor/device_description.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/stream_executor/gpu_device_info_for_tests.h"
+ #include "xla/xla.pb.h"
+ #include "xla/xla_data.pb.h"
+@@ -895,13 +898,25 @@ ENTRY entry {
+   // LowerTritonToLlvmDialect must still enforce the device LDS limit against
+   // the static `ttg.shared` allocation.
+   dev_info.set_shared_memory_per_block_optin(1);
+-  EXPECT_THAT(
++  absl::StatusOr<TritonWrapperResult> refused =
+       TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                     dev_info, block_level_parameters, triple, data_layout,
+-                    mlir_context),
+-      absl_testing::StatusIs(
+-          absl::StatusCode::kResourceExhausted,
+-          ::testing::HasSubstr("Shared memory size limit exceeded")));
++                    mlir_context);
++  EXPECT_THAT(refused,
++              absl_testing::StatusIs(
++                  absl::StatusCode::kResourceExhausted,
++                  ::testing::HasSubstr("Shared memory size limit exceeded")));
++  // The refusal states the kernel and the shared memory it asked.
++  std::optional<se::KernelResourceExceeded> exceeded =
++      se::GetPayload<se::KernelResourceExceeded>(
++          refused.status(), se::kKernelResourceExceededPayloadKey);
++  ASSERT_TRUE(exceeded.has_value());
++  EXPECT_EQ(exceeded->kernel(), "test_fn");
++  ASSERT_EQ(exceeded->needs_size(), 1);
++  EXPECT_EQ(exceeded->needs(0).resource(),
++            se::KernelResourceExceeded::SHARED_MEMORY_BYTES);
++  EXPECT_GT(exceeded->needs(0).requested(), 1);
++  EXPECT_EQ(exceeded->needs(0).available(), 1);
+ }
+ 
+ }  // namespace
+diff --git a/xla/backends/gpu/codegen/triton/xtile_compiler.cc b/xla/backends/gpu/codegen/triton/xtile_compiler.cc
+index 0c6bf9af..ff937c71 100644
+--- a/xla/backends/gpu/codegen/triton/xtile_compiler.cc
++++ b/xla/backends/gpu/codegen/triton/xtile_compiler.cc
+@@ -33,6 +33,7 @@ limitations under the License.
+ #include "absl/status/statusor.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
++#include "absl/strings/str_join.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/types/span.h"
+ #include "llvm/ADT/SmallVector.h"
+@@ -121,6 +122,8 @@ limitations under the License.
+ #include "xla/service/llvm_ir/llvm_util.h"
+ #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+ #include "xla/stream_executor/device_description.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/stream_executor/gpu/tma_metadata.h"
+ #include "xla/stream_executor/launch_dim.h"
+ #include "xla/stream_executor/rocm/rocm_compute_capability.h"
+@@ -564,6 +567,11 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
+         "Failed to compile Triton kernel. Context: [%s]", error_ctx));
+   }
+ 
++  // Every resource of a block the kernel needs past what the device has, each
++  // stated on the status's KernelResourceExceeded.
++  se::KernelResourceExceeded exceeded;
++  exceeded.set_kernel(std::string(kernel_name));
++  std::vector<std::string> exceeded_messages;
+   const int64_t shared_mem_bytes =
+       triton_source.module()
+           ->getAttrOfType<mlir::IntegerAttr>("ttg.shared")
+@@ -571,7 +579,11 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
+   VLOG(2) << "Shared memory usage: " << shared_mem_bytes << " B";
+   if (shared_mem_bytes > device_info.shared_memory_per_block_optin()) {
+     std::string error_ctx = error_ctx_provider ? error_ctx_provider() : "";
+-    return absl::ResourceExhaustedError(absl::StrFormat(
++    se::KernelResourceExceeded::Need& need = *exceeded.add_needs();
++    need.set_resource(se::KernelResourceExceeded::SHARED_MEMORY_BYTES);
++    need.set_requested(shared_mem_bytes);
++    need.set_available(device_info.shared_memory_per_block_optin());
++    exceeded_messages.push_back(absl::StrFormat(
+         "Shared memory size limit exceeded: requested %d, "
+         "available: %d, context: [%s]",
+         shared_mem_bytes, device_info.shared_memory_per_block_optin(),
+@@ -590,12 +602,21 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
+       VLOG(2) << "Tensor memory usage: " << tensor_mem_columns << " columns";
+     }
+     if (tensor_mem_columns > kTensorMemoryColumns) {
+-      return absl::ResourceExhaustedError(absl::StrFormat(
++      se::KernelResourceExceeded::Need& need = *exceeded.add_needs();
++      need.set_resource(se::KernelResourceExceeded::TENSOR_MEMORY_COLUMNS);
++      need.set_requested(tensor_mem_columns);
++      need.set_available(kTensorMemoryColumns);
++      exceeded_messages.push_back(absl::StrFormat(
+           "Tensor memory size limit exceeded: requested %d, available: %d",
+           tensor_mem_columns, kTensorMemoryColumns));
+     }
+   }
+ 
++  if (!exceeded_messages.empty()) {
++    return se::WithPayload(
++        absl::ResourceExhaustedError(absl::StrJoin(exceeded_messages, "; ")),
++        se::kKernelResourceExceededPayloadKey, exceeded);
++  }
+   return triton_source;
+ }
+ 
+diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
+index 422d8fa6..48ea47f4 100644
+--- a/xla/backends/gpu/runtime/BUILD
++++ b/xla/backends/gpu/runtime/BUILD
+@@ -6735,6 +6735,7 @@ cc_library(
+         ":per_device_state",
+         ":thunk",
+         ":thunk_executor",
++        "//xla/stream_executor:error_payloads",
+         "//xla:shape_util",
+         "//xla:status_macros",
+         "//xla:util",
+@@ -6937,6 +6938,7 @@ cc_library(
+         ":thunk_payloads",
+         ":thunk_proto_cc",
+         ":thunk_proto_deserialization",
++        "//xla/tsl/platform:errors",
+         "//xla:debug_options_flags",
+         "//xla:executable_run_options",
+         "//xla:shape_tree",
+diff --git a/xla/backends/gpu/runtime/gpu_executable.cc b/xla/backends/gpu/runtime/gpu_executable.cc
+index 7bf53aba..63b9da70 100644
+--- a/xla/backends/gpu/runtime/gpu_executable.cc
++++ b/xla/backends/gpu/runtime/gpu_executable.cc
+@@ -137,6 +137,7 @@ limitations under the License.
+ #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
+ #include "xla/stream_executor/sycl/sycl_platform_id.h"
+ #include "xla/tsl/platform/env_time.h"
++#include "xla/tsl/platform/errors.h"
+ #include "xla/tsl/platform/logging.h"
+ #include "xla/tsl/util/sorted_range.h"
+ #include "xla/util.h"
+@@ -1696,8 +1697,12 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
+             allocation_scope->AllocateCopyProtectedOutputBuffer(
+                 run_options, buffer_allocations, index, *allocation,
+                 memory_allocator, [&](absl::Status status) {
+-                  return ResourceExhausted("%s\n%s\n", status.message(),
+-                                           buffer_allocations_debug_summary());
++                  // What the allocator said of its refusal goes with it.
++                  absl::Status exhausted =
++                      ResourceExhausted("%s\n%s\n", status.message(),
++                                        buffer_allocations_debug_summary());
++                  tsl::errors::CopyPayloads(status, exhausted);
++                  return exhausted;
+                 }));
+       }
+     }
+diff --git a/xla/backends/gpu/runtime/gpu_executable_buffer_allocator.cc b/xla/backends/gpu/runtime/gpu_executable_buffer_allocator.cc
+index 7bfa487c..1fca9e7b 100644
+--- a/xla/backends/gpu/runtime/gpu_executable_buffer_allocator.cc
++++ b/xla/backends/gpu/runtime/gpu_executable_buffer_allocator.cc
+@@ -53,6 +53,7 @@ limitations under the License.
+ #include "xla/stream_executor/device_address_allocator.h"
+ #include "xla/stream_executor/device_address_handle.h"
+ #include "xla/stream_executor/device_address_vmm_allocator.h"
++#include "xla/stream_executor/error_payloads.h"
+ #include "xla/stream_executor/gpu/gpu_executor.h"
+ #include "xla/stream_executor/memory_space.h"
+ #include "xla/stream_executor/stream.h"
+@@ -243,9 +244,12 @@ GpuExecutableBufferAllocator::EnsurePersistentAllocations(
+     se::DeviceAddressBase raw_buffer = executor->Allocate(
+         alloc_size, static_cast<int64_t>(se::MemorySpace::kDevice));
+     if (raw_buffer.is_null()) {
+-      return absl::ResourceExhaustedError(absl::StrFormat(
+-          "Failed to allocate %d bytes for persistent buffer allocation %d",
+-          allocation->size(), allocation->index()));
++      return se::MemoryAllocationFailureError(
++          executor->device_ordinal(), alloc_size, /*host=*/false,
++          "StreamExecutor",
++          absl::StrFormat(
++              "Failed to allocate %d bytes for persistent buffer allocation %d",
++              allocation->size(), allocation->index()));
+     }
+     se::DeviceAddressHandle handle(executor, raw_buffer);
+     TF_RET_CHECK(reinterpret_cast<uintptr_t>(raw_buffer.opaque()) %
+diff --git a/xla/pjrt/gpu/se_gpu_pjrt_client.cc b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
+index cae9b3a7..9021858f 100644
+--- a/xla/pjrt/gpu/se_gpu_pjrt_client.cc
++++ b/xla/pjrt/gpu/se_gpu_pjrt_client.cc
+@@ -2918,9 +2918,12 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
+             allocation_scope->AllocateCopyProtectedOutputBuffer(
+                 run_options, buffer_allocations, index, *allocation,
+                 memory_allocator, [&](absl::Status status) {
+-                  return ResourceExhausted(
++                  // What the allocator said of its refusal goes with it.
++                  absl::Status exhausted = ResourceExhausted(
+                       "%s\n%s\n", status.message(),
+                       gpu_exec->buffer_allocations_debug_summary());
++                  tsl::errors::CopyPayloads(status, exhausted);
++                  return exhausted;
+                 }));
+       }
+     }
+diff --git a/xla/stream_executor/BUILD b/xla/stream_executor/BUILD
+index cad59cb4..3c53fd56 100644
+--- a/xla/stream_executor/BUILD
++++ b/xla/stream_executor/BUILD
+@@ -37,6 +37,36 @@ bzl_library(
+ # StreamExecutor public libraries
+ #===--------------------------------------------------------------------------------------------===#
+ 
++tf_proto_library(
++    name = "error_payloads_proto",
++    srcs = ["error_payloads.proto"],
++    make_default_target_header_only = True,
++)
++
++cc_library(
++    name = "error_payloads",
++    srcs = ["error_payloads.cc"],
++    hdrs = ["error_payloads.h"],
++    deps = [
++        ":error_payloads_proto_cc",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/strings",
++        "@com_google_absl//absl/strings:cord",
++        "@com_google_absl//absl/strings:string_view",
++    ],
++)
++
++xla_cc_test(
++    name = "error_payloads_test",
++    srcs = ["error_payloads_test.cc"],
++    deps = [
++        ":error_payloads",
++        ":error_payloads_proto_cc",
++        "@com_google_absl//absl/status",
++        "@com_google_googletest//:gtest_main",
++    ],
++)
++
+ tf_proto_library(
+     name = "device_description_proto",
+     srcs = ["device_description.proto"],
+@@ -344,6 +374,8 @@ cc_library(
+     deps = [
+         ":device_address",
+         ":device_address_allocator",
++        ":error_payloads",
++        ":memory_space",
+         ":platform",
+         ":stream",
+         ":stream_executor_h",
+diff --git a/xla/stream_executor/cuda/BUILD b/xla/stream_executor/cuda/BUILD
+index 7303a96f..7acd1e81 100644
+--- a/xla/stream_executor/cuda/BUILD
++++ b/xla/stream_executor/cuda/BUILD
+@@ -2064,6 +2064,8 @@ cc_library(
+         ":host_callback_registry",
+         "//xla/stream_executor:activate_context",
+         "//xla/stream_executor:device_address",
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "//xla/stream_executor:event",
+         "//xla/stream_executor:event_based_timer",
+         "//xla/stream_executor:launch_dim",
+diff --git a/xla/stream_executor/cuda/cuda_stream.cc b/xla/stream_executor/cuda/cuda_stream.cc
+index bfc3fd05..f2692b06 100644
+--- a/xla/stream_executor/cuda/cuda_stream.cc
++++ b/xla/stream_executor/cuda/cuda_stream.cc
+@@ -51,6 +51,8 @@ limitations under the License.
+ #include "xla/stream_executor/cuda/green_context.h"
+ #include "xla/stream_executor/cuda/host_callback_registry.h"
+ #include "xla/stream_executor/device_address.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/stream_executor/event.h"
+ #include "xla/stream_executor/launch_dim.h"
+ #include "xla/stream_executor/platform.h"
+@@ -590,7 +592,17 @@ absl::Status LaunchCudaKernel(
+                     block_dim_z, "; grid dims: ", grid_dim_x, "x", grid_dim_y,
+                     "x", grid_dim_z,
+                     "; shared memory size: ", shared_mem_bytes);
+-    return cuda::ToStatus(result, msg);
++    // The kernel and the driver's result, stated beside the message.
++    KernelLaunchFailure failure;
++    failure.set_kernel(std::string(kernel_name));
++    failure.set_driver_result(static_cast<int32_t>(result));
++    const char* result_name = nullptr;
++    if (cuGetErrorName(result, &result_name) == CUDA_SUCCESS &&
++        result_name != nullptr) {
++      failure.set_driver_result_name(result_name);
++    }
++    return WithPayload(cuda::ToStatus(result, msg),
++                       kKernelLaunchFailurePayloadKey, failure);
+   };
+ 
+   if (cluster_dims.has_value() || use_pdl ||
+diff --git a/xla/stream_executor/error_payloads.cc b/xla/stream_executor/error_payloads.cc
+new file mode 100644
+index 00000000..91a1a3f1
+--- /dev/null
++++ b/xla/stream_executor/error_payloads.cc
+@@ -0,0 +1,40 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/stream_executor/error_payloads.h"
++
++#include <cstdint>
++#include <string>
++
++#include "absl/status/status.h"
++#include "absl/strings/string_view.h"
++#include "xla/stream_executor/error_payloads.pb.h"
++
++namespace stream_executor {
++
++absl::Status MemoryAllocationFailureError(int64_t device_ordinal,
++                                          uint64_t requested_bytes, bool host,
++                                          absl::string_view allocator,
++                                          absl::string_view message) {
++  MemoryAllocationFailure failure;
++  failure.set_device_ordinal(device_ordinal);
++  failure.set_requested_bytes(requested_bytes);
++  failure.set_host(host);
++  failure.set_allocator(std::string(allocator));
++  return WithPayload(absl::ResourceExhaustedError(message),
++                     kMemoryAllocationFailurePayloadKey, failure);
++}
++
++}  // namespace stream_executor
+diff --git a/xla/stream_executor/error_payloads.h b/xla/stream_executor/error_payloads.h
+new file mode 100644
+index 00000000..364528bc
+--- /dev/null
++++ b/xla/stream_executor/error_payloads.h
+@@ -0,0 +1,73 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#ifndef XLA_STREAM_EXECUTOR_ERROR_PAYLOADS_H_
++#define XLA_STREAM_EXECUTOR_ERROR_PAYLOADS_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "absl/status/status.h"
++#include "absl/strings/cord.h"
++#include "absl/strings/string_view.h"
++#include "xla/stream_executor/error_payloads.pb.h"
++
++namespace stream_executor {
++
++// The keys of the payloads a status carries beside its message
++// (error_payloads.proto), each holding its message serialized. The key of an
++// allocation's failure is the one tf_allocator_adapter has set (empty) since
++// before it held one.
++inline constexpr absl::string_view kMemoryAllocationFailurePayloadKey =
++    "tf-allocator-allocation-error";
++inline constexpr absl::string_view kAutotuneExhaustedPayloadKey =
++    "https://openxla.org/gpu/autotune_exhausted/";
++inline constexpr absl::string_view kKernelResourceExceededPayloadKey =
++    "https://openxla.org/gpu/kernel_resource_exceeded/";
++inline constexpr absl::string_view kKernelLaunchFailurePayloadKey =
++    "https://openxla.org/gpu/kernel_launch_failure/";
++
++// `status` with `payload` under `key`.
++template <typename Message>
++absl::Status WithPayload(absl::Status status, absl::string_view key,
++                         const Message& payload) {
++  status.SetPayload(key, absl::Cord(payload.SerializeAsString()));
++  return status;
++}
++
++// The payload `status` holds under `key`, none where it holds none or one that
++// is no `Message`.
++template <typename Message>
++std::optional<Message> GetPayload(const absl::Status& status,
++                                  absl::string_view key) {
++  std::optional<absl::Cord> payload = status.GetPayload(key);
++  Message message;
++  if (!payload.has_value() || !message.ParseFromString(std::string(*payload))) {
++    return std::nullopt;
++  }
++  return message;
++}
++
++// A ResourceExhausted status of an allocation `allocator` refused, carrying
++// its MemoryAllocationFailure.
++absl::Status MemoryAllocationFailureError(int64_t device_ordinal,
++                                          uint64_t requested_bytes, bool host,
++                                          absl::string_view allocator,
++                                          absl::string_view message);
++
++}  // namespace stream_executor
++
++#endif  // XLA_STREAM_EXECUTOR_ERROR_PAYLOADS_H_
+diff --git a/xla/stream_executor/error_payloads.proto b/xla/stream_executor/error_payloads.proto
+new file mode 100644
+index 00000000..bbd21216
+--- /dev/null
++++ b/xla/stream_executor/error_payloads.proto
+@@ -0,0 +1,85 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++syntax = "proto3";
++
++package stream_executor;
++
++// Facts an absl::Status carries beside its message, each the payload of its
++// own key (error_payloads.h), for its caller to read instead of the message.
++
++// An allocation an allocator refused for want of memory.
++message MemoryAllocationFailure {
++  int64 device_ordinal = 1;
++  uint64 requested_bytes = 2;
++  // Host memory, not the device's.
++  bool host = 3;
++  // The allocator that refused it.
++  string allocator = 4;
++}
++
++// An autotuner found no config to pick: each one it tried failed, or its
++// backend was excluded from the pick.
++message AutotuneExhausted {
++  enum Outcome {
++    OUTCOME_UNSPECIFIED = 0;
++    COMPILATION_FAILED = 1;
++    EXECUTION_FAILED = 2;
++    REDZONE_CHECK_FAILED = 3;
++    WRONG_RESULTS = 4;
++    BACKEND_EXCLUDED = 5;
++  }
++
++  message Candidate {
++    // The config, as the autotuner names it.
++    string config = 1;
++    Outcome outcome = 2;
++    // The failure's status code (an absl::StatusCode), where a status said it.
++    int32 status_code = 3;
++    // Whether that status says an allocation ran out of memory (it carries a
++    // MemoryAllocationFailure).
++    bool out_of_memory = 4;
++  }
++
++  repeated Candidate candidates = 1;
++}
++
++// A kernel needs more of a resource of a block than its device has.
++message KernelResourceExceeded {
++  enum Resource {
++    RESOURCE_UNSPECIFIED = 0;
++    SHARED_MEMORY_BYTES = 1;
++    TENSOR_MEMORY_COLUMNS = 2;
++  }
++
++  message Need {
++    Resource resource = 1;
++    int64 requested = 2;
++    int64 available = 3;
++  }
++
++  // The kernel, as its compile names it.
++  string kernel = 1;
++  // Each resource it needs past what the device has.
++  repeated Need needs = 2;
++}
++
++// The driver refused to launch a kernel.
++message KernelLaunchFailure {
++  string kernel = 1;
++  // The driver's result (a CUresult or hipError_t) and its name.
++  int32 driver_result = 2;
++  string driver_result_name = 3;
++}
+diff --git a/xla/stream_executor/error_payloads_test.cc b/xla/stream_executor/error_payloads_test.cc
+new file mode 100644
+index 00000000..4b53b882
+--- /dev/null
++++ b/xla/stream_executor/error_payloads_test.cc
+@@ -0,0 +1,50 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/stream_executor/error_payloads.h"
++
++#include <optional>
++
++#include <gtest/gtest.h>
++#include "absl/status/status.h"
++#include "xla/stream_executor/error_payloads.pb.h"
++
++namespace stream_executor {
++namespace {
++
++TEST(ErrorPayloadsTest, AnAllocationFailureCarriesWhatWasRefused) {
++  absl::Status status = MemoryAllocationFailureError(
++      /*device_ordinal=*/3, /*requested_bytes=*/1 << 30, /*host=*/false,
++      "GPU_3_bfc", "Out of memory");
++  EXPECT_EQ(status.code(), absl::StatusCode::kResourceExhausted);
++  std::optional<MemoryAllocationFailure> failure =
++      GetPayload<MemoryAllocationFailure>(status,
++                                          kMemoryAllocationFailurePayloadKey);
++  ASSERT_TRUE(failure.has_value());
++  EXPECT_EQ(failure->device_ordinal(), 3);
++  EXPECT_EQ(failure->requested_bytes(), 1 << 30);
++  EXPECT_FALSE(failure->host());
++  EXPECT_EQ(failure->allocator(), "GPU_3_bfc");
++}
++
++TEST(ErrorPayloadsTest, AStatusWithoutThePayloadHoldsNone) {
++  EXPECT_FALSE(GetPayload<MemoryAllocationFailure>(
++                   absl::ResourceExhaustedError("Out of memory"),
++                   kMemoryAllocationFailurePayloadKey)
++                   .has_value());
++}
++
++}  // namespace
++}  // namespace stream_executor
+diff --git a/xla/stream_executor/gpu/BUILD b/xla/stream_executor/gpu/BUILD
+index 0af5ca4e..7057a63f 100644
+--- a/xla/stream_executor/gpu/BUILD
++++ b/xla/stream_executor/gpu/BUILD
+@@ -411,6 +411,7 @@ cc_library(
+     deps = [
+         ":gpu_kernel_registry",
+         ":redzone_allocator_kernel",
++        "//xla/stream_executor:error_payloads",
+         "//xla:shape_util",
+         "//xla/backends/gpu/runtime:stream_executor_util",
+         "//xla/stream_executor:device_address",
+diff --git a/xla/stream_executor/gpu/redzone_allocator.cc b/xla/stream_executor/gpu/redzone_allocator.cc
+index 1d36997b..75c60809 100644
+--- a/xla/stream_executor/gpu/redzone_allocator.cc
++++ b/xla/stream_executor/gpu/redzone_allocator.cc
+@@ -35,6 +35,7 @@ limitations under the License.
+ #include "xla/shape.h"
+ #include "xla/shape_util.h"
+ #include "xla/stream_executor/device_address.h"
++#include "xla/stream_executor/error_payloads.h"
+ #include "xla/stream_executor/device_address_allocator.h"
+ #include "xla/stream_executor/device_address_handle.h"
+ #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
+@@ -80,9 +81,11 @@ absl::StatusOr<DeviceAddress<uint8_t>> RedzoneAllocator::AllocateBytes(
+     int64_t byte_size) {
+   CHECK_GE(byte_size, 0) << "byte_size must be positive.";
+   if (byte_size > GetMemoryLimitInBytes()) {
+-    return absl::ResourceExhaustedError(absl::StrFormat(
+-        "Allocating %d bytes exceeds the memory limit of %d bytes.", byte_size,
+-        GetMemoryLimitInBytes()));
++    return MemoryAllocationFailureError(
++        device_ordinal_, byte_size, /*host=*/false, "RedzoneAllocator",
++        absl::StrFormat(
++            "Allocating %d bytes exceeds the memory limit of %d bytes.",
++            byte_size, GetMemoryLimitInBytes()));
+   }
+ 
+   int64_t rhs_slop = RoundUpToNearest(byte_size, kRhsRedzoneAlign) - byte_size;
+diff --git a/xla/stream_executor/integrations/BUILD b/xla/stream_executor/integrations/BUILD
+index d2e66d35..4b712459 100644
+--- a/xla/stream_executor/integrations/BUILD
++++ b/xla/stream_executor/integrations/BUILD
+@@ -58,6 +58,7 @@ cc_library(
+     srcs = ["tf_allocator_adapter.cc"],
+     hdrs = ["tf_allocator_adapter.h"],
+     deps = [
++        "//xla/stream_executor:error_payloads",
+         "//xla:shape_util",
+         "//xla/stream_executor:device_address",
+         "//xla/stream_executor:device_address_allocator",
+diff --git a/xla/stream_executor/integrations/tf_allocator_adapter.cc b/xla/stream_executor/integrations/tf_allocator_adapter.cc
+index c50121b8..0883211a 100644
+--- a/xla/stream_executor/integrations/tf_allocator_adapter.cc
++++ b/xla/stream_executor/integrations/tf_allocator_adapter.cc
+@@ -281,9 +281,6 @@ absl::StatusOr<tsl::Allocator*> MultiDeviceAdapter::GetAllocator(
+ // Error helpers
+ //===----------------------------------------------------------------------===//
+ 
+-static constexpr absl::string_view kMemoryAllocationErrorPayloadKey =
+-    "tf-allocator-allocation-error";
+-
+ absl::Status MemoryAllocationError(int64_t device_ordinal, uint64_t size,
+                                    absl::string_view allocator_name,
+                                    bool is_host_mem) {
+@@ -292,18 +289,17 @@ absl::Status MemoryAllocationError(int64_t device_ordinal, uint64_t size,
+       "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB to allocate larger "
+       "host memory than the default 64 GB.";
+ 
+-  absl::Status status = absl::ResourceExhaustedError(absl::StrCat(
+-      "Out of ", (is_host_mem ? "host " : ""),
+-      "memory while trying to allocate ",
+-      tsl::strings::HumanReadableNumBytes(size), " with allocator ",
+-      allocator_name, " on device ", device_ordinal, ".",
+-      (is_host_mem ? kHostMemoryExplanation : "")));
+-  status.SetPayload(kMemoryAllocationErrorPayloadKey, absl::Cord());
+-  return status;
++  return MemoryAllocationFailureError(
++      device_ordinal, size, is_host_mem, allocator_name,
++      absl::StrCat("Out of ", (is_host_mem ? "host " : ""),
++                   "memory while trying to allocate ",
++                   tsl::strings::HumanReadableNumBytes(size), " with allocator ",
++                   allocator_name, " on device ", device_ordinal, ".",
++                   (is_host_mem ? kHostMemoryExplanation : "")));
+ }
+ 
+ bool IsMemoryAllocationError(absl::Status status) {
+-  return status.GetPayload(kMemoryAllocationErrorPayloadKey).has_value();
++  return status.GetPayload(kMemoryAllocationFailurePayloadKey).has_value();
+ }
+ 
+ }  // namespace stream_executor
+diff --git a/xla/stream_executor/integrations/tf_allocator_adapter.h b/xla/stream_executor/integrations/tf_allocator_adapter.h
+index 9f0673b3..e0d58599 100644
+--- a/xla/stream_executor/integrations/tf_allocator_adapter.h
++++ b/xla/stream_executor/integrations/tf_allocator_adapter.h
+@@ -31,6 +31,7 @@ limitations under the License.
+ #include "absl/synchronization/mutex.h"
+ #include "xla/stream_executor/device_address.h"
+ #include "xla/stream_executor/device_address_allocator.h"
++#include "xla/stream_executor/error_payloads.h"
+ #include "xla/stream_executor/platform.h"
+ #include "xla/stream_executor/stream.h"
+ #include "xla/stream_executor/stream_executor.h"
+diff --git a/xla/stream_executor/stream_executor_address_allocator.cc b/xla/stream_executor/stream_executor_address_allocator.cc
+index f2657b31..343c4de5 100644
+--- a/xla/stream_executor/stream_executor_address_allocator.cc
++++ b/xla/stream_executor/stream_executor_address_allocator.cc
+@@ -29,6 +29,8 @@ limitations under the License.
+ #include "tsl/platform/numbers.h"
+ #include "xla/stream_executor/device_address.h"
+ #include "xla/stream_executor/device_address_allocator.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/memory_space.h"
+ #include "xla/stream_executor/platform.h"
+ #include "xla/stream_executor/stream.h"
+ #include "xla/stream_executor/stream_executor.h"
+@@ -57,9 +59,13 @@ StreamExecutorAddressAllocator::Allocate(int device_ordinal, uint64_t size,
+   DeviceAddressBase result =
+       executor->AllocateArray<uint8_t>(size, memory_space);
+   if (size > 0 && result == nullptr) {
+-    return absl::ResourceExhaustedError(absl::StrFormat(
+-        "Failed to allocate request for %s (%uB) on device ordinal %d",
+-        tsl::strings::HumanReadableNumBytes(size), size, device_ordinal));
++    return MemoryAllocationFailureError(
++        device_ordinal, size,
++        /*host=*/memory_space == static_cast<int64_t>(MemorySpace::kHost),
++        "StreamExecutorAddressAllocator",
++        absl::StrFormat(
++            "Failed to allocate request for %s (%uB) on device ordinal %d",
++            tsl::strings::HumanReadableNumBytes(size), size, device_ordinal));
+   }
+   VLOG(3) << absl::StreamFormat("Allocated %s (%uB) on device ordinal %d: %p",
+                                 tsl::strings::HumanReadableNumBytes(size), size,

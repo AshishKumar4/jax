@@ -35,7 +35,9 @@ limitations under the License.
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "nanobind/nanobind.h"
@@ -212,6 +214,7 @@ void register_runtime_error_bindings(nb::module_& m) {
             code.value_or(static_cast<int>(absl::StatusCode::kUnknown));
         self.attr("_error_code") = code_val;
         self.attr("_error_message") = msg_val;
+        self.attr("_payloads") = nb::dict();
         nb::handle(PyExc_RuntimeError)
             .attr("__init__")(self, std::move(msg_val));
       },
@@ -239,6 +242,14 @@ void register_runtime_error_bindings(nb::module_& m) {
       },
       nb::is_method());
   exc.attr("error_message") = property_type(get_error_message);
+
+  // What the error's status carries beside its message, by key: each a
+  // payload a runtime or compiler attached (absl::Status::SetPayload), most
+  // a serialized proto its key names.
+  auto get_payloads = nb::cpp_function(
+      [](nb::object self) { return nb::cast<nb::dict>(self.attr("_payloads")); },
+      nb::is_method());
+  exc.attr("payloads") = property_type(get_payloads);
 
   exc.attr("__str__") = nb::cpp_function(
       [](nb::object self) {
@@ -278,6 +289,16 @@ void translate_xla_runtime_error(const std::exception_ptr& p, void*) {
     try {
       // Create a Python instance of our JaxRuntimeError type.
       nb::object exc_inst = jax_runtime_error_type(msg, code);
+      if (e.status().has_value()) {
+        nb::dict payloads;
+        e.status()->ForEachPayload(
+            [&](absl::string_view key, const absl::Cord& payload) {
+              std::string value(payload);
+              payloads[nb::str(key.data(), key.size())] =
+                  nb::bytes(value.data(), value.size());
+            });
+        exc_inst.attr("_payloads") = payloads;
+      }
 
       // Set the current Python error to this new exception instance.
       PyErr_SetObject(jax_runtime_error_type.ptr(), exc_inst.ptr());

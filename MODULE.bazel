@@ -311,6 +311,13 @@ archive_override(
         # instruction's proto at a time instead of serializing it whole, which a large program's per-site kernel
         # configs carried past the 2 GiB protobuf holds (Dew row 16549). Delete when upstream's bindings name them.
         "//third_party:xla/python_hlo_module_walk.patch",
+        # A refusal for want of device memory or of a kernel's resources states what was refused beside its message,
+        # as a status payload of its own key, each a serialized proto (stream_executor/error_payloads.proto): an
+        # allocator's refused allocation, an autotuner's every config's outcome, a Triton kernel's shared memory or
+        # tensor memory columns past a block's, a CUDA launch the driver refused. JAX surfaces them as
+        # JaxRuntimeError.payloads, so Dew reads them instead of the messages (Dew's brittleness audit #26-#31).
+        # Delete when upstream's refusals carry their facts as payloads.
+        "//third_party:xla/structured_error_payloads.patch",
     ],
 )
 

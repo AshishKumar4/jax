@@ -40,6 +40,12 @@ try:
 except ImportError:
   mosaic_gpu_lib = None
 
+if mosaic_gpu_lib is not None:
+  # CUPTI's one subscription is another's (Nsight Systems' or Compute's), so
+  # the CUPTI profiler cannot measure: raised by `Cupti.measure`.
+  CuptiHeldError = mosaic_gpu_lib._mosaic_gpu_ext.CuptiHeldError
+
+
 # ruff: noqa: F405
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Cupti:
@@ -94,6 +100,15 @@ class Cupti:
       return results, iter_timings[0] if len(iter_timings) == 1 else iter_timings
 
     return wrapper
+
+  @staticmethod
+  def finalize_process():
+    """Detaches CUPTI from the process, as a finalizing measurement does, so
+    another subscriber may take its one subscription: after measurements that
+    did not finalize (``finalize=False``), with none running."""
+    if mosaic_gpu_lib is None:
+      raise RuntimeError("CUPTI profiling is not supported on this platform")
+    mosaic_gpu_lib._mosaic_gpu_ext._cupti_finalize()
 
 @overload
 def measure[T, **P](
