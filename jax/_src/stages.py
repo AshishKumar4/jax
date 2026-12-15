@@ -970,8 +970,10 @@ class Compiled(Stage):
     mutable = 0 if unloaded.mut is None else len(unloaded.mut.in_mut)
     consts = len(unloaded.all_args_info.in_avals) - self.in_tree.num_leaves
     module, = executable.xla_extension_executable().hlo_modules()
-    count = len(xc.XlaComputation(module.as_serialized_hlo_module_proto())
-                .program_shape().parameter_shapes())
+    # Counted in the module itself: serialized whole, a large program's module
+    # passes the 2 GiB a proto holds.
+    count = sum(instruction.opcode == hlo.HloOpcode.kParameter
+                for instruction in module.entry_computation().instructions())
     if tokens + len(kept) + mutable != count:
       raise ValueError(
           f"the module's entry takes {count} parameters, its executable "

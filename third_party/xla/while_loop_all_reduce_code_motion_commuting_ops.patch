@@ -26,7 +26,7 @@ index 1b1d916f..1d07d991 100644
          "@com_google_absl//absl/log:check",
          "@com_google_absl//absl/status",
 diff --git a/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion.cc b/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion.cc
-index 7f2ab03d..2393082f 100644
+index 7f2ab03d..25e7d93a 100644
 --- a/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion.cc
 +++ b/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion.cc
 @@ -27,6 +27,7 @@ limitations under the License.
@@ -235,7 +235,7 @@ index 7f2ab03d..2393082f 100644
    // Find the loop induction variable and match the loop range.
    std::optional<int64_t> indvar_idx;
    std::optional<int64_t> loop_bound;
-@@ -285,117 +410,150 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
+@@ -285,117 +410,151 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
      return Match(instr, m::GetTupleElement(m::Parameter(0), *indvar_idx));
    };
  
@@ -291,7 +291,7 @@ index 7f2ab03d..2393082f 100644
 +    while (auto dus = DynCast<HloDynamicUpdateSliceInstruction>(hlo)) {
 +      if (dus->update() != prev) {
 +        VLOG(5) << "DUS update must contain the all-reduce result.";
-+        return std::nullopt;
+         return std::nullopt;
 +      }
 +      int size = dus->shape().dimensions().size();
 +      context.update_slice_offsets.resize(size, 0);
@@ -311,7 +311,7 @@ index 7f2ab03d..2393082f 100644
 +      }
 +      if (dus->user_count() != 1) {
 +        VLOG(5) << "DUS must have exactly one user.";
-         return std::nullopt;
++        return std::nullopt;
 +      }
 +      prev = hlo;
 +      hlo = dus->users()[0];
@@ -368,6 +368,17 @@ index 7f2ab03d..2393082f 100644
 -    prev = hlo;
 -    hlo = dus->users()[0];
 -  }
+-
+-  // Result of DUS must be a loop output tuple element.
+-  if (!hlo->IsRoot()) {
+-    VLOG(5) << "DUS result must be consumed by the loop output.";
+-    return std::nullopt;
+-  }
+-  const HloInstruction* dus = nullptr;
+-  const HloInstruction* gte = nullptr;
+-  auto dus_unique_and_valid = [&]() {
+-    auto indices = hlo->operand_indices(dus);
+-    return indices.size() == 1 && indices[0] == gte->tuple_index();
 +    if (absl::c_any_of(while_instructions, [&](const HloInstruction* op) {
 +          return hlo_query::CountGteInstructionsWithIndex(
 +                     op->while_condition(), gte->tuple_index()) != 0;
@@ -378,12 +389,14 @@ index 7f2ab03d..2393082f 100644
 +    }
 +    context.param_tuple_index = gte->tuple_index();
 +    return context;
-+  };
- 
--  // Result of DUS must be a loop output tuple element.
--  if (!hlo->IsRoot()) {
--    VLOG(5) << "DUS result must be consumed by the loop output.";
+   };
+-  if (!Match(prev, m::DynamicUpdateSlice(&dus)) ||
+-      !Match(dus->operand(0), m::GetTupleElement(&gte, m::Parameter(0))) ||
+-      !dus_unique_and_valid()) {
+-    VLOG(5) << "DUS must originate from the loop input and be stored in the "
+-               "loop output at the same tuple index.";
 -    return std::nullopt;
++
 +  // Follow every use of the all-reduce result through the ops that commute
 +  // with it, and the sums with other all-reduces, to the dynamic-update-slice
 +  // storing it.
@@ -429,37 +442,13 @@ index 7f2ab03d..2393082f 100644
 +      }
 +    }
    }
--  const HloInstruction* dus = nullptr;
--  const HloInstruction* gte = nullptr;
--  auto dus_unique_and_valid = [&]() {
--    auto indices = hlo->operand_indices(dus);
--    return indices.size() == 1 && indices[0] == gte->tuple_index();
--  };
--  if (!Match(prev, m::DynamicUpdateSlice(&dus)) ||
--      !Match(dus->operand(0), m::GetTupleElement(&gte, m::Parameter(0))) ||
--      !dus_unique_and_valid()) {
--    VLOG(5) << "DUS must originate from the loop input and be stored in the "
--               "loop output at the same tuple index.";
-+  if (contexts.empty()) {
-+    VLOG(5) << "All-reduce result is not stored in the loop output.";
-     return std::nullopt;
-   }
 -  if (gte->user_count() != 1 ||
 -      hlo_query::GetUniqueGteInstruction(gte->operand(0), gte->tuple_index()) ==
 -          nullptr) {
 -    VLOG(5) << "DUS operand must have no users in the loop body.";
--    return std::nullopt;
-+
-+  // Do not hoist all-reduce ops if the resulting all-reduces are too large.
-+  const int64_t all_reduce_max_size_bytes =
-+      all_reduce->GetModule()
-+          ->config()
-+          .debug_options()
-+          .xla_while_loop_all_reduce_dus_code_motion_max_size_bytes();
-+  int64_t all_reduce_size_bytes = 0;
-+  for (const UpdateSliceContext& context : contexts) {
-+    all_reduce_size_bytes += ShapeUtil::ArraySize(ShapeUtil::ChangeElementType(
-+        context.update_slice_shape, all_reduce->shape().element_type()));
++  if (contexts.empty()) {
++    VLOG(5) << "All-reduce result is not stored in the loop output.";
+     return std::nullopt;
    }
 -  if (absl::c_any_of(while_instructions, [&](const HloInstruction* op) {
 -        return hlo_query::CountGteInstructionsWithIndex(
@@ -467,10 +456,24 @@ index 7f2ab03d..2393082f 100644
 -      })) {
 -    VLOG(5) << "All-reduce result must not be used in any of the loop "
 -               "condition computations.";
-+  if (all_reduce_size_bytes > all_reduce_max_size_bytes) {
-+    VLOG(5) << "Resulting all-reduce exceeds the size threshold: "
-+            << all_reduce_size_bytes << " > " << all_reduce_max_size_bytes;
-     return std::nullopt;
+-    return std::nullopt;
++
++  // Do not hoist all-reduce ops if a resulting all-reduce is too large: each
++  // store is hoisted as one, whichever all-reduces it sums.
++  const int64_t all_reduce_max_size_bytes =
++      all_reduce->GetModule()
++          ->config()
++          .debug_options()
++          .xla_while_loop_all_reduce_dus_code_motion_max_size_bytes();
++  for (const UpdateSliceContext& context : contexts) {
++    const int64_t all_reduce_size_bytes =
++        ShapeUtil::ArraySize(ShapeUtil::ChangeElementType(
++            context.update_slice_shape, all_reduce->shape().element_type()));
++    if (all_reduce_size_bytes > all_reduce_max_size_bytes) {
++      VLOG(5) << "Resulting all-reduce exceeds the size threshold: "
++              << all_reduce_size_bytes << " > " << all_reduce_max_size_bytes;
++      return std::nullopt;
++    }
    }
 -  context.param_tuple_index = gte->tuple_index();
    return MovableAllReduceContext{/*is_movable=*/true,
@@ -480,7 +483,7 @@ index 7f2ab03d..2393082f 100644
  }
  
  // Checks if an all-reduce instruction is eligible for sinking and finds all of
-@@ -427,6 +585,9 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
+@@ -427,6 +586,9 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
  //      c. Dynamically discarding the all-reduce result, i.e., kSelect between
  //         all-reduce result and 0. The predicate to kSelect must have the same
  //         value on all all-reduce cores.
@@ -490,7 +493,7 @@ index 7f2ab03d..2393082f 100644
  //
  // Extension for reduce-scatter: For reduce-scatter, we will allow a subset of
  // the conditions above, given that we need to expand the size of the
-@@ -437,8 +598,8 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
+@@ -437,8 +599,8 @@ std::optional<MovableAllReduceContext> MatchDynamicUpdateSliceContext(
  //     reduce-scatter)
  //  2. Do not allow any forwarding instructions like convert (TBD, as their
  //     shape can be changed).
@@ -501,7 +504,7 @@ index 7f2ab03d..2393082f 100644
  //  3. Allow select only when the predicate is effectively scalar. This is
  //     because we will be changing the shape of this select to match the
  //     expanded accumulation buffer, and with scalar predicate its trivial to
-@@ -452,8 +613,7 @@ MovableAllReduceContext IsAllReduceMovable(
+@@ -452,8 +614,7 @@ MovableAllReduceContext IsAllReduceMovable(
      const std::unique_ptr<HloReplicationAnalysis>&
          cross_replica_replication_analysis,
      const std::unique_ptr<HloReplicationAnalysis>&
@@ -511,7 +514,7 @@ index 7f2ab03d..2393082f 100644
    VLOG(4) << "IsAllReduceMovable: " << all_reduce->ToString();
    HloComputation* while_body = while_instructions[0]->called_computations()[0];
  
-@@ -464,25 +624,6 @@ MovableAllReduceContext IsAllReduceMovable(
+@@ -464,25 +625,6 @@ MovableAllReduceContext IsAllReduceMovable(
      return MovableAllReduceContext{};
    }
  
@@ -537,7 +540,7 @@ index 7f2ab03d..2393082f 100644
    CollectiveOpGroupMode all_reduce_group_mode =
        GetCollectiveOpGroupMode(all_reduce->channel_id().has_value(),
                                 all_reduce->use_global_device_ids())
-@@ -504,6 +645,35 @@ MovableAllReduceContext IsAllReduceMovable(
+@@ -504,6 +646,35 @@ MovableAllReduceContext IsAllReduceMovable(
      return is_replicated;
    };
  
@@ -573,7 +576,7 @@ index 7f2ab03d..2393082f 100644
    const bool is_reduce_scatter =
        all_reduce->opcode() == HloOpcode::kReduceScatter;
  
-@@ -811,6 +981,18 @@ MovableAllReduceContext IsAllReduceMovable(
+@@ -811,6 +982,18 @@ MovableAllReduceContext IsAllReduceMovable(
            }
            break;
          }
@@ -592,7 +595,7 @@ index 7f2ab03d..2393082f 100644
          case HloOpcode::kSelect: {
            bool is_select_ok = [&]() {
              bool operand_1_match = user->operand_index(instruction) == 1 &&
-@@ -907,6 +1089,13 @@ MovableAllReduceContext IsAllReduceMovable(
+@@ -907,6 +1090,13 @@ MovableAllReduceContext IsAllReduceMovable(
              // pre-all-reduce local value, producing an accumulation off
              // by a factor of num_replicas.
              to_visit.push(user);
@@ -606,7 +609,7 @@ index 7f2ab03d..2393082f 100644
            } else {
              is_all_reduce_movable = false;
            }
-@@ -1308,7 +1497,8 @@ absl::Status AddSinkedAllReducesAndReplaceWhile(
+@@ -1308,7 +1498,8 @@ absl::Status AddSinkedAllReducesAndReplaceWhile(
  // output with the new all-reduce results.
  absl::StatusOr<HloInstruction*> AddSinkedAllReducesAndReplaceWhile(
      HloInstruction* while_instruction,
@@ -616,7 +619,7 @@ index 7f2ab03d..2393082f 100644
    HloComputation* while_parent = while_instruction->parent();
  
    // Constants cache (results in a more readable HLO).
-@@ -1329,66 +1519,72 @@ absl::StatusOr<HloInstruction*> AddSinkedAllReducesAndReplaceWhile(
+@@ -1329,66 +1520,72 @@ absl::StatusOr<HloInstruction*> AddSinkedAllReducesAndReplaceWhile(
        while_parent->AddInstruction(while_instruction->Clone());
    absl::flat_hash_map<int, HloInstruction*> tuple_index_to_new_buffer;
  
@@ -744,7 +747,7 @@ index 7f2ab03d..2393082f 100644
    }
  
    // Replace the old while instruction with the reconstructed result and
-@@ -1500,30 +1696,51 @@ absl::StatusOr<bool> WhileLoopAllReduceCodeMotion::RunImpl(
+@@ -1500,30 +1697,51 @@ absl::StatusOr<bool> WhileLoopAllReduceCodeMotion::RunImpl(
      }
      HloInstructionMap<std::vector<AccumulationContext>>
          all_reduce_to_accumulations;
@@ -803,10 +806,10 @@ index 7f2ab03d..2393082f 100644
        // For each while instruction calling this computation, create the
        // corresponding all-reduces after the while loop.
 diff --git a/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_test.cc b/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_test.cc
-index 37183819..3b313b91 100644
+index 37183819..c6dadc2c 100644
 --- a/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_test.cc
 +++ b/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_test.cc
-@@ -2459,6 +2459,778 @@ TEST_F(WhileLoopAllReduceCodeMotionTest, LargeOffsetDUS) {
+@@ -2459,6 +2459,827 @@ TEST_F(WhileLoopAllReduceCodeMotionTest, LargeOffsetDUS) {
                absl_testing::IsOkAndHolds(true));
  }
  
@@ -1114,6 +1117,55 @@ index 37183819..3b313b91 100644
 +      module->entry_computation()->root_instruction(),
 +      op::Tuple(_, _, op::AllReduce(op::GetTupleElement(transformed_while, 2)),
 +                op::AllReduce(op::GetTupleElement(transformed_while, 3))));
++}
++
++// Each store is hoisted as its own all-reduce, which the size bound bounds
++// alone: two stores, each of 6 KiB, move out under the default 10 KiB bound.
++TEST_F(WhileLoopAllReduceCodeMotionTest, EachStoredAllReduceBoundedAlone) {
++  constexpr absl::string_view kHloModule = R"hlo(
++    HloModule each_stored_all_reduce_bounded_alone
++
++    %sum {
++      ROOT %add = f32[] add(f32[] parameter(0), f32[] parameter(1))
++    }
++
++    %while_condition {
++      %param = (s32[], f32[384], f32[4,384], f32[4,384]) parameter(0)
++      %indvar = s32[] get-tuple-element(%param), index=0
++      ROOT %result = pred[] compare(%indvar, s32[] constant(4)), direction=LT
++    }
++
++    %while_body {
++      %param = (s32[], f32[384], f32[4,384], f32[4,384]) parameter(0)
++      %gte.0 = s32[] get-tuple-element(%param), index=0
++      %gte.1 = f32[384] get-tuple-element(%param), index=1
++      %gte.2 = f32[4,384] get-tuple-element(%param), index=2
++      %gte.3 = f32[4,384] get-tuple-element(%param), index=3
++      %next = s32[] add(%gte.0, s32[] constant(1))
++      %partial = f32[384] multiply(%gte.1, %gte.1)
++      %all-reduce = f32[384] all-reduce(%partial), channel_id=1, replica_groups=[1,4]<=[4], use_global_device_ids=true, to_apply=%sum
++      %zero = s32[] constant(0)
++      %update.0 = f32[1,384] reshape(%all-reduce)
++      %dus.0 = f32[4,384] dynamic-update-slice(%gte.2, %update.0, %gte.0, %zero)
++      %negate = f32[384] negate(%all-reduce)
++      %update.1 = f32[1,384] reshape(%negate)
++      %dus.1 = f32[4,384] dynamic-update-slice(%gte.3, %update.1, %gte.0, %zero)
++      ROOT %loop_result = (s32[], f32[384], f32[4,384], f32[4,384]) tuple(%next, %gte.1, %dus.0, %dus.1)
++    }
++
++    ENTRY %main {
++      %while_init = (s32[], f32[384], f32[4,384], f32[4,384]) tuple(s32[] constant(0), f32[384] parameter(0), f32[4,384] parameter(1), f32[4,384] parameter(2))
++      ROOT %while = (s32[], f32[384], f32[4,384], f32[4,384]) while(%while_init), condition=%while_condition, body=%while_body
++    }
++  )hlo";
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHloModule));
++  ASSERT_THAT(WhileLoopAllReduceCodeMotion{}.Run(module.get()),
++              absl_testing::IsOkAndHolds(true));
++  HloInstruction* transformed_while =
++      find_op<HloOpcode::kWhile>(module->entry_computation());
++  EXPECT_THAT(transformed_while->while_body()->instructions(),
++              Each(Not(op::AllReduce())));
 +}
 +
 +// An all-reduce whose result the loop also computes with stays in the loop.

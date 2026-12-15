@@ -1,0 +1,68 @@
+diff --git a/xla/python/_hlo.pyi b/xla/python/_hlo.pyi
+index c27cbbae..9e1bd0df 100644
+--- a/xla/python/_hlo.pyi
++++ b/xla/python/_hlo.pyi
+@@ -586,6 +586,8 @@ class HloInstruction:
+ class HloComputation:
+   @property
+   def name(self) -> str: ...
++  @property
++  def unique_id(self) -> int: ...
+   def render_html(self, arg: str, /) -> None: ...
+   def root_instruction(self) -> HloInstruction: ...
+   def instructions(self) -> list[HloInstruction]: ...
+@@ -618,6 +620,9 @@ class HloModule:
+       min_backend_config_size: int = ...,
+   ) -> bytes: ...
+   def from_serialized_hlo_module_proto(self) -> HloModule: ...
++  def entry_computation(self) -> HloComputation: ...
++  def input_output_alias_proto(self) -> bytes: ...
++  def buffer_donor_proto(self) -> bytes: ...
+   def computations(self) -> list[HloComputation]: ...
+   def make_nonfusion_computations(self) -> list[HloComputation]: ...
+   @property
+diff --git a/xla/python/hlo.cc b/xla/python/hlo.cc
+index 85297bfa..96a6c22a 100644
+--- a/xla/python/hlo.cc
++++ b/xla/python/hlo.cc
+@@ -914,6 +914,12 @@ NB_MODULE(_hlo, m) {
+ 
+   nb::class_<ComputationWrapper> hlo_computation_class(m, "HloComputation");
+   hlo_computation_class.def_prop_ro("name", &ComputationWrapper::name)
++      // The id the module's protos name it by: an instruction's
++      // called_computation_ids, a module proto's computation ids.
++      .def_prop_ro("unique_id",
++                   [](const ComputationWrapper& c) {
++                     return c.comp()->unique_id();
++                   })
+       .def("render_html", &ComputationWrapper::render_html)
+       .def("root_instruction",
+            [](const std::shared_ptr<ComputationWrapper> c)
+@@ -1045,6 +1051,27 @@ NB_MODULE(_hlo, m) {
+            nb::arg("min_backend_config_size") = 0)
+       .def("from_serialized_hlo_module_proto",
+            xla::ValueOrThrowWrapper(HloModuleFromSerializedProto))
++      .def("entry_computation",
++           [](const std::shared_ptr<HloModule> m)
++               -> std::shared_ptr<ComputationWrapper> {
++             return std::make_shared<ComputationWrapper>(
++                 m->entry_computation(), m);
++           })
++      // The module's own facts apart from its computations, each a small proto
++      // of its own: which entry parameters an output aliases, and which the
++      // caller donates.
++      .def("input_output_alias_proto",
++           [](const std::shared_ptr<HloModule> m) {
++             std::string serialized =
++                 m->input_output_alias_config().ToProto().SerializeAsString();
++             return nb::bytes(serialized.data(), serialized.size());
++           })
++      .def("buffer_donor_proto",
++           [](const std::shared_ptr<HloModule> m) {
++             std::string serialized =
++                 m->buffer_donor_config().ToProto().SerializeAsString();
++             return nb::bytes(serialized.data(), serialized.size());
++           })
+       .def("computations",
+            [](const std::shared_ptr<HloModule> m)
+                -> std::vector<std::shared_ptr<ComputationWrapper>> {
