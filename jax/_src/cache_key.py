@@ -386,18 +386,33 @@ def _symbol_references(attr: ir.Attribute, names: list[str]) -> None:
       _symbol_references(attr[i].attr, names)
 
 
+def _symbol_table(op: ir.Operation) -> bool:
+  """Whether `op` is a symbol table: a scope whose operations' flat symbol
+  references name its own symbols, not its parent's."""
+  if not len(op.regions):
+    return False
+  try:
+    ir.SymbolTable(op)
+  except TypeError:  # The binding's refusal of an operation that is none.
+    return False
+  return True
+
+
 def _references(op: ir.Operation) -> list[str]:
-  """The symbols `op` and the operations in it reference, each once, in the
-  order of a walk."""
+  """The symbols `op` and the operations in its scope reference, each once, in
+  the order of a walk: of a symbol table, `op` or one in it, its attributes
+  alone, as its operations' references name its own symbols."""
   names: list[str] = []
 
   def visit(inner: ir.Operation) -> ir.WalkResult:
     attributes = inner.attributes
     for i in range(len(attributes)):
       _symbol_references(attributes[i].attr, names)
+    if _symbol_table(inner):
+      return ir.WalkResult.SKIP
     return ir.WalkResult.ADVANCE
 
-  op.walk(visit)
+  op.walk(visit, ir.WalkOrder.PRE_ORDER)
   return list(dict.fromkeys(names))
 
 
@@ -431,7 +446,10 @@ def _canonical_private_functions(m: ir.Module) -> None:
   function is referenced by flat symbol references in operations' attributes,
   alone or in arrays and dictionaries: a call's callee, a custom call's
   `called_computations`, a composite's decomposition. Declarations keep their
-  names, which link them."""
+  names, which link them. A symbol table nested in `m` is a scope of its own:
+  its operations' references name its symbols, and are left as they are; a
+  module whose nested symbol table references a private function of `m` in its
+  own attributes is left as it is."""
   pm.PassManager.parse("builtin.module(symbol-dce)").run(m.operation)
   tops = [op.operation for op in m.body.operations]
   private = {_symbol_name(op): op for op in tops if _private_function(op)}
@@ -442,6 +460,11 @@ def _canonical_private_functions(m: ir.Module) -> None:
              for name, op in private.items()}
   roots = [(op, [ref for ref in _references(op) if ref in private])
            for op in tops if not _private_function(op)]
+  if any(refs and _symbol_table(op) for op, refs in roots):
+    # A symbol table referencing a private function in its own attributes:
+    # renaming its uses (replace_all_symbol_uses from it) would rename those of
+    # its own operations, which name its own symbols, too.
+    return
 
   # The post order of the private functions from the roots' references.
   order: list[str] = []

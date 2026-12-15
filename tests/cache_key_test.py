@@ -541,6 +541,39 @@ class CacheKeyTest(jtu.JaxTestCase):
 
     self.assertNotEqual(program("foo"), program("bar"))
 
+  def test_a_nested_module_s_calls_name_its_own_functions(self):
+    # The outer private @helper is renamed private.0; the nested module's
+    # call of its own @helper is that module's, and stays apart from its
+    # own call of its @private.0.
+    def program(callee):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @helper(%a: tensor<f32>) -> tensor<f32> {{
+            %0 = stablehlo.add %a, %a : tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          func.func public @main(%x: tensor<f32>) -> tensor<f32> {{
+            %0 = func.call @helper(%x) : (tensor<f32>) -> tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          module @inner {{
+            func.func @helper(%a: tensor<f32>) -> tensor<f32> {{
+              %0 = stablehlo.multiply %a, %a : tensor<f32>
+              return %0 : tensor<f32>
+            }}
+            func.func @private.0(%a: tensor<f32>) -> tensor<f32> {{
+              %0 = stablehlo.negate %a : tensor<f32>
+              return %0 : tensor<f32>
+            }}
+            func.func @f(%x: tensor<f32>) -> tensor<f32> {{
+              %0 = func.call @{callee}(%x) : (tensor<f32>) -> tensor<f32>
+              return %0 : tensor<f32>
+            }}
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertNotEqual(program("helper"), program("private.0"))
+
   def test_a_mosaic_gpu_kernel_written_at_two_places_keys_alike(self):
     # A real Pallas Mosaic GPU kernel, lowered for an H100 on any host, its
     # source lines moved: its module carries their locations, which the key
