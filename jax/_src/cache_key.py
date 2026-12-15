@@ -440,31 +440,28 @@ def _canonical_private_functions(m: ir.Module) -> None:
   The unreferenced are dropped (`symbol-dce`). Then each private function, in
   the post order of the call graph from the module's other operations (its
   public functions, in order), has its references renamed to its callees' new
-  names and is printed without its own name. The first of each printing is
-  named `private.<n>`, n counting the printings (a name no symbol of `m` had);
-  each later one is erased, and its references renamed to the first's. A
+  names and is printed without its own name. The first of each printing
+  survives and each later one is erased, its references renamed to the
+  first's. The survivors are named `private.<n>` in that order, n counting
+  them, with no name a
+  symbol that stays has (a public function's, a declaration's), whatever names
+  the functions had, through temporary names no symbol had; and they are
+  defined in that order, after every other operation of `m`. A
   function is referenced by flat symbol references in operations' attributes,
   alone or in arrays and dictionaries: a call's callee, a custom call's
   `called_computations`, a composite's decomposition. Declarations keep their
   names, which link them. A symbol table nested in `m` is a scope of its own:
-  its operations' references name its symbols, and are left as they are; a
-  module whose nested symbol table references a private function of `m` in its
-  own attributes is left as it is."""
+  its operations' references name its symbols, and are left as they are, while
+  its own attributes' name `m`'s."""
   pm.PassManager.parse("builtin.module(symbol-dce)").run(m.operation)
   tops = [op.operation for op in m.body.operations]
   private = {_symbol_name(op): op for op in tops if _private_function(op)}
   if not private:
     return
-  taken = {_symbol_name(op) for op in tops if "sym_name" in op.attributes}
   callees = {name: [ref for ref in _references(op) if ref in private]
              for name, op in private.items()}
   roots = [(op, [ref for ref in _references(op) if ref in private])
            for op in tops if not _private_function(op)]
-  if any(refs and _symbol_table(op) for op, refs in roots):
-    # A symbol table referencing a private function in its own attributes:
-    # renaming its uses (replace_all_symbol_uses from it) would rename those of
-    # its own operations, which name its own symbols, too.
-    return
 
   # The post order of the private functions from the roots' references.
   order: list[str] = []
@@ -486,14 +483,32 @@ def _canonical_private_functions(m: ir.Module) -> None:
           stack.pop()
           order.append(name)
 
+  # The names that stay: every symbol of `m` but the private functions named
+  # here, alike in every process of a program.
+  names = {_symbol_name(op) for op in tops if "sym_name" in op.attributes}
+  staying = names - set(order)
+  # The functions named here are first named by temporary names no symbol of
+  # `m` starts with, so no reference is renamed to a name another still holds.
+  temporary = "canonical."
+  while any(name.startswith(temporary) for name in names):
+    temporary += "_"
+
+  def scope(op: ir.Operation) -> ir.Operation:
+    """Where `op`'s references to private functions are renamed from: `op`,
+    or `m` where `op` is a symbol table, as renaming from one renames in its
+    body, whose references name its own symbols, too; renamed from `m` its own
+    attributes are, its body not."""
+    return m.operation if _symbol_table(op) else op
+
   renamed: dict[str, str] = {}
 
   def rename_references(op: ir.Operation, refs: list[str]) -> None:
     for ref in refs:
       if ref in renamed:
-        ir.SymbolTable.replace_all_symbol_uses(ref, renamed[ref], op)
+        ir.SymbolTable.replace_all_symbol_uses(ref, renamed[ref], scope(op))
 
   firsts: dict[bytes, str] = {}
+  survivors: list[tuple[str, ir.Operation]] = []
   for name in order:
     op = private[name]
     rename_references(op, callees[name])
@@ -502,17 +517,39 @@ def _canonical_private_functions(m: ir.Module) -> None:
         binary=True, use_local_scope=True, assume_verified=True))).digest()
     first = firsts.get(printing)
     if first is None:
-      first = f"private.{len(firsts)}"
-      while first in taken:
-        first += "_"
-      taken.add(first)
-      firsts[printing] = first
+      first = firsts[printing] = f"{temporary}{len(firsts)}"
       ir.SymbolTable.set_symbol_name(op, first)
+      survivors.append((name, op))
     else:
       op.erase()
     renamed[name] = first
   for op, refs in roots:
     rename_references(op, refs)
+
+  # Each surviving function's final name, private.<n> by its order (a name no
+  # symbol that stays has), its references renamed to it from the temporary
+  # one, and the functions defined in that order after every other operation.
+  final: dict[str, str] = {}
+  for n, (_, op) in enumerate(survivors):
+    final_name = f"private.{n}"
+    while final_name in staying:
+      final_name += "_"
+    final[_symbol_name(op)] = final_name
+
+  def finalize_references(op: ir.Operation, refs: list[str]) -> None:
+    for temporary_name in dict.fromkeys(
+        renamed[ref] for ref in refs if ref in renamed):
+      ir.SymbolTable.replace_all_symbol_uses(
+          temporary_name, final[temporary_name], scope(op))
+
+  for name, op in survivors:
+    finalize_references(op, callees[name])
+    ir.SymbolTable.set_symbol_name(op, final[_symbol_name(op)])
+  for op, refs in roots:
+    finalize_references(op, refs)
+  for _, op in survivors:
+    op.detach_from_parent()
+    ir.InsertionPoint(m.body).insert(op)
 
 
 def _canonical(m_original: ir.Module) -> ir.Module:

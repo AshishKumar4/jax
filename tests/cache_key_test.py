@@ -574,6 +574,68 @@ class CacheKeyTest(jtu.JaxTestCase):
 
     self.assertNotEqual(program("helper"), program("private.0"))
 
+  def test_a_nested_module_naming_a_private_function_keys_as_any(self):
+    # A nested module's own attribute names the outer module's function, which
+    # is named as any: two names of one program key alike.
+    def program(name):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @{name}(%a: tensor<f32>) -> tensor<f32> {{
+            %0 = stablehlo.add %a, %a : tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          func.func public @main(%x: tensor<f32>) -> tensor<f32> {{
+            %0 = func.call @{name}(%x) : (tensor<f32>) -> tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          module @inner attributes {{test.uses = @{name}}} {{
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertEqual(program("helper"), program("other"))
+
+  def test_a_private_function_s_own_name_is_not_its_canonical_one(self):
+    # A function already named as a canonical name would be is named as any.
+    def program(name):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @{name}(%a: tensor<f32>) -> tensor<f32> {{
+            %0 = stablehlo.add %a, %a : tensor<f32>
+            return %0 : tensor<f32>
+          }}
+          func.func public @main(%x: tensor<f32>) -> tensor<f32> {{
+            %0 = func.call @{name}(%x) : (tensor<f32>) -> tensor<f32>
+            return %0 : tensor<f32>
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertEqual(program("helper"), program("private.0"))
+
+  def test_private_functions_defined_in_another_order_key_alike(self):
+    add = """
+          func.func private @add(%a: tensor<f32>) -> tensor<f32> {
+            %0 = stablehlo.add %a, %a : tensor<f32>
+            return %0 : tensor<f32>
+          }"""
+    negate = """
+          func.func private @negate(%a: tensor<f32>) -> tensor<f32> {
+            %0 = stablehlo.negate %a : tensor<f32>
+            return %0 : tensor<f32>
+          }"""
+    main = """
+          func.func public @main(%x: tensor<f32>) -> tensor<f32> {
+            %0 = func.call @add(%x) : (tensor<f32>) -> tensor<f32>
+            %1 = func.call @negate(%0) : (tensor<f32>) -> tensor<f32>
+            return %1 : tensor<f32>
+          }"""
+
+    def program(text):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(text)
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertEqual(program(add + negate + main), program(negate + main + add))
+
   def test_a_mosaic_gpu_kernel_written_at_two_places_keys_alike(self):
     # A real Pallas Mosaic GPU kernel, lowered for an H100 on any host, its
     # source lines moved: its module carries their locations, which the key
