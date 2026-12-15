@@ -1,0 +1,324 @@
+diff --git a/xla/backends/gpu/core/autotuner/BUILD b/xla/backends/gpu/core/autotuner/BUILD
+index 7dd60787..9061e1d2 100644
+--- a/xla/backends/gpu/core/autotuner/BUILD
++++ b/xla/backends/gpu/core/autotuner/BUILD
+@@ -374,6 +374,7 @@ cc_library(
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
+     ],
+ )
+ 
+@@ -394,6 +395,7 @@ xla_test(
+         ":cudnn",
+         ":fission_backend",
+         "//xla:autotuning_proto_cc",
++        "//xla:xla_data_proto_cc",
+         "//xla:xla_proto_cc",
+         "//xla/backends/core:mlir_context_pool",
+         "//xla/backends/core/autotuner:codegen_backend",
+diff --git a/xla/backends/gpu/core/autotuner/cudnn.cc b/xla/backends/gpu/core/autotuner/cudnn.cc
+index 5d40784a..d1d01148 100644
+--- a/xla/backends/gpu/core/autotuner/cudnn.cc
++++ b/xla/backends/gpu/core/autotuner/cudnn.cc
+@@ -25,6 +25,7 @@ limitations under the License.
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
+ #include "xla/autotuning.pb.h"
+ #include "xla/backends/core/autotuner/codegen_backend.h"
+ #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+@@ -117,6 +118,15 @@ absl::Status ApplyConfigAndUpdateWorkspaceInOutputTuple(
+   return absl::OkStatus();
+ }
+ 
++// Whether `instr`, a convolution, may run on TF32 tensor cores: every operand
++// of a precision no higher than HIGH, as the autotuner's engine options and a
++// deviceless compile's default config both state it.
++bool AllowsTf32(const HloInstruction& instr) {
++  return absl::c_all_of(
++      instr.precision_config().operand_precision(),
++      [](int precision) { return precision <= PrecisionConfig::HIGH; });
++}
++
+ bool IsSupportedCudnnFusion(const HloInstruction& instr,
+                             se::StreamExecutor* stream_exec,
+                             const GpuTargetConfig& target_config,
+@@ -339,11 +349,8 @@ GetConvolutionCustomCallConfigs(const HloCustomCallInstruction* instr,
+   ABSL_ASSIGN_OR_RETURN(
+       se::Stream * stream,
+       allocator->GetStream(stream_executor->device_ordinal()));
+-  bool allow_tf32 = absl::c_all_of(
+-      instr->precision_config().operand_precision(),
+-      [](int precision) { return precision <= PrecisionConfig::HIGH; });
+   const se::EngineOptions engine_options{
+-      RequireDeterminism(instr->GetModule()->config()), allow_tf32,
++      RequireDeterminism(instr->GetModule()->config()), AllowsTf32(*instr),
+       /*require_command_buffer=*/false};
+ 
+   // Try to get algorithms without fallback first, as fallback algorithms can be
+@@ -423,11 +430,32 @@ bool CudnnBackend::IsSupported(const HloInstruction& instr) {
+ absl::StatusOr<std::unique_ptr<BackendConfig>> CudnnBackend::GetDefaultConfig(
+     const HloInstruction& instr) {
+   if (IsCustomCallToDnnConvolution(instr)) {
+-    // If the instruction is a custom call to a DnnConvolution, we can return
+-    // the default config.
+-    auto config = std::make_unique<BackendConfig>();
+-    config->mutable_algorithm()->set_algo_id(-1);
+-    return config;
++    // A convolution's plan is resolved here, at compile, with the workspace
++    // it takes: cuDNN's first heuristic algorithm (the order it ranks them),
++    // as a cuDNN fusion's default is. A compile without the GPU has no cuDNN
++    // to rank them: its convolution keeps no algorithm (algo_id -1), which
++    // its execution runs on the first deterministic engine cuDNN's heuristics
++    // give it that takes no workspace (cuda_dnn.cc's UnallocatedExecutionPlan),
++    // on tensor cores only where the autotuner would allow them: its math
++    // type states the convolution's TF32 permission, which its execution
++    // reads (a float convolution of HIGHEST precision runs no TF32 engine).
++    if (stream_executor() == nullptr) {
++      auto config = std::make_unique<BackendConfig>();
++      config->mutable_algorithm()->set_algo_id(-1);
++      config->mutable_algorithm()->set_math_type(
++          AllowsTf32(instr) ? se::dnn::AlgorithmProto::TENSOR_OP_MATH
++                            : se::dnn::AlgorithmProto::DEFAULT_MATH);
++      return config;
++    }
++    ABSL_ASSIGN_OR_RETURN(
++        std::vector<std::unique_ptr<BackendConfig>> configs,
++        GetConvolutionCustomCallConfigs(
++            Cast<HloCustomCallInstruction>(&instr), stream_executor()));
++    if (configs.empty()) {
++      return absl::NotFoundError(absl::StrCat(
++          "cuDNN offers no algorithm for the convolution ", instr.name()));
++    }
++    return std::move(configs[0]);
+   }
+   if (instr.opcode() != HloOpcode::kFusion) {
+     return absl::InvalidArgumentError(
+diff --git a/xla/backends/gpu/core/autotuner/cudnn_test.cc b/xla/backends/gpu/core/autotuner/cudnn_test.cc
+index 5b5077de..09ddcaf8 100644
+--- a/xla/backends/gpu/core/autotuner/cudnn_test.cc
++++ b/xla/backends/gpu/core/autotuner/cudnn_test.cc
+@@ -36,7 +36,9 @@ limitations under the License.
+ #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
+ #include "xla/backends/gpu/nvptx_compiler.h"
+ #include "xla/backends/gpu/target_config/target_config.h"
++#include "xla/hlo/ir/hlo_casting_utils.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
++#include "xla/hlo/ir/hlo_instructions.h"
+ #include "xla/hlo/ir/hlo_module.h"
+ #include "xla/hlo/ir/hlo_opcode.h"
+ #include "xla/hlo/pass/hlo_pass_pipeline.h"
+@@ -54,6 +56,7 @@ limitations under the License.
+ #include "xla/tsl/protobuf/dnn.pb.h"
+ #include "xla/tsl/util/proto/proto_matchers.h"
+ #include "xla/xla.pb.h"
++#include "xla/xla_data.pb.h"
+ 
+ namespace xla {
+ namespace gpu {
+@@ -606,8 +609,63 @@ TEST_F(CudnnBackendTest, GetDefaultConfigFromCudnnCustomCall) {
+           (*hlo_module->entry_computation()->root_instruction()->operand(0)));
+   ASSERT_OK(config);
+   ASSERT_TRUE((*config)->has_algorithm());
++  // cuDNN's first heuristic algorithm, with its workspace: a plan resolved at
++  // compile, none left to the execution.
+   CudnnBackendConfig algorithm_config = (*config)->algorithm();
+-  EXPECT_EQ(algorithm_config.algo_id(), -1);
++  EXPECT_GE(algorithm_config.algo_id(), 0);
++  EXPECT_TRUE(algorithm_config.has_workspace_size());
++}
++
++TEST_F(CudnnBackendTest,
++       GetDefaultConfigOfAConvolutionWithNoGpuLeavesNoAlgorithm) {
++  // A compile without the GPU has no cuDNN to rank the convolution's
++  // algorithms: it keeps none (algo_id -1), which its execution resolves.
++  ASSERT_OK_AND_ASSIGN(stream_executor::GpuTargetConfigProto proto,
++                       GetGpuTargetConfig(GpuModel::H100_SXM));
++  ASSERT_OK_AND_ASSIGN(Compiler::GpuTargetConfig target_config,
++                       Compiler::GpuTargetConfig::FromProto(proto));
++  CudnnBackend backend_without_stream_executor(
++      /*stream_executor=*/nullptr, &debug_options_, &compiler_, &target_config);
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
++                       ParseAndReturnVerifiedModule(kCudnnCustomCallHlo));
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<BackendConfig> config,
++      backend_without_stream_executor.GetDefaultConfig(
++          *hlo_module->entry_computation()->root_instruction()->operand(0)));
++  ASSERT_TRUE(config->has_algorithm());
++  EXPECT_EQ(config->algorithm().algo_id(), -1);
++  // Of default precision, it may run on TF32 tensor cores, as the autotuner
++  // would allow it.
++  EXPECT_EQ(config->algorithm().math_type(),
++            se::dnn::AlgorithmProto::TENSOR_OP_MATH);
++}
++
++TEST_F(CudnnBackendTest,
++       GetDefaultConfigOfAHighestPrecisionConvolutionWithNoGpuForbidsTf32) {
++  // A float convolution of HIGHEST precision compiled without the GPU states
++  // that it may not run on TF32 tensor cores, which its execution reads where
++  // it picks the engine its compile could not (an H100 ran a TF32 engine,
++  // 3.26e-4 from the HIGHEST reference).
++  ASSERT_OK_AND_ASSIGN(stream_executor::GpuTargetConfigProto proto,
++                       GetGpuTargetConfig(GpuModel::H100_SXM));
++  ASSERT_OK_AND_ASSIGN(Compiler::GpuTargetConfig target_config,
++                       Compiler::GpuTargetConfig::FromProto(proto));
++  CudnnBackend backend_without_stream_executor(
++      /*stream_executor=*/nullptr, &debug_options_, &compiler_, &target_config);
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
++                       ParseAndReturnVerifiedModule(kCudnnCustomCallHlo));
++  HloInstruction* conv =
++      hlo_module->entry_computation()->root_instruction()->mutable_operand(0);
++  PrecisionConfig* precision =
++      Cast<HloCustomCallInstruction>(conv)->mutable_precision_config();
++  precision->add_operand_precision(PrecisionConfig::HIGHEST);
++  precision->add_operand_precision(PrecisionConfig::HIGHEST);
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> config,
++                       backend_without_stream_executor.GetDefaultConfig(*conv));
++  ASSERT_TRUE(config->has_algorithm());
++  EXPECT_EQ(config->algorithm().algo_id(), -1);
++  EXPECT_EQ(config->algorithm().math_type(),
++            se::dnn::AlgorithmProto::DEFAULT_MATH);
+ }
+ 
+ TEST_F(CudnnBackendTest, GetDefaultConfigSucceedsWithNullStreamExecutor) {
+diff --git a/xla/backends/gpu/gpu_compiler_aot_test.cc b/xla/backends/gpu/gpu_compiler_aot_test.cc
+index 090893c0..1d54023c 100644
+--- a/xla/backends/gpu/gpu_compiler_aot_test.cc
++++ b/xla/backends/gpu/gpu_compiler_aot_test.cc
+@@ -141,6 +141,42 @@ TEST_F(GpuAotCompilationTest, AotCompilationWithoutGpuDevice) {
+                           debug_options_));
+ }
+ 
++TEST_F(GpuAotCompilationTest, AotCompilationOfAConvolutionWithoutGpuDevice) {
++  // A cuDNN convolution compiled without its GPU keeps no algorithm, which its
++  // execution resolves: the compile neither refuses it nor hands its custom
++  // call to a backend that emits fusions alone (Dew row 16088: an abort).
++  const absl::string_view hlo_string = R"hlo(
++    HloModule Test
++
++    ENTRY main {
++      input = f32[1,8,8,4] parameter(0)
++      filter = f32[3,3,4,4] parameter(1)
++      ROOT conv = f32[1,8,8,4] convolution(input, filter),
++        window={size=3x3 pad=1_1x1_1}, dim_labels=b01f_01io->b01f
++    }
++)hlo";
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(hlo_string));
++
++  AotCompilationOptions aot_options(stream_executor_platform_id());
++  aot_options.set_gpu_topology(
++      GetSingleDeviceGpuTopology("", gpu_target_config()));
++
++  ASSERT_OK_AND_ASSIGN(
++      std::vector<std::unique_ptr<CompiledModule>> aot_results,
++      compiler()->CompileAheadOfTime(std::move(module), aot_options));
++  ASSERT_OK_AND_ASSIGN(std::string serialized_aot_result,
++                       aot_results[0]->SerializeAsString());
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<CompiledModule> aot_result,
++      compiler()->LoadAotCompilationResult(serialized_aot_result));
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<Executable> executable,
++      std::move(*aot_result)
++          .LoadExecutable(stream_executor_platform_id(), device_description(),
++                          debug_options_));
++}
++
+ namespace {
+ 
+ using ::mlir::ArrayRef;
+diff --git a/xla/stream_executor/cuda/cuda_dnn.cc b/xla/stream_executor/cuda/cuda_dnn.cc
+index dc4c93f5..dae9432e 100644
+--- a/xla/stream_executor/cuda/cuda_dnn.cc
++++ b/xla/stream_executor/cuda/cuda_dnn.cc
+@@ -4010,9 +4010,54 @@ static absl::StatusOr<cudnn_frontend::ExecutionPlan> GetExecPlanFromHeuristics(
+              << ". absl::Status of final plan: " << CudnnStatusToString(status);
+ }
+ 
++// The execution plan of the first engine cuDNN's heuristics give `op_graph`
++// that runs it without workspace and under the strictest numerical policy (no
++// Winograd, no nondeterminism, no down-converted input), for a convolution
++// compiled with no algorithm (the autotuner's default, algo_id -1, which a
++// deviceless compile keeps): it reaches the runtime with no workspace
++// allocated, and no policy of its compile reaches here to relax, so none is.
++// Its tensor cores are the ones its compile allowed it (`desc`'s math type,
++// which a deviceless compile sets from the convolution's precision as the
++// autotuner does), so a float convolution of HIGHEST precision runs no TF32
++// engine. Refused where no such engine exists.
++static absl::StatusOr<cudnn_frontend::ExecutionPlan> UnallocatedExecutionPlan(
++    const CudnnHandle& cudnn, cudnn_frontend::OperationGraph& op_graph,
++    bool disable_tensor_core) {
++  auto strict = [disable_tensor_core](cudnnBackendDescriptor_t engine_config) {
++    return GenericEngineFilter(engine_config, /*disable_winograd=*/true,
++                               /*disable_nondeterminism=*/true,
++                               disable_tensor_core);
++  };
++  cudnn_frontend::EngineConfigList engine_configs;
++  cudnn_frontend::get_heuristics_list<2>(
++      {"heuristics_instant", "heuristics_fallback"}, op_graph, strict,
++      engine_configs, true);
++  for (const auto& engine_config : engine_configs) {
++    cudnn_frontend::ExecutionPlan plan =
++        cudnn_frontend::ExecutionPlanBuilder()
++            .setHandle(cudnn.handle())
++            .setEngineConfig(engine_config, op_graph.getTag())
++            .build();
++    if (plan.get_status() == CUDNN_STATUS_SUCCESS &&
++        plan.getWorkspaceSize() == 0) {
++      return plan;
++    }
++  }
++  return absl::NotFoundError(absl::StrCat(
++      "No deterministic cuDNN engine of the ", engine_configs.size(),
++      " its heuristics give runs ", op_graph.getTag(),
++      " without workspace; autotune the convolution on a device"));
++}
++
+ static absl::StatusOr<cudnn_frontend::ExecutionPlan> RebuildExecutionPlan(
+-    const CudnnHandle& cudnn, const dnn::AlgorithmDesc& desc,
+-    const cudnn_frontend::OperationGraph& op_graph) {
++    const CudnnHandle& cudnn, Stream* stream, dnn::DataType input_type,
++    const dnn::AlgorithmDesc& desc, cudnn_frontend::OperationGraph& op_graph) {
++  if (desc.algo_id() < 0) {
++    return UnallocatedExecutionPlan(
++        cudnn, op_graph,
++        /*disable_tensor_core=*/!IsTensorMathEnabled(
++            stream, input_type, /*allow_tf32=*/desc.tensor_ops_enabled()));
++  }
+   // Errors encountered when building a cuDNN operation graph are surfaced in an
+   // unprecedented and innovative way: they're written into a field of the
+   // contained engine object, but then clobbered by the object's move
+@@ -5625,7 +5670,8 @@ CudnnSupport::ConvolveRunnerFromDesc(
+                              convolution_descriptor, cudnn));
+ 
+   ABSL_ASSIGN_OR_RETURN(auto execution_plan,
+-                        RebuildExecutionPlan(cudnn, algorithm_desc, *op_graph));
++                        RebuildExecutionPlan(cudnn, stream, input_type,
++                                             algorithm_desc, *op_graph));
+ 
+   ABSL_ASSIGN_OR_RETURN(
+       auto runner,
+@@ -5655,7 +5701,8 @@ CudnnSupport::GraphConvolveRunnerFromDesc(
+ 
+   ABSL_ASSIGN_OR_RETURN(
+       auto execution_plan,
+-      RebuildExecutionPlan(cudnn, algorithm_desc, *op_graph_and_uids.first));
++      RebuildExecutionPlan(cudnn, stream, input_type, algorithm_desc,
++                           *op_graph_and_uids.first));
+ 
+   ABSL_ASSIGN_OR_RETURN(
+       auto runner, CudnnExecutionPlanRunner<dnn::GraphConvSignature>::Create(
+@@ -5688,7 +5735,8 @@ CudnnSupport::FusedConvolveRunnerFromDesc(
+                          convolution_descriptor, activation_mode, cudnn));
+ 
+   ABSL_ASSIGN_OR_RETURN(auto execution_plan,
+-                        RebuildExecutionPlan(cudnn, algorithm_desc, *op_graph));
++                        RebuildExecutionPlan(cudnn, stream, input_type,
++                                             algorithm_desc, *op_graph));
+ 
+   bool need_side_input =
+       SideInputNeeded(activation_mode, conv_scale, side_input_scale);
