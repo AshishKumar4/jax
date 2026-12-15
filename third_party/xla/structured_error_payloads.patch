@@ -1,5 +1,5 @@
 diff --git a/xla/backends/core/autotuner/BUILD b/xla/backends/core/autotuner/BUILD
-index de41153e..22242c8c 100644
+index de41153e..73a291b6 100644
 --- a/xla/backends/core/autotuner/BUILD
 +++ b/xla/backends/core/autotuner/BUILD
 @@ -276,6 +276,7 @@ xla_cc_test(
@@ -18,7 +18,30 @@ index de41153e..22242c8c 100644
          "@com_google_absl//absl/strings:string_view",
          "@com_google_absl//absl/time",
          "@com_google_absl//absl/types:span",
-@@ -580,6 +582,8 @@ cc_library(
+@@ -528,6 +530,7 @@ cc_library(
+         "//xla/hlo/ir:hlo",
+         "//xla/service:executable",
+         "//xla/service:shaped_buffer",
++        "//xla/stream_executor:error_payloads",
+         "//xla/tsl/util/proto:proto_utils",
+         "@com_google_absl//absl/algorithm:container",
+         "@com_google_absl//absl/base:core_headers",
+@@ -563,11 +566,14 @@ xla_cc_test(
+         "//xla/service:hlo_module_executable",
+         "//xla/service:service_executable_run_options",
+         "//xla/service:shaped_buffer",
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "//xla/tsl/platform:env",
+         "//xla/tsl/platform:test",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_matchers",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/time",
+         "@com_google_googletest//:gtest_main",
+     ],
+@@ -580,6 +586,8 @@ cc_library(
      deps = [
          ":backends_proto_cc",
          ":config_runner",
@@ -27,7 +50,7 @@ index de41153e..22242c8c 100644
          "@com_google_absl//absl/algorithm:container",
          "@com_google_absl//absl/log",
          "@com_google_absl//absl/status",
-@@ -599,9 +603,12 @@ xla_cc_test(
+@@ -599,9 +607,12 @@ xla_cc_test(
          ":config_runner",
          ":config_selector",
          ":mock_codegen_backend",
@@ -105,10 +128,42 @@ index 45eb6803..169a14ee 100644
  
  TEST_F(ConfigAssignerTest, AutotuningDisabledSelectsFirstConfig) {
 diff --git a/xla/backends/core/autotuner/config_runner.cc b/xla/backends/core/autotuner/config_runner.cc
-index 965c867d..dc643c11 100644
+index 965c867d..b5e6cd40 100644
 --- a/xla/backends/core/autotuner/config_runner.cc
 +++ b/xla/backends/core/autotuner/config_runner.cc
-@@ -157,7 +157,9 @@ ConfigRunner::ConfigProfile ConfigRunner::ProfileCandidate(
+@@ -29,7 +29,6 @@ limitations under the License.
+ #include "absl/memory/memory.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+-#include "absl/strings/match.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
+ #include "absl/strings/string_view.h"
+@@ -46,6 +45,7 @@ limitations under the License.
+ #include "xla/backends/core/autotuner/profiler.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
+ #include "xla/service/shaped_buffer.h"
++#include "xla/stream_executor/error_payloads.h"
+ #include "xla/tsl/util/proto/proto_utils.h"
+ #include "xla/util.h"
+ 
+@@ -147,17 +147,23 @@ ConfigRunner::ConfigProfile ConfigRunner::ProfileCandidate(
+         return ConfigProfile{
+             /*config=*/std::move(candidate.config),
+             /*failure=*/
+-            Failure{FailureKind::kRedzoneCheckFailed, redzone.ToString()},
++            Failure{FailureKind::kRedzoneCheckFailed, redzone.ToString(),
++                    redzone},
+         };
+       }
+     }
++    // A run that wrote past its buffers says so in its status's payload.
+     FailureKind failure_kind =
+-        absl::StrContains(profile_result.status().message(), "Redzone")
++        profile_result.status()
++                .GetPayload(stream_executor::kRedzoneCheckFailurePayloadKey)
++                .has_value()
+             ? FailureKind::kRedzoneCheckFailed
              : FailureKind::kExecutionFailed;
      return ConfigProfile{
          /*config=*/std::move(candidate.config),
@@ -116,6 +171,15 @@ index 965c867d..dc643c11 100644
 +        /*failure=*/
 +        Failure{failure_kind, profile_result.status().ToString(),
 +                profile_result.status()},
+     };
+   }
+ 
+@@ -173,7 +179,7 @@ ConfigRunner::ConfigProfile ConfigRunner::ProfileCandidate(
+     return ConfigProfile{
+         /*config=*/std::move(candidate.config),
+         /*failure=*/
+-        Failure{FailureKind::kRedzoneCheckFailed, redzone.ToString()},
++        Failure{FailureKind::kRedzoneCheckFailed, redzone.ToString(), redzone},
      };
    }
  
@@ -140,6 +204,130 @@ index cecf0efb..b10e857b 100644
  
      std::string ToString() const;
      AutotuneResult::FailureResult ToProto() const;
+diff --git a/xla/backends/core/autotuner/config_runner_test.cc b/xla/backends/core/autotuner/config_runner_test.cc
+index 3b7180fd..469fbd70 100644
+--- a/xla/backends/core/autotuner/config_runner_test.cc
++++ b/xla/backends/core/autotuner/config_runner_test.cc
+@@ -27,6 +27,7 @@ limitations under the License.
+ #include "absl/status/status.h"
+ #include "absl/status/status_matchers.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/string_view.h"
+ #include "absl/time/clock.h"
+ #include "absl/time/time.h"
+ #include "xla/autotuning.pb.h"
+@@ -40,6 +41,8 @@ limitations under the License.
+ #include "xla/service/service_executable_run_options.h"
+ #include "xla/service/shaped_buffer.h"
+ #include "xla/shape.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/tsl/platform/env.h"
+ #include "xla/tsl/platform/test.h"
+ 
+@@ -74,6 +77,19 @@ class CountingDestructorExecutable : public HloModuleExecutable {
+   std::atomic<int>* destroy_count_;
+ };
+ 
++// An InternalError carrying a redzone check's failure, as GpuProfiler's
++// checks say one.
++absl::Status RedzoneCheckError(absl::string_view message) {
++  stream_executor::RedzoneCheckFailure failure;
++  failure.set_buffer("lhs");
++  failure.set_offset(8);
++  failure.set_expected_value(0xFFFFFFFFFFFFFFFF);
++  failure.set_actual_value(0);
++  return stream_executor::WithPayload(
++      absl::InternalError(message),
++      stream_executor::kRedzoneCheckFailurePayloadKey, failure);
++}
++
+ class MockProfiler : public Profiler {
+  public:
+   MOCK_METHOD(absl::StatusOr<ProfileResult>, Profile,
+@@ -173,7 +189,7 @@ TEST_F(ConfigRunnerTest, ProfileAllRedzoneCheckFailed) {
+       .WillOnce(Return(ProfileResult(
+           {absl::Seconds(1), ScopedShapedBuffer(Shape(), nullptr, 0)})));
+   EXPECT_CALL(*profiler, CheckInputBuffers(_))
+-      .WillOnce(Return(absl::InternalError("out of bounds buffer write")));
++      .WillOnce(Return(RedzoneCheckError("out of bounds buffer write")));
+ 
+   ConfigRunner::CorrectnessCheckOptions options;
+   options.enable_correctness_check = true;
+@@ -193,6 +209,13 @@ TEST_F(ConfigRunnerTest, ProfileAllRedzoneCheckFailed) {
+   ASSERT_TRUE(profiles[0].failure.has_value());
+   EXPECT_EQ(profiles[0].failure->kind,
+             ConfigRunner::FailureKind::kRedzoneCheckFailed);
++  // The check's status is the failure's, its payload kept.
++  EXPECT_THAT(profiles[0].failure->status,
++              StatusIs(absl::StatusCode::kInternal));
++  EXPECT_TRUE(profiles[0]
++                  .failure->status
++                  .GetPayload(stream_executor::kRedzoneCheckFailurePayloadKey)
++                  .has_value());
+ }
+ 
+ TEST_F(ConfigRunnerTest, ProfileAllWarmupRedzoneCheckFailed) {
+@@ -201,9 +224,9 @@ TEST_F(ConfigRunnerTest, ProfileAllWarmupRedzoneCheckFailed) {
+     return std::make_unique<InputBuffers>();
+   });
+   EXPECT_CALL(*profiler, Profile(_, _))
+-      .WillOnce(Return(absl::InternalError(
++      .WillOnce(Return(RedzoneCheckError(
+           "Autotuning candidate rejected: kernel wrote past its allocated "
+-          "buffer. Redzone mismatch in LHS redzone of buffer 0x30fd08000")));
++          "buffer.")));
+   EXPECT_CALL(*profiler, CheckInputBuffers(_))
+       .WillOnce(Return(absl::OkStatus()));
+ 
+@@ -231,6 +254,38 @@ TEST_F(ConfigRunnerTest, ProfileAllWarmupRedzoneCheckFailed) {
+             autotuner::FailedConfigs::REDZONE_CHECK_FAILED);
+ }
+ 
++TEST_F(ConfigRunnerTest, ProfileAllRunErrorNamingARedzoneIsAnExecutionFailure) {
++  // A run's failure is a redzone's where its status carries the check's
++  // payload, not where its message says "Redzone".
++  auto profiler = std::make_unique<MockProfiler>();
++  EXPECT_CALL(*profiler, CreateInputBuffers(_, _)).WillOnce([] {
++    return std::make_unique<InputBuffers>();
++  });
++  EXPECT_CALL(*profiler, Profile(_, _))
++      .WillOnce(Return(absl::InternalError("Redzone allocation failed")));
++  EXPECT_CALL(*profiler, CheckInputBuffers(_))
++      .WillOnce(Return(absl::OkStatus()));
++
++  ConfigRunner::CorrectnessCheckOptions options;
++  options.enable_correctness_check = true;
++  ASSERT_OK_AND_ASSIGN(auto runner,
++                       ConfigRunner::Create(std::move(profiler), options));
++
++  MockCodegenBackend backend;
++  std::vector<ConfigRunner::ExecutableCandidate> candidates;
++  candidates.push_back({
++      /*config=*/{&backend, GetTestConfig("test_config_1")},
++      /*executable=*/std::make_unique<CountingDestructorExecutable>(),
++  });
++
++  ASSERT_OK_AND_ASSIGN(auto profiles,
++                       runner->ProfileAll(std::move(candidates)));
++  ASSERT_THAT(profiles, SizeIs(1));
++  ASSERT_TRUE(profiles[0].failure.has_value());
++  EXPECT_EQ(profiles[0].failure->kind,
++            ConfigRunner::FailureKind::kExecutionFailed);
++}
++
+ TEST_F(ConfigRunnerTest, ProfileAllExecutionErrorWithInputRedzoneModified) {
+   auto profiler = std::make_unique<MockProfiler>();
+   EXPECT_CALL(*profiler, CreateInputBuffers(_, _)).WillOnce([] {
+@@ -239,7 +294,7 @@ TEST_F(ConfigRunnerTest, ProfileAllExecutionErrorWithInputRedzoneModified) {
+   EXPECT_CALL(*profiler, Profile(_, _))
+       .WillOnce(Return(absl::InternalError("execution crash")));
+   EXPECT_CALL(*profiler, CheckInputBuffers(_))
+-      .WillOnce(Return(absl::InternalError("input redzone modified")));
++      .WillOnce(Return(RedzoneCheckError("input redzone modified")));
+ 
+   ConfigRunner::CorrectnessCheckOptions options;
+   options.enable_correctness_check = true;
 diff --git a/xla/backends/core/autotuner/config_selector.cc b/xla/backends/core/autotuner/config_selector.cc
 index e9641140..4425012f 100644
 --- a/xla/backends/core/autotuner/config_selector.cc
@@ -430,6 +618,95 @@ index 0c6bf9af..ff937c71 100644
    return triton_source;
  }
  
+diff --git a/xla/backends/gpu/core/autotuner/BUILD b/xla/backends/gpu/core/autotuner/BUILD
+index 9061e1d2..19b06980 100644
+--- a/xla/backends/gpu/core/autotuner/BUILD
++++ b/xla/backends/gpu/core/autotuner/BUILD
+@@ -574,6 +574,8 @@ cc_library(
+         "//xla/stream_executor:device_address",
+         "//xla/stream_executor:device_address_allocator",
+         "//xla/stream_executor:device_description",
++        "//xla/stream_executor:error_payloads",
++        "//xla/stream_executor:error_payloads_proto_cc",
+         "//xla/stream_executor:stream",
+         "//xla/stream_executor:stream_executor_address_allocator",
+         "//xla/stream_executor:stream_executor_h",
+@@ -589,6 +591,7 @@ cc_library(
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/strings:str_format",
++        "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/synchronization",
+         "@com_google_absl//absl/time",
+         "@com_google_absl//absl/types:span",
+diff --git a/xla/backends/gpu/core/autotuner/gpu_profiler.cc b/xla/backends/gpu/core/autotuner/gpu_profiler.cc
+index 38906e2e..bec2a63e 100644
+--- a/xla/backends/gpu/core/autotuner/gpu_profiler.cc
++++ b/xla/backends/gpu/core/autotuner/gpu_profiler.cc
+@@ -37,6 +37,7 @@ limitations under the License.
+ #include "absl/status/statusor.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
++#include "absl/strings/string_view.h"
+ #include "absl/synchronization/mutex.h"
+ #include "absl/time/time.h"
+ #include "absl/types/span.h"
+@@ -67,6 +68,8 @@ limitations under the License.
+ #include "xla/stream_executor/device_address.h"
+ #include "xla/stream_executor/device_address_allocator.h"
+ #include "xla/stream_executor/device_description.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/stream_executor/gpu/redzone_allocator.h"
+ #include "xla/stream_executor/stream.h"
+ #include "xla/stream_executor/stream_executor.h"
+@@ -80,6 +83,21 @@ namespace gpu {
+ 
+ namespace {
+ 
++// The InternalError of a redzone `check` found modified, carrying its
++// RedzoneCheckFailure: what an autotuner reads to know a candidate wrote past
++// its buffers.
++absl::Status RedzoneCheckError(
++    const se::RedzoneAllocator::RedzoneCheckStatus& check,
++    absl::string_view message) {
++  se::RedzoneCheckFailure failure;
++  failure.set_buffer(check.buffer_name);
++  failure.set_offset(check.offset);
++  failure.set_expected_value(check.expected_value);
++  failure.set_actual_value(check.actual_value);
++  return se::WithPayload(absl::InternalError(message),
++                         se::kRedzoneCheckFailurePayloadKey, failure);
++}
++
+ // Minimum size of the buffer used to flush the caches, in case the device does
+ // not report its L2 cache size.
+ constexpr int64_t kMinCacheFlushBytes = int64_t{64} << 20;  // 64 MiB
+@@ -535,10 +553,10 @@ absl::StatusOr<ProfileResult> GpuProfiler::Profile(
+         VLOG(1) << "Autotuning candidate discarded: out-of-bounds write "
+                    "detected past an allocated buffer. "
+                 << redzone_failure_msg;
+-        return absl::InternalError(absl::StrCat(
+-            "Autotuning candidate rejected: kernel wrote past its allocated "
+-            "buffer. ",
+-            redzone_failure_msg));
++        return RedzoneCheckError(
++            rz_check, absl::StrCat("Autotuning candidate rejected: kernel "
++                                   "wrote past its allocated buffer. ",
++                                   redzone_failure_msg));
+       }
+     }
+   }
+@@ -672,7 +690,8 @@ absl::Status GpuProfiler::CheckInputBuffers(InputBuffers& buffers) {
+     return absl::OkStatus();
+   }
+   LOG(ERROR) << "Red zone modified";
+-  return absl::InternalError(rz_check_status.RedzoneFailureMsg());
++  return RedzoneCheckError(rz_check_status,
++                           rz_check_status.RedzoneFailureMsg());
+ }
+ 
+ absl::Status GpuProfiler::CheckOutputBuffer(ScopedShapedBuffer& output,
 diff --git a/xla/backends/gpu/runtime/BUILD b/xla/backends/gpu/runtime/BUILD
 index 422d8fa6..48ea47f4 100644
 --- a/xla/backends/gpu/runtime/BUILD
@@ -666,10 +943,10 @@ index 00000000..91a1a3f1
 +}  // namespace stream_executor
 diff --git a/xla/stream_executor/error_payloads.h b/xla/stream_executor/error_payloads.h
 new file mode 100644
-index 00000000..364528bc
+index 00000000..aa7dfa18
 --- /dev/null
 +++ b/xla/stream_executor/error_payloads.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,75 @@
 +/* Copyright 2026 The OpenXLA Authors.
 +
 +Licensed under the Apache License, Version 2.0 (the "License");
@@ -711,6 +988,8 @@ index 00000000..364528bc
 +    "https://openxla.org/gpu/kernel_resource_exceeded/";
 +inline constexpr absl::string_view kKernelLaunchFailurePayloadKey =
 +    "https://openxla.org/gpu/kernel_launch_failure/";
++inline constexpr absl::string_view kRedzoneCheckFailurePayloadKey =
++    "https://openxla.org/gpu/redzone_check_failure/";
 +
 +// `status` with `payload` under `key`.
 +template <typename Message>
@@ -745,10 +1024,10 @@ index 00000000..364528bc
 +#endif  // XLA_STREAM_EXECUTOR_ERROR_PAYLOADS_H_
 diff --git a/xla/stream_executor/error_payloads.proto b/xla/stream_executor/error_payloads.proto
 new file mode 100644
-index 00000000..bbd21216
+index 00000000..fb042071
 --- /dev/null
 +++ b/xla/stream_executor/error_payloads.proto
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,96 @@
 +/* Copyright 2026 The OpenXLA Authors.
 +
 +Licensed under the Apache License, Version 2.0 (the "License");
@@ -805,6 +1084,17 @@ index 00000000..bbd21216
 +  }
 +
 +  repeated Candidate candidates = 1;
++}
++
++// A kernel wrote past a buffer it was given: a word of the bytes about the
++// buffer (its redzone) is not the pattern written there before it ran.
++message RedzoneCheckFailure {
++  // The redzone's buffer, as the allocator names it.
++  string buffer = 1;
++  // The word's offset, in bytes, in its redzone.
++  int64 offset = 2;
++  uint64 expected_value = 3;
++  uint64 actual_value = 4;
 +}
 +
 +// A kernel needs more of a resource of a block than its device has.
