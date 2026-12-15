@@ -406,9 +406,12 @@ def _symbol_name(op: ir.Operation) -> str:
 
 
 def _private_function(op: ir.Operation) -> bool:
+  """Whether `op` is a private function with a body: one named by its module
+  alone. A declaration's name is what links it."""
   return (op.name == "func.func"
           and "sym_visibility" in op.attributes
-          and ir.StringAttr(op.attributes["sym_visibility"]).value == "private")
+          and ir.StringAttr(op.attributes["sym_visibility"]).value == "private"
+          and len(op.regions[0].blocks) > 0)
 
 
 def _canonical_private_functions(m: ir.Module) -> None:
@@ -427,7 +430,8 @@ def _canonical_private_functions(m: ir.Module) -> None:
   each later one is erased, and its references renamed to the first's. A
   function is referenced by flat symbol references in operations' attributes,
   alone or in arrays and dictionaries: a call's callee, a custom call's
-  `called_computations`, a composite's decomposition."""
+  `called_computations`, a composite's decomposition. Declarations keep their
+  names, which link them."""
   pm.PassManager.parse("builtin.module(symbol-dce)").run(m.operation)
   tops = [op.operation for op in m.body.operations]
   private = {_symbol_name(op): op for op in tops if _private_function(op)}

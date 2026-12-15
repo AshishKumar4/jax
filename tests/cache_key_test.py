@@ -525,6 +525,22 @@ class CacheKeyTest(jtu.JaxTestCase):
     self.assertNotEqual(cache_key.ComputationDigests(first, False).shared,
                         cache_key.ComputationDigests(second, False).shared)
 
+  def test_programs_calling_other_declarations_key_apart(self):
+    # A declaration is linked by its name: two of one type are two functions.
+    def program(second):
+      with mlir.make_ir_context(), ir.Location.unknown():
+        module = ir.Module.parse(f"""
+          func.func private @foo(tensor<f32>) -> tensor<f32>
+          func.func private @bar(tensor<f32>) -> tensor<f32>
+          func.func public @main(%x: tensor<f32>) -> tensor<f32> {{
+            %0 = func.call @foo(%x) : (tensor<f32>) -> tensor<f32>
+            %1 = func.call @{second}(%0) : (tensor<f32>) -> tensor<f32>
+            return %1 : tensor<f32>
+          }}""")
+        return cache_key.ComputationDigests(module, False).shared
+
+    self.assertNotEqual(program("foo"), program("bar"))
+
   def test_a_mosaic_gpu_kernel_written_at_two_places_keys_alike(self):
     # A real Pallas Mosaic GPU kernel, lowered for an H100 on any host, its
     # source lines moved: its module carries their locations, which the key
