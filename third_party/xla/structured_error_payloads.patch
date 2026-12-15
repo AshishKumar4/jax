@@ -406,7 +406,7 @@ index e9641140..4425012f 100644
  
    const ConfigRunner::ConfigProfile* fastest_result = best_result;
 diff --git a/xla/backends/core/autotuner/config_selector_test.cc b/xla/backends/core/autotuner/config_selector_test.cc
-index 8e9d5727..aa210209 100644
+index 8e9d5727..469327f0 100644
 --- a/xla/backends/core/autotuner/config_selector_test.cc
 +++ b/xla/backends/core/autotuner/config_selector_test.cc
 @@ -18,17 +18,21 @@ limitations under the License.
@@ -471,6 +471,23 @@ index 8e9d5727..aa210209 100644
  TEST(ConfigSelectorTest, OptimizesScratchBytesWithinWindow) {
    MockCodegenBackend backend;
    std::vector<ConfigRunner::ConfigProfile> profiles;
+@@ -234,9 +271,13 @@ TEST(ConfigSelectorTest, PreferredBackendSelectionAndFallback) {
+                      /*excluded_backends=*/{}, autotuner::Backend::TRITON));
+   EXPECT_THAT(*best.config.backend_config, ConfigMatcher("triton_slow"));
+ 
+-  // 2. Falls back to other backends when preferred backend configs fail.
+-  profiles.back().failure = ConfigRunner::Failure{
+-      ConfigRunner::FailureKind::kWrongResults, "mismatch"};
++  // 2. Falls back to other backends when preferred backend configs fail. The
++  // pick above moved its config out of `profiles`: the failed one is made anew.
++  profiles.back() = CreateProfile(
++      &triton_backend, "triton_slow", absl::Microseconds(30),
++      /*scratch_bytes=*/0,
++      ConfigRunner::Failure{ConfigRunner::FailureKind::kWrongResults,
++                            "mismatch"});
+   ASSERT_OK_AND_ASSIGN(
+       best,
+       PickBestConfig(profiles, /*scratch_bytes_window_size_us=*/0,
 diff --git a/xla/backends/gpu/codegen/triton/BUILD b/xla/backends/gpu/codegen/triton/BUILD
 index 7cbdc1f3..ef1a6e85 100644
 --- a/xla/backends/gpu/codegen/triton/BUILD
