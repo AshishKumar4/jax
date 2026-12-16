@@ -1413,6 +1413,42 @@ class LaunchContext:
       )
     return (), smem_ref
 
+  def _leader_barrier_ptx(self) -> str:
+    """PTX mapping ``$3``, a barrier in this block's SMEM, to the same barrier
+    in the first block of its pair (``mapped_addr``), predicated on ``$0``.
+
+    Mapped inside the asm block to avoid LICM/CSE coalescing the rank operand
+    with TMA coordinates (ptxas bug).
+    """
+    if math.prod(self.cluster_size) == 2:
+      return "@$0 mapa.shared::cluster.u32 mapped_addr, $3, 0;"
+    return (
+        "@$0 mov.u32 mapped_addr, %cluster_ctarank;\n"
+        "            @$0 and.b32 mapped_addr, mapped_addr, 0xfffffffe;\n"
+        "            @$0 mapa.shared::cluster.u32 mapped_addr, $3, mapped_addr;"
+    )
+
+  def _arrive_expect_tx(
+      self,
+      barrier_ptr: ir.Value,
+      transfer_bytes: ir.Value,
+      predicate: ir.Value,
+      leader_collective: tuple[gpu.Dimension, ...] | None,
+  ):
+    """Arrives on ``barrier_ptr`` expecting ``transfer_bytes``.
+
+    Where ``leader_collective`` is given (a leader-tracked collective copy),
+    only the first block along it arrives.
+    """
+    if leader_collective is not None:
+      first_block = arith.cmpi(
+          arith.CmpIPredicate.eq,
+          utils.cluster_idx(leader_collective),
+          c(0, ir.IndexType.get()),
+      )
+      predicate = arith.andi(predicate, first_block)
+    nvvm.mbarrier_arrive_expect_tx(barrier_ptr, transfer_bytes, predicate=predicate)
+
   def _prepare_async_copy(
       self,
       untransformed_gmem_ref: ir.Value,
@@ -1479,10 +1515,13 @@ class LaunchContext:
     if collective:
       if implementation != AsyncCopyImplementation.TMA:
         raise ValueError("Only the TMA implementation supports collective copies")
-      if gather_indices is not None:
-        raise NotImplementedError("Collective copies with gather/scatter unsupported")
+      if gather_indices is not None and not isinstance(leader_tracked, _Partitioned):
+        raise NotImplementedError(
+            "Collective gathers are only supported partitioned along their"
+            " gathered dimension"
+        )
     if leader_tracked is not None:
-      if not collective:  # This implies non-gather TMA already.
+      if not collective:  # This implies TMA already.
         raise ValueError("Only collective loads can be leader-tracked")
       collective_size = math.prod(self.cluster_size[d] for d in collective)
       if collective_size > 1:
@@ -1496,24 +1535,32 @@ class LaunchContext:
           # Increment partitioned by the number of preceding squeezed dimensions.
           partitioned = np.where(
               np.cumsum(~np.array(is_squeezed)) == partitioned+1)[0][0]
-          # Partitioning happens on the logical slice we extract from GMEM, so we do
-          # it before we apply transforms.
-          if slice_shape[partitioned] % collective_size != 0:
-            raise ValueError(
-                f"The collective size ({collective_size}) must divide the slice"
-                " shape along the partitioned dimension, but it has size"
-                f" {slice_shape[partitioned]}"
+          if gather_indices is not None:
+            # Each block's indices name the rows it loads: its slice is already
+            # its share of the gathered dimension.
+            if partitioned != 0:
+              raise NotImplementedError(
+                  "Partitioned gathers only split their gathered dimension"
+              )
+          else:
+            # Partitioning happens on the logical slice we extract from GMEM, so
+            # we do it before we apply transforms.
+            if slice_shape[partitioned] % collective_size != 0:
+              raise ValueError(
+                  f"The collective size ({collective_size}) must divide the slice"
+                  " shape along the partitioned dimension, but it has size"
+                  f" {slice_shape[partitioned]}"
+              )
+            slice_shape[partitioned] //= collective_size
+            dyn_base_indices = list(dyn_base_indices)
+            dyn_base_indices[partitioned] = arith.addi(
+                dyn_base_indices[partitioned],
+                arith.muli(
+                    utils.cluster_idx(collective),
+                    c(slice_shape[partitioned], index),
+                ),
             )
-          slice_shape[partitioned] //= collective_size
-          dyn_base_indices = list(dyn_base_indices)
-          dyn_base_indices[partitioned] = arith.addi(
-              dyn_base_indices[partitioned],
-              arith.muli(
-                  utils.cluster_idx(collective),
-                  c(slice_shape[partitioned], index),
-              ),
-          )
-          dyn_base_indices = tuple(dyn_base_indices)
+            dyn_base_indices = tuple(dyn_base_indices)
 
     squeezed_dims = tuple(
         i for i, squeezed in enumerate(is_squeezed) if squeezed
@@ -1804,7 +1851,11 @@ class LaunchContext:
       tiles along the given axis. Only the barrier of the first block in the
       collective will have its expect_tx incremented by the total size of the
       transfer across all blocks involved in the collective. Barriers supplied
-      by other blocks will be ignored (even if ``arrive`` is True).
+      by other blocks will be ignored (even if ``arrive`` is True). A gathered
+      copy (its ``gmem_slice`` indexed by a ``FragmentedArray`` of rows) may be
+      partitioned along its gathered dimension only: each block's indices
+      name the rows it loads, its share, so the blocks' indices differ while
+      their copies match.
     - If ``leader_tracked`` is ``CopyPartition.REPLICATED``, all blocks load the
       same data into their SMEM but only the first block in the collective
       tracks progress via barrier arrivals. This uses the ``cta_group::2`` mode.
@@ -2268,12 +2319,12 @@ class LaunchContext:
             f" {single_tma_bits // 8} bytes, but need a multiple of 128 bytes"
         )
 
+      paired = collective_size > 1 and leader_tracked is not None
       if untransformed_gmem_ref is src_ref and arrive:
         assert barrier is not None
-        nvvm.mbarrier_arrive_expect_tx(
-            barrier.get_ptr(),
-            transfer_bytes,
-            predicate=issuing,
+        self._arrive_expect_tx(
+            barrier.get_ptr(), transfer_bytes, issuing,
+            collective if paired else None,
         )
 
       gmem_strides, _ = untransformed_gmem_ref_ty.get_strides_and_offset()
@@ -2402,6 +2453,26 @@ class LaunchContext:
                 col_offset,
                 *gather_rows,
                 predicate=issuer,
+            )
+          elif paired:
+            assert barrier is not None
+            # Each block gathers its own rows; the first block's barrier
+            # tracks both blocks' bytes.
+            utils.inline_ptx(
+                f"""
+                {{
+                .reg .b32 mapped_addr;
+                {self._leader_barrier_ptx()}
+                @$0 cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2
+                                      [$1], [$2, {{$4, $5, $6, $7, $8}}], [mapped_addr];
+                }}
+                """,
+                issuer,
+                smem_ptr,
+                tma_desc,
+                barrier.get_ptr(),
+                col_offset,
+                *gather_rows,
             )
           else:
             assert barrier is not None
@@ -2586,13 +2657,7 @@ class LaunchContext:
         assert collective == (gpu.Dimension.x,)
         assert collective_size == 2
         if arrive:
-          first_block = arith.cmpi(
-              arith.CmpIPredicate.eq, utils.cluster_idx(collective), c(0, index),
-          )
-          arrive_predicate = arith.andi(predicate, first_block)
-          nvvm.mbarrier_arrive_expect_tx(
-              barrier_ptr, transfer_bytes, predicate=arrive_predicate
-          )
+          self._arrive_expect_tx(barrier_ptr, transfer_bytes, predicate, collective)
         if isinstance(leader_tracked, _Replicated):
           multicast_mask = (arith.trunci(
               i16, utils.cluster_collective_mask(self.cluster_size, collective)
@@ -2605,21 +2670,11 @@ class LaunchContext:
           smem_space = "shared::cta"
           multicast_mod = ""
           multicast_operand = ""
-        # Map the leader barrier inside the asm block to avoid LICM/CSE
-        # coalescing the rank operand with TMA coordinates (ptxas bug).
-        if math.prod(self.cluster_size) == 2:
-          map_leader_ptx = "@$0 mapa.shared::cluster.u32 mapped_addr, $3, 0;"
-        else:
-          map_leader_ptx = (
-              "@$0 mov.u32 mapped_addr, %cluster_ctarank;\n"
-              "            @$0 and.b32 mapped_addr, mapped_addr, 0xfffffffe;\n"
-              "            @$0 mapa.shared::cluster.u32 mapped_addr, $3, mapped_addr;"
-          )
         utils.inline_ptx(
             f"""
             {{
             .reg .b32 mapped_addr;
-            {map_leader_ptx}
+            {self._leader_barrier_ptx()}
             @$0 cp.async.bulk.tensor.{rank}d.{smem_space}.global.tile.mbarrier::complete_tx::bytes{multicast_mod}.cta_group::2
                                   [$1], [$2, {{{idx_operands}}}], [mapped_addr]{multicast_operand};
             }}

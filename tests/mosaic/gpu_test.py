@@ -6463,6 +6463,88 @@ class AsyncCopyTest(TestCase, jtu.CudaArchSpecificTest):
     np.testing.assert_array_equal(y[:, 1], x[:, half:])
     self.assertIn("cta_group::2", ptx())
 
+  @parameterized.product(
+      idx_layout=(fa.TMA_INDICES_LAYOUT, fa.TMA_INDICES_4_LAYOUT),
+      cluster=((2, 1, 1), (2, 2, 1)),
+  )
+  def test_tma_gather_partitioned(self, idx_layout, cluster):
+    self.skip_unless_tcgen05()  # .cta_group::2 is not supported on sm_120
+    index = ir.IndexType.get()
+    dtype, swizzle = jnp.int32, 128
+    col_slice = 8 * swizzle // bitwidth(dtype_to_ir_type(dtype))
+    rows = 12 if idx_layout == fa.TMA_INDICES_4_LAYOUT else 16
+    cluster_y = cluster[1]
+    def kernel(ctx, src, idx, dst, scratch):
+      tmp, barrier, cluster_barrier = scratch
+      block_id_x = gpu.cluster_block_id(gpu.Dimension.x)
+      block_id_y = gpu.cluster_block_id(gpu.Dimension.y)
+      is_first_block = arith.cmpi(
+          arith.CmpIPredicate.eq, block_id_x, c(0, index)
+      )
+      # Each block gathers its own rows; the first block's barrier tracks
+      # both blocks' bytes.
+      idxs = mgpu.FragmentedArray.load_untiled(
+          memref_slice(idx, (block_id_y, block_id_x)),
+          layout=idx_layout, optimized=False, is_signed=False,
+      )
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          gmem_slice=(idxs, mgpu.ds(col_slice, col_slice)),
+          swizzle=swizzle,
+          barrier=barrier,
+          collective=gpu.Dimension.x,
+          leader_tracked=mgpu.CopyPartition.PARTITIONED(0),
+      )
+      with when(is_first_block):
+        barrier.wait()
+      cluster_barrier.arrive()
+      cluster_barrier.wait()
+      copy(tmp, memref_slice(dst, (block_id_y, block_id_x)), swizzle=swizzle)
+    x = np.arange(128 * 2 * col_slice, dtype=dtype).reshape(128, 2 * col_slice)
+    idx = jax.random.permutation(jax.random.key(1234), 128).astype(jnp.int32)
+    idx = idx[:cluster_y * 2 * rows].reshape(cluster_y, 2, rows)
+    out_type = jax.ShapeDtypeStruct((cluster_y, 2, rows, col_slice), dtype)
+    smem_shape = (
+        jax.ShapeDtypeStruct((rows, col_slice), dtype),
+        mgpu.Barrier(1),
+        mgpu.ClusterBarrier(collective_dims=(gpu.Dimension.x,)),
+    )
+    with jtu.set_env(MOSAIC_GPU_DUMP_PTX="1"), self.capture_stdout() as ptx:
+      y = mgpu.as_gpu_kernel(
+          kernel, cluster, (128, 1, 1), (x, idx), out_type, smem_shape,
+          cluster=cluster,
+      )(x, idx)
+    np.testing.assert_array_equal(y, x[np.asarray(idx), col_slice:])
+    self.assertIn("tile::gather4.mbarrier::complete_tx::bytes.cta_group::2", ptx())
+
+  def test_tma_gather_partitioned_refuses_to_split_its_columns(self):
+    dtype, swizzle = jnp.int32, 128
+    col_slice = 8 * swizzle // bitwidth(dtype_to_ir_type(dtype))
+    def kernel(ctx, src, idx, dst, scratch):
+      tmp, barrier = scratch
+      idxs = mgpu.FragmentedArray.load_untiled(
+          idx, layout=fa.TMA_INDICES_4_LAYOUT, optimized=False, is_signed=False
+      )
+      ctx.async_copy(
+          src_ref=src,
+          dst_ref=tmp,
+          gmem_slice=(idxs, mgpu.ds(0, 2 * col_slice)),
+          swizzle=swizzle,
+          barrier=barrier,
+          collective=gpu.Dimension.x,
+          leader_tracked=mgpu.CopyPartition.PARTITIONED(1),
+      )
+      del dst
+    x = jax.ShapeDtypeStruct((64, 2 * col_slice), dtype)
+    idx = jax.ShapeDtypeStruct((12,), jnp.int32)
+    out_type = jax.ShapeDtypeStruct((12, col_slice), dtype)
+    with self.assertRaisesRegex(NotImplementedError, "gathered dimension"):
+      mgpu.as_gpu_kernel(
+          kernel, (2, 1, 1), (128, 1, 1), (x, idx), out_type,
+          (out_type, mgpu.Barrier(1)), cluster=(2, 1, 1),
+      )
+
 
   @parameterized.product(
       swizzle=(None, 128),
