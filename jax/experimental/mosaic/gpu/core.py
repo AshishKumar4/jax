@@ -880,6 +880,23 @@ def _cluster_wait_aligned():
   utils.inline_ptx("barrier.cluster.wait.aligned;", convergent=True)
 
 
+class SharedMemoryExceeded(ValueError):
+  """A kernel's shared memory is more than its device gives one block.
+
+  Attributes:
+    requested: the bytes of shared memory the kernel asks for.
+    available: the bytes its device (or the lowering's bound) gives one block.
+  """
+
+  def __init__(self, requested: int, available: int):
+    super().__init__(
+        "Mosaic GPU kernel exceeds available shared memory: "
+        f"smem_bytes={requested} > max_smem_bytes={available}"
+    )
+    self.requested = requested
+    self.available = available
+
+
 def _max_smem_bytes() -> int:
   """The shared memory a block may use on the device a kernel is lowered for.
 
@@ -956,8 +973,7 @@ def _launch(
   if smem_size_bound is not None:
     max_smem_bytes = min(max_smem_bytes, smem_size_bound)
   if smem_bytes > max_smem_bytes:
-    raise ValueError("Mosaic GPU kernel exceeds available shared memory: "
-                     f"{smem_bytes=} > {max_smem_bytes=}")
+    raise SharedMemoryExceeded(smem_bytes, max_smem_bytes)
   if math.prod(cluster) != 1:
     if len(cluster) != 3:
       raise ValueError(f"Clusters must be 3D. Got: {cluster}")

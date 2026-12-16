@@ -24,6 +24,7 @@ from .core import (
     ClusterBarrier as ClusterBarrier,
     CtaBarrier as CtaBarrier,
     LoweringSemantics as LoweringSemantics,
+    SharedMemoryExceeded as SharedMemoryExceeded,
     deserialized as deserialized,
     TMEM as TMEM,
     Union as Union,

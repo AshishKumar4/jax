@@ -5285,10 +5285,8 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
       # end of the range---i.e. 4xi32 in total per event.
       num_profiler_ranges = 200_000
       expected_allocation_size_bytes = num_profiler_ranges * 4 * 4
-      with self.assertRaisesRegex(
-          ValueError,
-          f"exceeds available shared memory: smem_bytes={expected_allocation_size_bytes}"
-      ):
+      # Raised as is through Pallas' lowering, its sizes as data.
+      with self.assertRaises(mgpu.SharedMemoryExceeded) as refused:
         self.kernel(
             kernel,
             out_type=jax.ShapeDtypeStruct([256], jnp.float32),
@@ -5296,6 +5294,12 @@ class PallasCallTest(PallasTest, jtu.CudaArchSpecificTest):
                 profile_space=num_profiler_ranges, profile_dir=tmpdir
             ),
         )(jnp.arange(256).astype(jnp.float32))
+      self.assertEqual(
+          refused.exception.requested, expected_allocation_size_bytes
+      )
+      self.assertLess(
+          refused.exception.available, refused.exception.requested
+      )
 
   @parameterized.product(
       dtypes=[
