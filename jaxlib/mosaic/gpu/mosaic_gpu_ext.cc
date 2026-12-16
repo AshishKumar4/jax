@@ -426,6 +426,18 @@ NB_MODULE(_mosaic_gpu_ext, m) {
               record.has_spilled_bytes()
                   ? nb::object(nb::int_(record.spilled_bytes()))
                   : nb::none();
+          fields["smem_scratch_bytes"] =
+              record.has_smem_scratch_bytes()
+                  ? nb::object(nb::int_(record.smem_scratch_bytes()))
+                  : nb::none();
+          fields["tmem_scratch_cols"] =
+              record.has_tmem_scratch_cols()
+                  ? nb::object(nb::int_(record.tmem_scratch_cols()))
+                  : nb::none();
+          fields["tmem_collective_scratch_cols"] =
+              record.has_tmem_collective_scratch_cols()
+                  ? nb::object(nb::int_(record.tmem_collective_scratch_cols()))
+                  : nb::none();
           nb::list notes;
           for (const auto& note : record.assembler_notes()) {
             notes.append(nb::make_tuple(note.code(), note.message()));

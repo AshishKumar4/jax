@@ -52,12 +52,29 @@ class MosaicGpuRecordsTest(jtu.JaxTestCase):
     record = (_field(1, 0, _varint(4)) + _bytes(8, b"\x7fELF")
               + _bytes(9, b"kernel") + _field(10, 0, _varint(1024))
               + _field(11, 0, _varint(2)) + _field(100, 0, _varint(8))
-              + _bytes(102, note))
+              + _bytes(102, note) + _field(103, 0, _varint(16384))
+              + _field(104, 0, _varint(40)) + _field(105, 0, _varint(0)))
     read = self.mosaic_gpu.kernel_record(record)
     self.assertEqual(read, {
         "kernel_name": "kernel", "gpu_binary": b"\x7fELF", "smem_bytes": 1024,
         "cluster_size": 2, "spilled_bytes": 8,
-        "assembler_notes": [("spill", "8 bytes spill stores")]})
+        "assembler_notes": [("spill", "8 bytes spill stores")],
+        "smem_scratch_bytes": 16384, "tmem_scratch_cols": 40,
+        "tmem_collective_scratch_cols": 0})
+
+  def test_a_fact_the_record_does_not_hold_reads_as_none(self):
+    # A kernel no Pallas lowering estimated, assembled where no spill was
+    # measured: its optional facts are none, not zero.
+    read = self.mosaic_gpu.kernel_record(
+        _bytes(8, b"\x7fELF") + _bytes(9, b"kernel"))
+    self.assertEqual(
+        {name: read[name] for name in (
+            "spilled_bytes", "smem_scratch_bytes", "tmem_scratch_cols",
+            "tmem_collective_scratch_cols")},
+        dict.fromkeys((
+            "spilled_bytes", "smem_scratch_bytes", "tmem_scratch_cols",
+            "tmem_collective_scratch_cols"))
+    )
 
   def test_bytes_that_are_no_kernel_record_read_as_none(self):
     # An unknown field, no binary, or bytes that do not parse.

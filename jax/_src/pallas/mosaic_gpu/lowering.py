@@ -1187,6 +1187,12 @@ def lower_jaxpr_to_module(
   module.operation.attributes[mgpu_core.RESOURCES_ATTR] = ir.StringAttr.get(
       str(rs)
   )
+  # Its scratch as data, which the compiled kernel's record keeps
+  # (`MosaicGpuKernelProto`'s fields of the same names).
+  for name in mgpu_core.SCRATCH_ATTRS:
+    module.operation.attributes[f"mosaic_gpu.{name}"] = ir.IntegerAttr.get(
+        ir.IntegerType.get_signless(64), getattr(rs, name)
+    )
 
   return LoweringResult(
       module,

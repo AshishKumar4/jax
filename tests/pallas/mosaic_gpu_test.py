@@ -54,6 +54,8 @@ from jax._src.pallas.mosaic_gpu import pipeline as mgpu_pipeline
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 import jax.experimental.mosaic.gpu as mgpu
+from jax.experimental.mosaic.gpu import core as mgpu_core
+from jax.extend import custom_call_targets
 from jax.experimental.pallas import mosaic_gpu as _plgpu
 import jax.numpy as jnp
 import numpy as np
@@ -98,6 +100,28 @@ def _sum_same_dtype(x):
   # TODO(slebedev): Remove this once ``FragmentedArray`` supports
   # ``reduce_sum`` for non-32-bit types.
   return jnp.sum(x, dtype=x.dtype)
+
+
+def _kernel_modules(lowered) -> list[ir.Module]:
+  """Each Mosaic GPU kernel `lowered` calls, its module as its custom call
+  holds it, read back into its operations' own dialects."""
+  found = []
+
+  def walk(operation):
+    for region in operation.regions:
+      for block in region.blocks:
+        for inner in block.operations:
+          op = inner.operation
+          if (op.name == "stablehlo.custom_call"
+              and ir.StringAttr(op.attributes["call_target_name"]).value
+              == custom_call_targets.MOSAIC_GPU):
+            config = ir.DictAttr(op.attributes["mhlo.backend_config"])
+            found.append(
+                mgpu.deserialized(ir.StringAttr(config["module"]).value_bytes))
+          walk(op)
+
+  walk(lowered.compiler_ir("stablehlo").operation)
+  return found
 
 
 def _get_linearized_cuda_grid_index():
@@ -7637,6 +7661,17 @@ class PallasCallWGTest(
     (named,) = re.findall(r"^(\S+) [0-9a-f]{64} Resources\(", rs(), re.M)
     self.assertIn("kernel", named)
     self.assertNotIn("mosaic_gpu.resources", ir_text)
+    # Its scratch as data on the module the custom call carries, which the
+    # compiled kernel's record keeps.
+    (module,) = _kernel_modules(jax.jit(kernel).lower(x))
+    self.assertEqual(
+        {name: ir.IntegerAttr(module.operation.attributes[f"mosaic_gpu.{name}"]
+                              ).value
+         for name in mgpu_core.SCRATCH_ATTRS},
+        {"smem_scratch_bytes": expected_smem_bytes,
+         "tmem_scratch_cols": expected_tmem_cols,
+         "tmem_collective_scratch_cols": 0},
+    )
 
   def test_identical_kernels_share_a_kernel_hash(self):
     x = jnp.ones((64, 64), dtype=jnp.float32)

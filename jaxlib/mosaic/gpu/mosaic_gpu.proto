@@ -36,6 +36,14 @@ message MosaicGpuKernelProto {
   // they were not measured: a kernel compiled before this field, or one whose
   // binary's launch scope was not established.
   optional int64 spilled_bytes = 100;
+  // The scratch a Pallas kernel's lowering estimated it allocates (its
+  // `Resources`, as the lowering aligned them): the bytes of shared memory,
+  // the tensor memory columns, and the collective tensor memory columns.
+  // Absent for a kernel no Pallas lowering estimated (one Mosaic GPU's own
+  // Python lowered), or one compiled before these fields.
+  optional int64 smem_scratch_bytes = 103;
+  optional int64 tmem_scratch_cols = 104;
+  optional int64 tmem_collective_scratch_cols = 105;
 
   reserved 6;
   reserved "init_func_name";

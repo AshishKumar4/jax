@@ -516,6 +516,10 @@ struct CompiledKernel {
   std::vector<mosaic::gpu::PtxasNote> assembler_notes;
   // The bytes ptxas states its launch spilled, where they were measured.
   std::optional<int64_t> spilled_bytes;
+  // The scratch a Pallas lowering estimated (`kScratchAttrs`), where one did.
+  std::optional<int64_t> smem_scratch_bytes;
+  std::optional<int64_t> tmem_scratch_cols;
+  std::optional<int64_t> tmem_collective_scratch_cols;
   // The following fields are used for de/serialization of CompiledKernel.
   std::string object_file;
   std::string host_func_name;
@@ -949,6 +953,17 @@ absl::StatusOr<std::unique_ptr<CompiledKernel>> Compile(
           mosaic::gpu::kSpilledBytesAttr)) {
     kernel->spilled_bytes = spilled.getInt();
   }
+  // Set by Pallas' lowering from its resource estimate
+  // (`SCRATCH_ATTRS` in jax/experimental/mosaic/gpu/core.py).
+  for (auto [name, field] :
+       {std::pair{"mosaic_gpu.smem_scratch_bytes", &kernel->smem_scratch_bytes},
+        std::pair{"mosaic_gpu.tmem_scratch_cols", &kernel->tmem_scratch_cols},
+        std::pair{"mosaic_gpu.tmem_collective_scratch_cols",
+                  &kernel->tmem_collective_scratch_cols}}) {
+    if (auto stated = (*module)->getAttrOfType<mlir::IntegerAttr>(name)) {
+      *field = stated.getInt();
+    }
+  }
   return kernel;
 }
 
@@ -1117,6 +1132,16 @@ absl::StatusOr<std::string> CustomCallResources::Serialize(
   if (kernel->spilled_bytes.has_value()) {
     kernel_proto.set_spilled_bytes(*kernel->spilled_bytes);
   }
+  if (kernel->smem_scratch_bytes.has_value()) {
+    kernel_proto.set_smem_scratch_bytes(*kernel->smem_scratch_bytes);
+  }
+  if (kernel->tmem_scratch_cols.has_value()) {
+    kernel_proto.set_tmem_scratch_cols(*kernel->tmem_scratch_cols);
+  }
+  if (kernel->tmem_collective_scratch_cols.has_value()) {
+    kernel_proto.set_tmem_collective_scratch_cols(
+        *kernel->tmem_collective_scratch_cols);
+  }
   return kernel_proto.SerializeAsString();
 }
 
@@ -1185,6 +1210,16 @@ CustomCallResources::Deserialize(absl::string_view data) {
             }
             if (kernel_proto.has_spilled_bytes()) {
               kernel->spilled_bytes = kernel_proto.spilled_bytes();
+            }
+            if (kernel_proto.has_smem_scratch_bytes()) {
+              kernel->smem_scratch_bytes = kernel_proto.smem_scratch_bytes();
+            }
+            if (kernel_proto.has_tmem_scratch_cols()) {
+              kernel->tmem_scratch_cols = kernel_proto.tmem_scratch_cols();
+            }
+            if (kernel_proto.has_tmem_collective_scratch_cols()) {
+              kernel->tmem_collective_scratch_cols =
+                  kernel_proto.tmem_collective_scratch_cols();
             }
             return kernel;
           }));

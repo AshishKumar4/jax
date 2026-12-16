@@ -253,6 +253,14 @@ def _memory_spaces_attr_value(indices: Sequence[int]) -> str:
 
 
 RESOURCES_ATTR = "mosaic_gpu.resources"
+SCRATCH_ATTRS = (
+    "smem_scratch_bytes", "tmem_scratch_cols", "tmem_collective_scratch_cols"
+)
+"""The scratch a Pallas lowering's estimate states, each kept on the module as
+an integer `mosaic_gpu.<name>`, which the compiled kernel's record keeps
+(`MosaicGpuKernelProto`'s fields of the same names). Unlike the estimate's text
+(`RESOURCES_ATTR`) they stay in the module its hash names: a record the kernel
+cache holds is the module's."""
 """A module attribute holding its kernel's resource estimate (Pallas sets it),
 dumped with the kernel's name and hash once the module is lowered to its custom
 call, where MOSAIC_GPU_DUMP_RESOURCES asks for it."""
