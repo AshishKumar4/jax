@@ -32,3 +32,20 @@ def kernel_record(serialized: bytes) -> dict[str, Any] | None:
   from jax._src.lib import mosaic_gpu
 
   return mosaic_gpu._mosaic_gpu_ext.kernel_record(serialized)
+
+
+def assembly_report(
+    ptx: str, compute_capability: str, ptxas: str
+) -> tuple[bytes, int | None, int | None, list[tuple[str, str]]]:
+  """What the ptxas at `ptxas` makes of the PTX `ptx` for `compute_capability`
+  ("9.0a"), assembled as Mosaic GPU assembles a kernel's, the PTX as given: its
+  binary, the registers a thread of its one kernel entry runs at, the bytes it
+  spilled as a kernel's record states them (`kernel_record`'s spilled_bytes),
+  each None where it is not known (the PTX defines another number of entries,
+  or lets ptxas spill to shared memory), and its notes of a loss of
+  performance as (code, message) pairs, in ptxas's order."""
+  from jax._src.lib import mosaic_gpu
+
+  return mosaic_gpu._mosaic_gpu_ext.assembly_report(
+      ptx, compute_capability, ptxas
+  )

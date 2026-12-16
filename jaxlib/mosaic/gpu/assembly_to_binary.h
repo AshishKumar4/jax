@@ -16,30 +16,15 @@ limitations under the License.
 #ifndef JAXLIB_MOSAIC_GPU_ASSEMBLY_TO_BINARY_H_
 #define JAXLIB_MOSAIC_GPU_ASSEMBLY_TO_BINARY_H_
 
-#include <string>
-#include <vector>
-
-#include "absl/strings/string_view.h"
+#include "jaxlib/mosaic/gpu/assembly_report.h"  // IWYU pragma: export
 #include "xla/stream_executor/cuda/compilation_provider.h"
 
 namespace mosaic {
 namespace gpu {
 
-// A note ptxas made of a loss of performance in a kernel's assembly: its code
-// (`C7515`) and its message, as ptxas states them.
-struct PtxasNote {
-  std::string code;
-  std::string message;
-};
-
 // The module attribute an assembled module's notes are kept in: an array of
 // dictionaries, each its `code` and `message`.
 inline constexpr char kAssemblerNotesAttr[] = "mosaic_gpu.assembler_notes";
-
-// Each note of a loss of performance ptxas's report `log` of a module's
-// assembly states, in order (`ptxas warning : (C7515) Potential Performance
-// Loss: <message>`).
-std::vector<PtxasNote> PtxasNotes(absl::string_view log);
 
 // The module attribute keeping the bytes ptxas spilled assembling the module's
 // one binary, an integer: its functions' spill stores and loads together (a

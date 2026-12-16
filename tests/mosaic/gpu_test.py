@@ -482,6 +482,39 @@ class TestUtilTest(TestCase):
     y = mgpu.as_gpu_kernel(kernel, (1, 1, 1), (128, 1, 1), x, x, ())(x)
     np.testing.assert_array_equal(y, x)
 
+  def test_an_assembly_report_states_what_ptxas_made_of_a_kernel(self):
+    # The ptxas a kernel's PTX is assembled with, as the provider names it.
+    ptxas = re.search(
+        r"ptxas: ([^,)]+)", mosaic_gpu_lib._mosaic_gpu_ext._get_assembler()
+    ).group(1)
+    header = ".version 8.0\n.target sm_80\n.address_size 64\n"
+
+    def entry(name):
+      return (f".visible .entry {name}(.param .u64 dst)\n{{\n"
+              "  .reg .b64 %rd<2>;\n  .reg .b32 %r<2>;\n"
+              "  ld.param.u64 %rd1, [dst];\n  cvta.to.global.u64 %rd1, %rd1;\n"
+              "  mov.u32 %r1, 7;\n  st.global.u32 [%rd1], %r1;\n  ret;\n}\n")
+
+    from jax.extend import mosaic_gpu as jex_mosaic_gpu
+    cubin, registers, spilled, notes = jex_mosaic_gpu.assembly_report(
+        header + entry("store"), "8.0", ptxas
+    )
+    self.assertEqual(cubin[:4], b"\x7fELF")
+    self.assertGreater(registers, 0)
+    self.assertEqual((spilled, notes), (0, []))
+    # Two entries, however the PTX lays them out (one line holding both, a
+    # name on the line after its `.entry`): neither the registers nor the
+    # spills are one kernel's.
+    for two in (
+        entry("store") + entry("other"),
+        (entry("store") + entry("other")).replace("\n", " "),
+        entry("store") + entry("other").replace(".entry other", ".entry\nother"),
+    ):
+      _, registers, spilled, _ = jex_mosaic_gpu.assembly_report(
+          header + two, "8.0", ptxas
+      )
+      self.assertEqual((registers, spilled), (None, None), two)
+
   def test_copy_basic(self):
     def kernel(ctx, src, dst, _):
       copy(src, dst)

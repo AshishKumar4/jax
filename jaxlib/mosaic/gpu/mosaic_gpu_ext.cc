@@ -31,8 +31,11 @@ limitations under the License.
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
 #include "jaxlib/absl_status_casters.h"
 #include "jaxlib/gpu/vendor.h"
+#include "jaxlib/mosaic/gpu/assembly_report.h"
 #include "jaxlib/mosaic/gpu/mosaic_gpu.pb.h"
 #include "jaxlib/mosaic/gpu/target.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/cuda/subprocess_compilation_provider.h"
 
 namespace jax::cuda {
 namespace {
@@ -446,6 +449,37 @@ NB_MODULE(_mosaic_gpu_ext, m) {
           return fields;
         },
         nb::arg("serialized"));
+  // What the ptxas at `ptxas` makes of the PTX `ptx` for `compute_capability`
+  // ("9.0a"), assembled as Mosaic GPU assembles a kernel's
+  // (`mosaic::gpu::AssembleReported`): its binary, the registers a thread of
+  // its one kernel entry runs at, the bytes it spilled (each None where it is
+  // not known), and its notes of a loss of performance as (code, message).
+  m.def(
+      "assembly_report",
+      [](std::string ptx, std::string compute_capability, std::string ptxas) {
+        stream_executor::cuda::SubprocessCompilationProvider provider(
+            std::move(ptxas), /*path_to_nvlink=*/"");
+        stream_executor::CudaComputeCapability cc = jax::ValueOrThrow(
+            stream_executor::CudaComputeCapability::FromString(
+                compute_capability));
+        mosaic::gpu::AssemblyReport report = jax::ValueOrThrow(
+            mosaic::gpu::AssembleReported(provider, cc, ptx));
+        nb::list notes;
+        for (const mosaic::gpu::PtxasNote& note : report.notes) {
+          notes.append(nb::make_tuple(note.code, note.message));
+        }
+        return nb::make_tuple(
+            nb::bytes(reinterpret_cast<const char*>(report.cubin.data()),
+                      report.cubin.size()),
+            report.registers.has_value()
+                ? nb::object(nb::int_(*report.registers))
+                : nb::none(),
+            report.spilled_bytes.has_value()
+                ? nb::object(nb::int_(*report.spilled_bytes))
+                : nb::none(),
+            notes);
+      },
+      nb::arg("ptx"), nb::arg("compute_capability"), nb::arg("ptxas"));
   m.def("_sync_all_devices", []() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess) {

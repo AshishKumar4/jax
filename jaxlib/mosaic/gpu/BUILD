@@ -176,6 +176,23 @@ cc_library(
 )
 
 cc_library(
+    name = "assembly_report",
+    srcs = ["assembly_report.cc"],
+    hdrs = ["assembly_report.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@xla//xla/stream_executor/cuda:compilation_options",
+        "@xla//xla/stream_executor/cuda:compilation_provider",
+        "@xla//xla/stream_executor/cuda:cuda_compute_capability",
+        "@xla//xla/stream_executor/cuda:cuda_elf_utils",
+        "@xla//xla/stream_executor:kernel_stats",
+    ],
+)
+
+cc_library(
     name = "passes",
     srcs = [
         "assembly_to_binary.cc",
@@ -190,6 +207,7 @@ cc_library(
         "passes.h",
     ],
     deps = [
+        ":assembly_report",
         ":dump",
         "//jaxlib/mosaic/dialect/gpu:mosaic_gpu",
         "@com_google_absl//absl/base",
@@ -544,11 +562,14 @@ nanobind_extension(
         "//jaxlib:absl_status_casters",
         "//jaxlib:kernel_nanobind_helpers",
         "//jaxlib/cuda:cuda_vendor",
+        "//jaxlib/mosaic/gpu:assembly_report",
         "//jaxlib/mosaic/gpu:target",
         "//jaxlib/mosaic/gpu:mosaic_gpu_cc_proto",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/strings",
         "@nanobind",
+        "@xla//xla/stream_executor/cuda:cuda_compute_capability",
+        "@xla//xla/stream_executor/cuda:subprocess_compilation_provider",
         "@xla//xla/tsl/cuda:cudart",
         "@xla//xla/tsl/cuda:cupti",
     ],

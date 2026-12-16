@@ -13,5 +13,6 @@
 # limitations under the License.
 
 from jax._src.mosaic_gpu_records import (
+    assembly_report as assembly_report,
     kernel_record as kernel_record,
 )

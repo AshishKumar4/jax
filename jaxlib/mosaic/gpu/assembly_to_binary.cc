@@ -22,7 +22,6 @@ limitations under the License.
 
 #include <cassert>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,12 +31,9 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
@@ -66,13 +62,6 @@ namespace {
 
 namespace se = ::stream_executor;
 
-// What precedes a performance-loss note's message, after its code.
-constexpr absl::string_view kLoss = ") Potential Performance Loss: ";
-
-// The PTX pragma letting ptxas spill registers to shared memory (CUDA 13),
-// spills `--warn-on-spills` does not report.
-constexpr llvm::StringLiteral kSharedMemorySpilling = "\"enable_smem_spilling\"";
-
 absl::StatusOr<std::string> SetPtxIsaVersionToHighestSupported(
     const se::cuda::CompilationProvider& compilation_provider,
     llvm::StringRef ptx_str) {
@@ -96,35 +85,16 @@ absl::StatusOr<std::string> SetPtxIsaVersionToHighestSupported(
       ptx_str.substr(end_pos).str());
 }
 
-// The bytes ptxas spilled assembling `object`, known where its assembly
-// defines one kernel entry (`kKernelEntriesProperty`), every function of it
-// then that entry or one it calls: its functions' spill stores and loads
-// (`stats`, read from the spill warnings Mosaic GPU's compilation providers ask
-// ptxas for, so a function it holds none of spilled nothing). Unknown where
-// `ptx` lets ptxas spill to shared memory, which no warning reports.
+// The bytes ptxas spilled assembling `object` (`SpilledBytes`), whose
+// assembly defines the kernel entries its `kKernelEntriesProperty` counts.
 std::optional<int64_t> EntrySpilledBytes(mlir::gpu::ObjectAttr object,
                                          llvm::StringRef ptx,
                                          const ModuleStats& stats) {
-  llvm::SmallVector<llvm::StringRef> lines;
-  ptx.split(lines, '\n');
-  for (llvm::StringRef line : lines) {
-    llvm::StringRef code = line.split("//").first;
-    if (code.contains(".pragma") && code.contains(kSharedMemorySpilling)) {
-      return std::nullopt;
-    }
-  }
   mlir::IntegerAttr entries;
   if (mlir::DictionaryAttr properties = object.getProperties()) {
     entries = properties.getAs<mlir::IntegerAttr>(kKernelEntriesProperty);
   }
-  if (!entries || entries.getInt() != 1) {
-    return std::nullopt;
-  }
-  int64_t spilled = 0;
-  for (const auto& [function, kernel] : stats) {
-    spilled += kernel.store_bytes_spilled + kernel.load_bytes_spilled;
-  }
-  return spilled;
+  return SpilledBytes(ptx, entries ? entries.getInt() : 0, stats);
 }
 
 // The compute capability an object's PTX is compiled for: its NVVM target's
@@ -171,16 +141,8 @@ class AssemblyToBinaryPass
     mlir::MLIRContext* ctx = module.getContext();
     DumpOptions dump_opts = GetOrSetDumpOptionsForModule(module);
 
-    se::cuda::CompilationOptions compilation_options;
     // ptxas's report, whose notes of a loss of performance the module keeps.
-    compilation_options.dump_compilation_log = true;
-    compilation_options.generate_line_info = true;
-    if (const char* extra_flags =
-            std::getenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS");
-        extra_flags != nullptr) {
-      compilation_options.additional_ptxas_flags =
-          absl::StrSplit(extra_flags, ' ', absl::SkipEmpty());
-    }
+    se::cuda::CompilationOptions compilation_options = AssemblyOptions();
     std::vector<mlir::Attribute> notes;
     // The bytes the module's binaries spilled, each where it is known
     // (`EntrySpilledBytes`); the attribute states them for one binary alone.
@@ -284,21 +246,6 @@ class AssemblyToBinaryPass
 };
 
 }  // namespace
-
-std::vector<PtxasNote> PtxasNotes(absl::string_view log) {
-  std::vector<PtxasNote> notes;
-  for (absl::string_view line : absl::StrSplit(log, '\n')) {
-    size_t loss = line.find(kLoss);
-    size_t open = line.rfind("(C", loss);
-    if (loss == absl::string_view::npos || open == absl::string_view::npos) {
-      continue;
-    }
-    notes.push_back({std::string(line.substr(open + 1, loss - open - 1)),
-                     std::string(absl::StripTrailingAsciiWhitespace(
-                         line.substr(loss + kLoss.size())))});
-  }
-  return notes;
-}
 
 void registerAssemblyToBinaryPass(
     const se::cuda::CompilationProvider* compilation_provider) {
