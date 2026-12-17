@@ -1813,7 +1813,8 @@ def _shard_map_partial_eval(trace: pe.JaxprTrace, shard_map_p,
     out_knowns, _, out_consts = pe.partition_pvals(out_pvals)
     res_avals = [typeof(r) for r in res]
     _, out_known_specs = pe.partition_list(out_knowns, out_specs)
-    res_specs = [a.nospec(mesh, check_vma, all_names) for a in res_avals]
+    res_specs = [_residual_spec(a, mesh, check_vma, all_names)
+                 for a in res_avals]
     new_out_specs = (*out_known_specs, *res_specs)
     none_ft = out_pvals.map(lambda _: None)
     ans_ft = ft.flatten((out_consts, res))
@@ -1842,7 +1843,7 @@ def _shard_map_partial_eval(trace: pe.JaxprTrace, shard_map_p,
       res_specs.append(new_out_specs[f2])
     else:
       raval = next(res_avals_iter)
-      res_specs.append(raval.nospec(mesh, check_vma, all_names))
+      res_specs.append(_residual_spec(raval, mesh, check_vma, all_names))
   env_specs = [_repspec(typeof(e)) for e in env]
   unk_in_specs = (*res_specs, *env_specs, *unk_in_specs)
   const_tracers = map(trace.new_instantiated_const, res)
@@ -1894,7 +1895,7 @@ def _shard_map_linearize(trace, shard_map_p, f: Callable,
       sres_fwd.append(idx)
     _, res_avals = lin_data[0].unpack()
     ures_avals, sres_avals = res_avals.unpack()
-    nospec = lambda a: a.nospec(mesh, check_vma, all_names)
+    nospec = lambda a: _residual_spec(a, mesh, check_vma, all_names)
     new_out_specs = (*out_specs, *ures_avals.map(nospec),
                      *(nospec(a) for a, k in zip(sres_avals, keep) if k))
     promote = lambda x: lax.broadcast(x, (1,)) if getattr(x, 'shape', None) == () else x
@@ -1926,12 +1927,13 @@ def _shard_map_linearize(trace, shard_map_p, f: Callable,
     lin_jaxpr = _promote_scalar_residuals_jaxpr(lin_jaxpr, args_to_promote)
   ures_avals_iter = iter(ures_avals_nonfwd)
   ures_specs = [in_specs[f1] if f1 is not None else out_specs[f2] if f2 is not None
-               else next(ures_avals_iter).nospec(mesh, check_vma, all_names)
+               else _residual_spec(next(ures_avals_iter), mesh, check_vma,
+                                   all_names)
                for f1, f2 in zip(in_fwd, out_fwd)]
   assert next(ures_avals_iter, sentinel := object()) is sentinel
   env_specs = [_repspec(typeof(e)) for e in env]
   sres_specs = [out_specs[w] if w < len(primals_out)
-                else a.nospec(mesh, check_vma, all_names)
+                else _residual_spec(a, mesh, check_vma, all_names)
                 for a, w in zip(sres_avals, sres_fwd)]
   new_in_specs = (*ures_specs, *env_specs,
                   *(s.to_tangent_spec() for s, nz in zip(in_specs, nzs_in) if nz),
@@ -1985,7 +1987,8 @@ def _shard_map_remat(trace, shard_map_p, f, tracers, mesh, in_specs, check_vma,
     res_avals, _, _, in_fwd, out_fwd = rem_data
     res_avals = [r for r, f1, f2 in zip(res_avals, in_fwd, out_fwd)
                  if f1 is None and f2 is None]
-    res_specs = [a.nospec(mesh, check_vma, all_names) for a in res_avals]
+    res_specs = [_residual_spec(a, mesh, check_vma, all_names)
+                 for a in res_avals]
     new_out_specs = (*res_specs, *out_specs)
     res = [lax.broadcast(x, (1,)) if not getattr(x, 'shape', ()) else x
            for x in res]
@@ -2012,7 +2015,8 @@ def _shard_map_remat(trace, shard_map_p, f, tracers, mesh, in_specs, check_vma,
                 if f1 is None and f2 is None]
   res_avals_iter = iter(res_avals2)
   res_specs = [in_specs[f1] if f1 is not None else out_specs[f2] if f2 is not None
-               else next(res_avals_iter).nospec(mesh, check_vma, all_names)
+               else _residual_spec(next(res_avals_iter), mesh, check_vma,
+                                   all_names)
                for f1, f2 in zip(in_fwd, out_fwd)]
   assert next(res_avals_iter, None) is None
   env_specs = [_repspec(typeof(e)) for e in env]
@@ -2167,11 +2171,11 @@ def _partial_eval_jaxpr_custom_rule(
   _, out_binders_staged = partition_list(inst_out, eqn.outvars)
   nv = core.gensym()
   all_names = _all_newly_manual_mesh_names(mesh, manual_axes)
-  lns = lambda a: a.nospec(mesh, check_vma, all_names)
+  lns = lambda a: _residual_spec(a, mesh, check_vma, all_names)
   residuals, staged_in_res_specs = unzip2(
       [(nv(unshard_aval(mesh, check_vma, (rn := lns(var.aval)), var.aval)), rn)
        for var, w in zip(jaxpr_staged.invars[:num_res], which) if w])
-  out_res_specs_known = [var.aval.nospec(mesh, check_vma, all_names)  # pyrefly: ignore[missing-attribute]
+  out_res_specs_known = [_residual_spec(var.aval, mesh, check_vma, all_names)  # pyrefly: ignore[missing-attribute]
                          for var, w in zip(res_vars, which) if w]
   params_known, params_staged = _pe_custom_params(
       unks_in, inst_in, map(op.not_, unks_out), inst_out, in_fwd, out_fwd,
@@ -2256,6 +2260,24 @@ def _all_mesh_names_except_spmd(
   spmd_names = axis_env.spmd_axis_names
   return tuple(name for name in mesh.axis_names
                if name not in spmd_names and name in manual_axes)
+
+def _residual_spec(aval, mesh, check_vma, all_names) -> P:
+  # A residual's spec over the newly manual axes, its Explicit axes first. Its
+  # type holds its Explicit axes alone and reads a dimension split over them and
+  # Auto axes Explicit-major, so a spec in the mesh's order (an Auto axis ahead
+  # of an Explicit one) put its layout apart from its type: a collective-permute
+  # between a shard_map's forward and its transpose. A per-shard output a caller
+  # reads (a backward log) keeps the mesh's order (`nospec`).
+  spec = aval.nospec(mesh, check_vma, all_names)
+  if not spec.partitions or spec.partitions[0] is None:
+    return spec
+  first = spec.partitions[0]
+  names = first if isinstance(first, tuple) else (first,)
+  explicit = set(mesh.explicit_axes)
+  ordered = (*(n for n in names if n in explicit),
+             *(n for n in names if n not in explicit))
+  return spec.update(partitions=(ordered, *spec.partitions[1:]))
+
 
 def _all_newly_manual_mesh_names(
     mesh: BaseMesh, manual_axes: frozenset[AxisName]) -> tuple[AxisName, ...]:
