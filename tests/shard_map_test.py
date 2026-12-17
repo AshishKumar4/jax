@@ -3487,6 +3487,59 @@ class ShardMapTest(jtu.JaxTestCase):
     )
     self.assertAllClose(v * v, f(v), check_dtypes=False)
 
+  @parameterized.parameters(False, True)
+  def test_residuals_over_mixed_axes_keep_their_type_layout(self, check_vma):
+    # A residual varying over every newly manual axis is split over them, its
+    # Explicit axis first, as its type reads it: no collective-permute between
+    # the forward and the transpose, under either check.
+    mesh = jtu.create_mesh((2, 2), ('i', 'j'),
+                           axis_types=(AxisType.Auto, AxisType.Explicit))
+
+    def f(x):
+      g = shard_map(lambda x: jnp.sin(x) * x, mesh=mesh, in_specs=P('i', 'j'),
+                    out_specs=P('i', 'j'), check_vma=check_vma)
+      return jnp.sum(jnp.square(g(x)))
+
+    with jax.set_mesh(mesh):
+      x = jax.device_put(np.arange(128., dtype=np.float32).reshape(8, 16) / 128,
+                         NamedSharding(mesh, P('i', 'j')))
+      compiled = jax.jit(jax.grad(f)).lower(x).compile()
+      grad = compiled(x)
+    self.assertNotIn('collective-permute', compiled.as_text())
+    expected = 2 * (jnp.sin(x) * x) * (jnp.cos(x) * x + jnp.sin(x))
+    self.assertAllClose(grad, expected, check_dtypes=False)
+
+  def test_a_reduced_residual_keeps_its_reductions_in_type_order(self):
+    # A checked map's residual reduced over one axis (an all_gather to reduced)
+    # and varying over the other keeps its reductions at the residual seam,
+    # with no collective-permute between forward and transpose; its gradient
+    # is the one-device program's.
+    mesh = jtu.create_mesh((2, 2), ('i', 'j'),
+                           axis_types=(AxisType.Auto, AxisType.Explicit))
+    np_x = np.arange(128., dtype=np.float32).reshape(8, 16) / 128
+    np_v = np.arange(64., dtype=np.float32).reshape(4, 16) / 64
+
+    @partial(shard_map, mesh=mesh, in_specs=P('i', 'j'),
+             out_specs=P('i', None, reduced={'j'}), check_vma=True)
+    def gathered(a):
+      y = lax.all_gather(a, 'j', axis=1, tiled=True, to='reduced')
+      return jnp.sin(y) * y
+
+    def f(x, v):
+      return jnp.sin(jnp.einsum('bd,cd->bc', gathered(x), v).sum())
+
+    with jax.set_mesh(mesh):
+      x = jax.device_put(np_x, NamedSharding(mesh, P('i', 'j')))
+      v = jax.device_put(np_v, NamedSharding(mesh, P('j', None)))
+      compiled = jax.jit(jax.grad(f, argnums=(0, 1))).lower(x, v).compile()
+      grads = compiled(x, v)
+    self.assertNotIn('collective-permute', compiled.as_text())
+    expected = jax.grad(
+        lambda x, v: jnp.sin(jnp.einsum('bd,cd->bc', jnp.sin(x) * x, v).sum()),
+        argnums=(0, 1))(np_x, np_v)
+    for got, want in zip(grads, expected):
+      self.assertArraysAllClose(got, want, rtol=2e-4)
+
   def test_partial_auto_explicit_no_set_mesh(self):
     mesh = jtu.create_mesh((2, 2), ('i', 'j'),
                            axis_types=(AxisType.Explicit,) * 2)
