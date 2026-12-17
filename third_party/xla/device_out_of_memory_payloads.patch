@@ -1,0 +1,279 @@
+diff --git a/xla/backends/core/autotuner/config_selector_test.cc b/xla/backends/core/autotuner/config_selector_test.cc
+index 469327f0..7887e3ea 100644
+--- a/xla/backends/core/autotuner/config_selector_test.cc
++++ b/xla/backends/core/autotuner/config_selector_test.cc
+@@ -114,6 +114,13 @@ TEST(ConfigSelectorTest, AllFailedConfigsAreStatedOnTheStatus) {
+       &backend, "test_config_2", absl::Seconds(2), /*scratch_bytes=*/0,
+       ConfigRunner::Failure{ConfigRunner::FailureKind::kWrongResults,
+                             "mismatch"}));
++  profiles.push_back(CreateProfile(
++      &backend, "test_config_3", absl::Seconds(3), /*scratch_bytes=*/0,
++      ConfigRunner::Failure{
++          ConfigRunner::FailureKind::kExecutionFailed, "host out of memory",
++          stream_executor::MemoryAllocationFailureError(
++              /*device_ordinal=*/0, /*requested_bytes=*/1 << 20,
++              /*host=*/true, "pinned host", "host out of memory")}));
+ 
+   absl::StatusOr<ConfigRunner::ConfigProfile> best =
+       PickBestConfig(profiles, /*scratch_bytes_window_size_us=*/0);
+@@ -122,7 +129,7 @@ TEST(ConfigSelectorTest, AllFailedConfigsAreStatedOnTheStatus) {
+       stream_executor::GetPayload<stream_executor::AutotuneExhausted>(
+           best.status(), stream_executor::kAutotuneExhaustedPayloadKey);
+   ASSERT_TRUE(exhausted.has_value());
+-  ASSERT_EQ(exhausted->candidates_size(), 2);
++  ASSERT_EQ(exhausted->candidates_size(), 3);
+   EXPECT_EQ(exhausted->candidates(0).outcome(),
+             stream_executor::AutotuneExhausted::EXECUTION_FAILED);
+   EXPECT_EQ(exhausted->candidates(0).status_code(),
+@@ -131,6 +138,8 @@ TEST(ConfigSelectorTest, AllFailedConfigsAreStatedOnTheStatus) {
+   EXPECT_EQ(exhausted->candidates(1).outcome(),
+             stream_executor::AutotuneExhausted::WRONG_RESULTS);
+   EXPECT_FALSE(exhausted->candidates(1).out_of_memory());
++  // The host's memory is not the device's.
++  EXPECT_FALSE(exhausted->candidates(2).out_of_memory());
+ }
+ 
+ TEST(ConfigSelectorTest, OptimizesScratchBytesWithinWindow) {
+diff --git a/xla/stream_executor/BUILD b/xla/stream_executor/BUILD
+index 3c53fd56..c53017f1 100644
+--- a/xla/stream_executor/BUILD
++++ b/xla/stream_executor/BUILD
+@@ -63,6 +63,7 @@ xla_cc_test(
+         ":error_payloads",
+         ":error_payloads_proto_cc",
+         "@com_google_absl//absl/status",
++        "@com_google_absl//absl/strings:cord",
+         "@com_google_googletest//:gtest_main",
+     ],
+ )
+@@ -407,6 +408,7 @@ cc_library(
+     srcs = ["device_address_vmm_allocator.cc"],
+     hdrs = ["device_address_vmm_allocator.h"],
+     deps = [
++        ":error_payloads",
+         ":device_address",
+         ":device_address_allocator",
+         ":memory_allocation",
+@@ -440,6 +442,8 @@ xla_cc_test(
+         ":device_address",
+         ":device_address_allocator",
+         ":device_address_vmm_allocator",
++        ":error_payloads",
++        ":error_payloads_proto_cc",
+         ":memory_allocation",
+         ":memory_reservation",
+         ":memory_space",
+diff --git a/xla/stream_executor/cuda/BUILD b/xla/stream_executor/cuda/BUILD
+index 7acd1e81..4f1ff183 100644
+--- a/xla/stream_executor/cuda/BUILD
++++ b/xla/stream_executor/cuda/BUILD
+@@ -328,6 +328,22 @@ xla_test(
+     ],
+ )
+ 
++xla_test(
++    name = "cuda_status_test",
++    srcs = ["cuda_status_test.cc"],
++    backends = NVIDIA_GPU_DEFAULT_BACKENDS,
++    tags = [
++        "cuda-only",
++    ],
++    deps = [
++        ":cuda_status",
++        "//xla/stream_executor:error_payloads",
++        "@com_google_absl//absl/status",
++        "@com_google_googletest//:gtest_main",
++        "@local_config_cuda//cuda:cuda_headers",
++    ],
++)
++
+ xla_test(
+     name = "cuda_driver_test",
+     srcs = ["cuda_driver_test.cc"],
+@@ -1069,6 +1085,7 @@ cc_library(
+         "gpu",
+     ],
+     deps = [
++        "//xla/stream_executor:error_payloads",
+         ":cuda_device_allocator",
+         ":cuda_memory_reservation",
+         ":cuda_raw_memory_allocation",
+@@ -1297,6 +1314,7 @@ cc_library(
+         "gpu",
+     ],
+     deps = [
++        "//xla/stream_executor:error_payloads",
+         ":cuda_status",
+         ":locality_domain",
+         "//xla:util",
+@@ -1705,6 +1723,7 @@ cc_library(
+         "gpu",
+     ],
+     deps = [
++        "//xla/stream_executor:error_payloads",
+         ":cuda_command_buffer",
+         ":cuda_compute_capability",
+         ":cuda_context",
+@@ -2284,6 +2303,7 @@ cc_library(
+         "gpu",
+     ],
+     deps = [
++        "//xla/stream_executor:error_payloads",
+         ":command_buffer_kernels",
+         ":cuda_command_buffer_telemetry",
+         ":cuda_command_buffer_telemetry_pre_13_4",
+diff --git a/xla/stream_executor/cuda/cuda_status_test.cc b/xla/stream_executor/cuda/cuda_status_test.cc
+new file mode 100644
+index 00000000..7efa6100
+--- /dev/null
++++ b/xla/stream_executor/cuda/cuda_status_test.cc
+@@ -0,0 +1,38 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/stream_executor/cuda/cuda_status.h"
++
++#include <gtest/gtest.h>
++#include "absl/status/status.h"
++#include "third_party/gpus/cuda/include/cuda.h"
++#include "xla/stream_executor/error_payloads.h"
++
++namespace stream_executor::cuda {
++namespace {
++
++// The driver's out of memory, which a pinned host allocation (cuMemHostAlloc)
++// and a module load alike return, states no allocation failure: the converter
++// cannot know whose memory ran out, so the call that does states it
++// (AsMemoryAllocationFailure).
++TEST(CudaStatusTest, OutOfMemoryStatesNoAllocationItCannotKnow) {
++  absl::Status exhausted = ToStatus(CUDA_ERROR_OUT_OF_MEMORY, "cuMemHostAlloc");
++  EXPECT_EQ(exhausted.code(), absl::StatusCode::kResourceExhausted);
++  EXPECT_FALSE(
++      exhausted.GetPayload(kMemoryAllocationFailurePayloadKey).has_value());
++}
++
++}  // namespace
++}  // namespace stream_executor::cuda
+diff --git a/xla/stream_executor/device_address_vmm_allocator_test.cc b/xla/stream_executor/device_address_vmm_allocator_test.cc
+index c31d2175..ec5c2421 100644
+--- a/xla/stream_executor/device_address_vmm_allocator_test.cc
++++ b/xla/stream_executor/device_address_vmm_allocator_test.cc
+@@ -35,6 +35,8 @@ limitations under the License.
+ #include "absl/types/span.h"
+ #include "xla/stream_executor/device_address.h"
+ #include "xla/stream_executor/device_address_allocator.h"
++#include "xla/stream_executor/error_payloads.h"
++#include "xla/stream_executor/error_payloads.pb.h"
+ #include "xla/stream_executor/memory_allocation.h"
+ #include "xla/stream_executor/memory_reservation.h"
+ #include "xla/stream_executor/memory_space.h"
+@@ -408,11 +410,19 @@ TEST_F(DeviceAddressVmmAllocatorTest,
+                 .size(),
+             2 * kGranularity);
+   // The first allocation consumes the full budget based on the physical size,
+-  // even though its requested size was one granularity unit.
+-  EXPECT_THAT(allocator->Allocate(/*device_ordinal=*/0, 2 * kGranularity,
+-                                  /*retry_on_failure=*/false,
+-                                  /*memory_space=*/0),
+-              StatusIs(absl::StatusCode::kResourceExhausted));
++  // even though its requested size was one granularity unit. The refusal is an
++  // allocation failure of the device, which it states beside its message.
++  absl::Status refused = allocator
++                             ->Allocate(/*device_ordinal=*/0, 2 * kGranularity,
++                                        /*retry_on_failure=*/false,
++                                        /*memory_space=*/0)
++                             .status();
++  EXPECT_THAT(refused, StatusIs(absl::StatusCode::kResourceExhausted));
++  std::optional<MemoryAllocationFailure> failure =
++      GetPayload<MemoryAllocationFailure>(refused,
++                                          kMemoryAllocationFailurePayloadKey);
++  ASSERT_TRUE(failure.has_value());
++  EXPECT_FALSE(failure->host());
+   EXPECT_EQ(allocator->allocation_count(), 1);
+ 
+   ASSERT_THAT(allocator->Deallocate(/*device_ordinal=*/0, first.Release()),
+diff --git a/xla/stream_executor/error_payloads_test.cc b/xla/stream_executor/error_payloads_test.cc
+index 4b53b882..2db84c7c 100644
+--- a/xla/stream_executor/error_payloads_test.cc
++++ b/xla/stream_executor/error_payloads_test.cc
+@@ -19,6 +19,7 @@ limitations under the License.
+ 
+ #include <gtest/gtest.h>
+ #include "absl/status/status.h"
++#include "absl/strings/cord.h"
+ #include "xla/stream_executor/error_payloads.pb.h"
+ 
+ namespace stream_executor {
+@@ -46,5 +47,48 @@ TEST(ErrorPayloadsTest, AStatusWithoutThePayloadHoldsNone) {
+                    .has_value());
+ }
+ 
++// A call that knows whose memory it allocates states it on the driver's out of
++// memory: a module load the device's, a pinned host allocation the host's. A
++// status already stating an allocation, or no out of memory, is kept as it is.
++TEST(ErrorPayloadsTest, AnOutOfMemoryStatesWhoseMemoryItsCallAllocates) {
++  absl::Status driver =
++      absl::ResourceExhaustedError("CUDA_ERROR_OUT_OF_MEMORY");
++  driver.SetPayload("other", absl::Cord("kept"));
++  absl::Status module_load = AsMemoryAllocationFailure(
++      driver, /*device_ordinal=*/1, /*requested_bytes=*/0, /*host=*/false,
++      "CUDA module load");
++  std::optional<MemoryAllocationFailure> device =
++      GetPayload<MemoryAllocationFailure>(module_load,
++                                          kMemoryAllocationFailurePayloadKey);
++  ASSERT_TRUE(device.has_value());
++  EXPECT_FALSE(device->host());
++  EXPECT_EQ(device->device_ordinal(), 1);
++  EXPECT_EQ(module_load.message(), driver.message());
++  EXPECT_EQ(module_load.GetPayload("other"), absl::Cord("kept"));
++
++  std::optional<MemoryAllocationFailure> host =
++      GetPayload<MemoryAllocationFailure>(
++          AsMemoryAllocationFailure(driver, /*device_ordinal=*/1,
++                                    /*requested_bytes=*/8, /*host=*/true,
++                                    "CUDA pinned host"),
++          kMemoryAllocationFailurePayloadKey);
++  ASSERT_TRUE(host.has_value());
++  EXPECT_TRUE(host->host());
++
++  // The allocator nearest the refusal said it first.
++  absl::Status stated = MemoryAllocationFailureError(
++      /*device_ordinal=*/0, /*requested_bytes=*/64, /*host=*/true, "pinned",
++      "Out of memory");
++  EXPECT_EQ(AsMemoryAllocationFailure(stated, /*device_ordinal=*/0,
++                                      /*requested_bytes=*/0, /*host=*/false,
++                                      "CUDA module load"),
++            stated);
++  absl::Status internal = absl::InternalError("CUDA_ERROR_INVALID_PTX");
++  EXPECT_EQ(AsMemoryAllocationFailure(internal, /*device_ordinal=*/0,
++                                      /*requested_bytes=*/0, /*host=*/false,
++                                      "CUDA module load"),
++            internal);
++}
++
+ }  // namespace
+ }  // namespace stream_executor
+diff --git a/xla/stream_executor/gpu/BUILD b/xla/stream_executor/gpu/BUILD
+index 7057a63f..096ed736 100644
+--- a/xla/stream_executor/gpu/BUILD
++++ b/xla/stream_executor/gpu/BUILD
+@@ -216,6 +216,7 @@ cc_library(
+         "//xla/stream_executor:stream",
+         "//xla/stream_executor:stream_executor_h",
+         "//xla/tsl/platform:env",
++        "//xla/tsl/platform:errors",
+         "@com_google_absl//absl/base",
+         "@com_google_absl//absl/container:inlined_vector",
+         "@com_google_absl//absl/functional:any_invocable",

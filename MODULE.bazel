@@ -313,6 +313,13 @@ archive_override(
         # it may require (a Mosaic GPU kernel refuses an input 256 bytes misaligned): a sequence's targets,
         # tokens[:, 1:], start 4 bytes in. Delete when upstream's IsAlignedSlice checks offsets.
         "//third_party:xla/dynamic_slice_fusion_aligned_offsets.patch",
+        # An out of memory states whose memory its call allocates (MemoryAllocationFailure): a module load, a graph
+        # instantiation, the CUDA device allocator's and the VMM allocator's physical allocations and its budget the
+        # device's, the VMM's pinned host timeline the host's, beside the allocators structured_error_payloads.patch
+        # tags; the driver's result converter states none, not knowing. An autotuner's candidate is out of memory
+        # only for the device's. So a refusal for device memory is told positively from a kernel's register or
+        # resource refusal, which states none (Dew row 17362). Delete when upstream's refusals carry their facts.
+        "//third_party:xla/device_out_of_memory_payloads.patch",
     ],
 )
 
