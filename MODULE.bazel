@@ -320,6 +320,14 @@ archive_override(
         # only for the device's. So a refusal for device memory is told positively from a kernel's register or
         # resource refusal, which states none (Dew row 17362). Delete when upstream's refusals carry their facts.
         "//third_party:xla/device_out_of_memory_payloads.patch",
+        # A synchronous CPU execution (every program with host callbacks) runs host-blocking thunks
+        # (kCustomCall, kInfeed, kOutfeed) on its calling thread via CallerHostCallbackRunner whenever
+        # ThunkExecutor reaches them from an intra-op Eigen worker thread (SplitReadyQueue or an async
+        # compute thunk's AndThen continuation), while independent non-blocking compute thunks stay on the
+        # parallel Eigen pool. Prevents interpreted Pallas gangs larger than tf_XLAEigen (multi-device
+        # shard_map, large single-device clusters, or nested WarpMesh) from starving tf_XLAEigen in barrier
+        # waits (Dew row 17840). Delete when upstream XLA:CPU stops running host callbacks on XLAEigen.
+        "//third_party:xla/cpu_host_callback_caller_runner.patch",
     ],
 )
 
