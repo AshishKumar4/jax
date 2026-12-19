@@ -13,6 +13,10 @@
 # limitations under the License.
 
 import math
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 from unittest import mock
 
@@ -290,6 +294,260 @@ class InterpretDistributedTest(jtu.JaxTestCase):
       )
       np.testing.assert_array_equal(f(x), x + 1.0)
     self.assertTrue(finished.is_set())
+
+  def _run_bounded(self, script: str, *, devices: int = 1, timeout: int = 60):
+    env = dict(os.environ)
+    env['JAX_PLATFORMS'] = 'cpu'
+    env['JAX_NUM_CPU_DEVICES'] = str(devices)
+    env['PJRT_NPROC'] = '16'
+    flags = env.get('XLA_FLAGS', '')
+    flag = f'--xla_force_host_platform_device_count={devices}'
+    env['XLA_FLAGS'] = f'{flags} {flag}'.strip()
+    try:
+      ran = subprocess.run(
+          [sys.executable, '-c', textwrap.dedent(script)],
+          env=env,
+          capture_output=True,
+          text=True,
+          timeout=timeout,
+      )
+    except subprocess.TimeoutExpired:
+      self.fail(f'Interpreted cluster test deadlocked past {timeout} s')
+    self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+    self.assertIn('done', ran.stdout)
+
+  def test_single_device_large_cluster_with_compute_and_barrier(self):
+    # A single simulated GPU device with cluster=(8,), num_threads=3 runs 24
+    # concurrent blocking warpgroups (>16-thread tf_XLAEigen) with compute
+    # thunks and intra-cluster barriers. Isolated in a bounded child process
+    # with PJRT_NPROC=16 so any deadlock fails cleanly instead of hanging.
+    self._run_bounded("""
+        import jax
+        from jax import lax
+        from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import mosaic_gpu as plgpu
+        import jax.numpy as jnp
+        import numpy as np
+
+        num_blocks, num_threads = 8, 3
+
+        def kernel(x_ref, w_ref, scratch_ref, o_ref, smem, bar, cluster_barrier):
+          cid = lax.axis_index('c')
+          tid = lax.axis_index('t')
+
+          @pl.when(tid == 0)
+          def _():
+            plgpu.copy_gmem_to_smem(x_ref.at[cid, :, :], smem, bar)
+
+          plgpu.barrier_wait(bar)
+          a = smem[...]
+          b = w_ref[...]
+          p0 = a @ b
+          p1 = (a + 1.0) @ b
+          scratch_ref[cid, tid, :, :] = 0.5 * (p0 + p1)
+          plgpu.barrier_arrive(cluster_barrier)
+          plgpu.barrier_wait(cluster_barrier)
+          o_ref[cid, tid, :, :] = scratch_ref[(cid + 1) % num_blocks, tid, :, :]
+
+        x = jnp.arange(num_blocks * 64 * 64, dtype=jnp.float32).reshape(
+            num_blocks, 64, 64
+        )
+        w = jnp.eye(64, dtype=jnp.float32) * 2.0
+        out_type = jax.ShapeDtypeStruct(
+            (num_blocks, num_threads, 64, 64), jnp.float32
+        )
+        f = jax.jit(
+            plgpu.kernel(
+                kernel,
+                out_type=(out_type, out_type),
+                scratch_types=dict(
+                    smem=plgpu.SMEM((64, 64), jnp.float32),
+                    bar=plgpu.Barrier(num_arrivals=1),
+                    cluster_barrier=plgpu.ClusterBarrier(
+                        collective_axes=('c',), num_arrivals=num_threads
+                    ),
+                ),
+                cluster=(num_blocks,),
+                cluster_names=('c',),
+                num_threads=num_threads,
+                thread_name='t',
+                interpret=InterpretGPUParams(),
+            )
+        )
+        _, got = f(x, w)
+        expected = jnp.broadcast_to(
+            jnp.roll(x * 2.0 + 1.0, -1, axis=0)[:, None, :, :],
+            (num_blocks, num_threads, 64, 64),
+        )
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+        print('done')
+    """, devices=1)
+
+  def test_cluster_barrier_under_shard_map_exceeding_execute_pool(self):
+    # 4 devices x 2 cluster blocks x 3 warpgroups = 24 concurrent blocking
+    # warpgroups (>16-thread tf_XLAEigen) with compute and cluster barriers,
+    # isolated in a bounded child process with 4 CPU devices and PJRT_NPROC=16.
+    self._run_bounded("""
+        import jax
+        from jax import lax
+        from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams
+        from jax.experimental.pallas import mosaic_gpu as plgpu
+        import jax.numpy as jnp
+        import numpy as np
+
+        P = jax.sharding.PartitionSpec
+        num_devices, num_blocks, num_threads = 4, 2, 3
+        assert jax.device_count() == num_devices, jax.device_count()
+
+        def kernel(x_ref, w_ref, scratch_ref, o_ref, cluster_barrier):
+          cid = lax.axis_index('c')
+          tid = lax.axis_index('t')
+          prod = x_ref[0, cid, tid, :, :] @ w_ref[...]
+          scratch_ref[0, cid, tid, :, :] = prod
+          plgpu.barrier_arrive(cluster_barrier)
+          plgpu.barrier_wait(cluster_barrier)
+          o_ref[0, cid, tid, :, :] = scratch_ref[0, 1 - cid, tid, :, :]
+
+        def body(x, w):
+          out_type = jax.ShapeDtypeStruct(x.shape, x.dtype)
+          _, out = plgpu.kernel(
+              kernel,
+              out_type=(out_type, out_type),
+              scratch_types=dict(
+                  cluster_barrier=plgpu.ClusterBarrier(
+                      collective_axes=('c',), num_arrivals=num_threads
+                  ),
+              ),
+              cluster=(num_blocks,),
+              cluster_names=('c',),
+              num_threads=num_threads,
+              thread_name='t',
+              interpret=InterpretGPUParams(),
+          )(x, w)
+          return out
+
+        mesh = jax.sharding.Mesh(jax.devices()[:num_devices], ['x'])
+        x = jnp.arange(
+            num_devices * num_blocks * num_threads * 16 * 16, dtype=jnp.float32
+        ).reshape(num_devices, num_blocks, num_threads, 16, 16)
+        w = jnp.eye(16, dtype=jnp.float32) * 2.0
+        x_sharded = jax.device_put(x, jax.sharding.NamedSharding(mesh, P('x')))
+        f = jax.jit(
+            jax.shard_map(
+                body,
+                mesh=mesh,
+                in_specs=(P('x'), P()),
+                out_specs=P('x'),
+                check_vma=False,
+            )
+        )
+        got = f(x_sharded, w)
+        expected = jnp.flip(x * 2.0, axis=1)
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
+        print('done')
+    """, devices=4)
+
+  def test_cluster_with_nested_warp_map_under_shard_map(self):
+    self._run_bounded("""
+        import jax
+        from jax import lax
+        from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams
+        from jax.experimental.pallas import mosaic_gpu as plgpu
+        import jax.numpy as jnp
+        import numpy as np
+
+        P = jax.sharding.PartitionSpec
+        num_devices = 4
+        assert jax.device_count() == num_devices, jax.device_count()
+
+        def kernel(x_ref, scratch_ref, o_ref, cluster_barrier):
+          cid = lax.axis_index('c')
+          tid = lax.axis_index('t')
+
+          @plgpu.warp_map
+          def _per_warp(warp_id):
+            scratch_ref[0, cid, tid, warp_id] = x_ref[0, cid, tid, warp_id] + 1.0
+
+          plgpu.barrier_arrive(cluster_barrier)
+          plgpu.barrier_wait(cluster_barrier)
+          o_ref[0, cid, tid, :] = scratch_ref[0, 1 - cid, tid, :]
+
+        def body(x):
+          out_type = jax.ShapeDtypeStruct(x.shape, x.dtype)
+          _, out = plgpu.kernel(
+              kernel,
+              out_type=(out_type, out_type),
+              scratch_types=dict(
+                  cluster_barrier=plgpu.ClusterBarrier(
+                      collective_axes=('c',), num_arrivals=2
+                  ),
+              ),
+              cluster=(2,),
+              cluster_names=('c',),
+              num_threads=2,
+              thread_name='t',
+              interpret=InterpretGPUParams(),
+          )(x)
+          return out
+
+        mesh = jax.sharding.Mesh(jax.devices()[:num_devices], ['x'])
+        x = jnp.arange(num_devices * 2 * 2 * 4, dtype=jnp.float32).reshape(
+            num_devices, 2, 2, 4
+        )
+        x_sharded = jax.device_put(x, jax.sharding.NamedSharding(mesh, P('x')))
+        f = jax.jit(
+            jax.shard_map(
+                body, mesh=mesh, in_specs=P('x'), out_specs=P('x'), check_vma=False
+            )
+        )
+        np.testing.assert_array_equal(f(x_sharded), jnp.flip(x + 1.0, axis=1))
+        print('done')
+    """, devices=4)
+
+  def test_cluster_exception_under_shard_map_does_not_deadlock(self):
+    self._run_bounded("""
+        import re
+        import jax
+        from jax import lax
+        from jax._src.pallas.mosaic_gpu.interpret.params import InterpretGPUParams
+        from jax.experimental.pallas import mosaic_gpu as plgpu
+        import jax.numpy as jnp
+
+        P = jax.sharding.PartitionSpec
+        num_devices = 4
+        assert jax.device_count() == num_devices, jax.device_count()
+
+        def kernel(x_ref, o_ref):
+          o_ref[0, lax.axis_index('c')] = x_ref[0, 0] + lax.axis_index('t')
+
+        def body(x):
+          return plgpu.kernel(
+              kernel,
+              out_type=jax.ShapeDtypeStruct(x.shape, x.dtype),
+              cluster=(2,),
+              cluster_names=('c',),
+              num_threads=2,
+              thread_name='t',
+              interpret=InterpretGPUParams(detect_races=True),
+          )(x)
+
+        mesh = jax.sharding.Mesh(jax.devices()[:num_devices], ['x'])
+        x = jnp.arange(num_devices * 4, dtype=jnp.int32).reshape(num_devices, 4)
+        x_sharded = jax.device_put(x, jax.sharding.NamedSharding(mesh, P('x')))
+        f = jax.jit(
+            jax.shard_map(
+                body, mesh=mesh, in_specs=P('x'), out_specs=P('x'), check_vma=False
+            )
+        )
+        try:
+          f(x_sharded).block_until_ready()
+        except jax.errors.JaxRuntimeError as exc:
+          assert re.search('RACE DETECTED', str(exc)), str(exc)
+        else:
+          raise AssertionError('expected RACE DETECTED')
+        print('done')
+    """, devices=4)
 
 
 if __name__ == '__main__':

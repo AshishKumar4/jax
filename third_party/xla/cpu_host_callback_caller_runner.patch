@@ -1,0 +1,1599 @@
+diff --git a/xla/backends/cpu/runtime/BUILD b/xla/backends/cpu/runtime/BUILD
+index a4631a23..899dd62f 100644
+--- a/xla/backends/cpu/runtime/BUILD
++++ b/xla/backends/cpu/runtime/BUILD
+@@ -285,6 +285,48 @@ xla_cc_test(
+     ],
+ )
+ 
++cc_library(
++    name = "host_callback_runner",
++    srcs = ["host_callback_runner.cc"],
++    hdrs = ["host_callback_runner.h"],
++    deps = [
++        ":thunk",
++        "//xla/tsl/concurrency:async_value",
++        "@com_google_absl//absl/base:core_headers",
++        "@com_google_absl//absl/log:check",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/synchronization",
++    ],
++)
++
++xla_cc_test(
++    name = "host_callback_runner_test",
++    srcs = ["host_callback_runner_test.cc"],
++    deps = [
++        ":buffer_allocations",
++        ":host_callback_runner",
++        ":thread_pool_task_runner",
++        ":thunk",
++        ":thunk_executor",
++        ":thunk_testlib",
++        "//xla:literal",
++        "//xla:literal_util",
++        "//xla:shape_util",
++        "//xla:xla_data_proto_cc",
++        "//xla/runtime:buffer_use",
++        "//xla/service:buffer_allocation",
++        "//xla/tsl/concurrency:async_value",
++        "//xla/tsl/platform:env",
++        "//xla/tsl/platform:logging",
++        "//xla/tsl/platform:statusor",
++        "//xla/tsl/platform:test",
++        "//xla/tsl/platform:test_main",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/strings",
++        "@eigen_archive//:eigen3",
++    ],
++)
++
+ cc_library(
+     name = "thunk_executor",
+     srcs = ["thunk_executor.cc"],
+diff --git a/xla/backends/cpu/runtime/host_callback_runner.cc b/xla/backends/cpu/runtime/host_callback_runner.cc
+new file mode 100644
+index 00000000..86ecaeac
+--- /dev/null
++++ b/xla/backends/cpu/runtime/host_callback_runner.cc
+@@ -0,0 +1,232 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/backends/cpu/runtime/host_callback_runner.h"
++
++#include <algorithm>
++#include <memory>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "absl/log/check.h"
++#include "absl/status/status.h"
++#include "absl/synchronization/mutex.h"
++#include "xla/backends/cpu/runtime/thunk.h"
++#include "xla/tsl/concurrency/async_value_ref.h"
++
++namespace xla::cpu {
++
++void CallerHostCallbackRunner::EnsurePublishersLocked(
++    const std::shared_ptr<State>& state) {
++  const int needed = static_cast<int>(state->publish_queue.size());
++  const int available =
++      static_cast<int>(state->publish_workers.size()) - state->active_publishers;
++  for (int i = available; i < needed; ++i) {
++    state->publish_workers.emplace_back([state]() {
++      while (true) {
++        Thunk::Task publish;
++        {
++          absl::MutexLock lock(state->mu);
++          state->mu.Await(absl::Condition(&State::PublisherReady, state.get()));
++          if (state->publish_queue.empty()) {
++            break;
++          }
++          publish = std::move(state->publish_queue.front());
++          state->publish_queue.pop_front();
++          state->active_publishers += 1;
++        }
++        struct PublishGuard {
++          std::shared_ptr<State> state;
++          ~PublishGuard() {
++            absl::MutexLock lock(state->mu);
++            state->active_publishers -= 1;
++          }
++        } guard{state};
++        publish();
++      }
++    });
++  }
++}
++
++void CallerHostCallbackRunner::EnsureWorkersLocked(
++    const std::shared_ptr<State>& state) {
++  const int queued = static_cast<int>(state->queue.size());
++  const int needed = state->caller_busy ? queued : std::max(0, queued - 1);
++  const int available =
++      static_cast<int>(state->workers.size()) - state->active_callbacks;
++  for (int i = available; i < needed; ++i) {
++    state->workers.emplace_back([state]() {
++      while (true) {
++        Pending pending;
++        {
++          absl::MutexLock lock(state->mu);
++          state->mu.Await(absl::Condition(&State::WorkerReady, state.get()));
++          if (state->queue.empty()) {
++            break;
++          }
++          pending = std::move(state->queue.front());
++          state->queue.pop_front();
++          state->active_callbacks += 1;
++        }
++        bool released = false;
++        struct CallbackGuard {
++          std::shared_ptr<State> state;
++          bool* released;
++          ~CallbackGuard() {
++            if (!*released) {
++              absl::MutexLock lock(state->mu);
++              state->active_callbacks -= 1;
++              *released = true;
++            }
++          }
++        } guard{state, &released};
++        pending.body();
++        {
++          // Atomically retire this callback slot and hand off continuation
++          // publication to the unbounded publish queue under one lock so this
++          // worker is genuinely idle before any downstream continuation runs.
++          absl::MutexLock lock(state->mu);
++          state->active_callbacks -= 1;
++          released = true;
++          state->publish_queue.push_back(std::move(pending.publish));
++          EnsurePublishersLocked(state);
++        }
++      }
++    });
++  }
++}
++
++void CallerHostCallbackRunner::Enqueue(Thunk::Task body, Thunk::Task publish) {
++  absl::MutexLock lock(state_->mu);
++  state_->queue.push_back(Pending{std::move(body), std::move(publish)});
++  EnsureWorkersLocked(state_);
++}
++
++void CallerHostCallbackRunner::RunOnCaller(Callback fn) {
++  DCHECK(OnCallerThread());
++  bool prev_busy = false;
++  {
++    absl::MutexLock lock(state_->mu);
++    prev_busy = state_->caller_busy;
++    state_->caller_busy = true;
++    EnsureWorkersLocked(state_);
++  }
++  struct BusyGuard {
++    std::shared_ptr<State> state;
++    bool prev;
++    ~BusyGuard() {
++      absl::MutexLock lock(state->mu);
++      state->caller_busy = prev;
++    }
++  } guard{state_, prev_busy};
++  fn();
++}
++
++void CallerHostCallbackRunner::PublishAsync(
++    tsl::AsyncValueRef<Thunk::ExecuteEvent> result,
++    tsl::AsyncValueRef<Thunk::ExecuteEvent> proxy) {
++  {
++    absl::MutexLock lock(state_->mu);
++    state_->pending_async_publishes += 1;
++  }
++  result.AndThen(
++      [state = state_, proxy = std::move(proxy)](absl::Status status) mutable {
++        absl::MutexLock lock(state->mu);
++        state->publish_queue.push_back(
++            [proxy = std::move(proxy),
++             status = std::move(status)]() mutable {
++              if (status.ok()) {
++                proxy.SetStateConcrete();
++              } else {
++                proxy.SetError(std::move(status));
++              }
++            });
++        state->pending_async_publishes -= 1;
++        EnsurePublishersLocked(state);
++      });
++}
++
++void CallerHostCallbackRunner::WaitUntilReady(
++    const tsl::AsyncValueRef<Thunk::ExecuteEvent>& done) {
++  DCHECK(OnCallerThread());
++  if (done.IsAvailable()) {
++    absl::MutexLock lock(state_->mu);
++    state_->done = true;
++  } else {
++    done.AndThen([state = state_]() {
++      absl::MutexLock lock(state->mu);
++      state->done = true;
++    });
++  }
++  while (true) {
++    Pending pending;
++    {
++      absl::MutexLock lock(state_->mu);
++      state_->caller_busy = false;
++      state_->mu.Await(absl::Condition(&State::CallerReady, state_.get()));
++      if (state_->queue.empty()) {
++        state_->caller_busy = true;
++        break;
++      }
++      pending = std::move(state_->queue.front());
++      state_->queue.pop_front();
++      state_->caller_busy = true;
++      EnsureWorkersLocked(state_);
++    }
++    bool released = false;
++    struct BusyGuard {
++      std::shared_ptr<State> state;
++      bool* released;
++      ~BusyGuard() {
++        if (!*released) {
++          absl::MutexLock lock(state->mu);
++          state->caller_busy = false;
++          *released = true;
++        }
++      }
++    } guard{state_, &released};
++    pending.body();
++    {
++      absl::MutexLock lock(state_->mu);
++      state_->caller_busy = false;
++      released = true;
++      state_->publish_queue.push_back(std::move(pending.publish));
++      EnsurePublishersLocked(state_);
++    }
++  }
++  std::vector<std::thread> to_join;
++  std::vector<std::thread> publishers_to_join;
++  {
++    absl::MutexLock lock(state_->mu);
++    state_->done = true;
++    state_->mu.Await(absl::Condition(&State::AllDrained, state_.get()));
++    state_->shutting_down = true;
++    to_join.swap(state_->workers);
++    publishers_to_join.swap(state_->publish_workers);
++  }
++  for (auto& t : to_join) {
++    if (t.joinable()) {
++      t.join();
++    }
++  }
++  for (auto& t : publishers_to_join) {
++    if (t.joinable()) {
++      t.join();
++    }
++  }
++}
++
++}  // namespace xla::cpu
+diff --git a/xla/backends/cpu/runtime/host_callback_runner.h b/xla/backends/cpu/runtime/host_callback_runner.h
+new file mode 100644
+index 00000000..b1a46fb0
+--- /dev/null
++++ b/xla/backends/cpu/runtime/host_callback_runner.h
+@@ -0,0 +1,117 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#ifndef XLA_BACKENDS_CPU_RUNTIME_HOST_CALLBACK_RUNNER_H_
++#define XLA_BACKENDS_CPU_RUNTIME_HOST_CALLBACK_RUNNER_H_
++
++#include <deque>
++#include <memory>
++#include <thread>
++#include <vector>
++
++#include "absl/base/thread_annotations.h"
++#include "absl/synchronization/mutex.h"
++#include "xla/backends/cpu/runtime/thunk.h"
++#include "xla/tsl/concurrency/async_value_ref.h"
++
++namespace xla::cpu {
++
++// HostCallbackRunner bound to the calling thread of a synchronous CPU
++// execution. Worker threads enqueue host-blocking thunks onto this runner and
++// immediately return to their thread pool, while the calling thread pumps the
++// queue until the execution's top-level event becomes available. If the calling
++// thread is already busy inside a host callback when another independent host
++// callback arrives from a parallel DAG branch, reusable overflow worker threads
++// (bounded strictly to peak live concurrent callbacks minus one, and joined
++// before WaitUntilReady returns) run the additional callbacks so independent
++// callbacks within one executable never serialize or accumulate threads across
++// loops. Downstream event publication (including deferred async FFI futures) is
++// handed off atomically to an unbounded publish queue drained by a separate
++// on-demand publisher pool, so callback workers, the calling thread, and Eigen
++// FFI workers never execute arbitrary blocking continuations inline while
++// advertised available or occupying the compute pool.
++class CallerHostCallbackRunner final : public Thunk::HostCallbackRunner {
++ public:
++  CallerHostCallbackRunner()
++      : caller_thread_id_(std::this_thread::get_id()),
++        state_(std::make_shared<State>()) {}
++
++  bool OnCallerThread() const final {
++    return std::this_thread::get_id() == caller_thread_id_;
++  }
++
++  void Enqueue(Thunk::Task body, Thunk::Task publish) final;
++  void RunOnCaller(Callback fn) final;
++  void PublishAsync(tsl::AsyncValueRef<Thunk::ExecuteEvent> result,
++                    tsl::AsyncValueRef<Thunk::ExecuteEvent> proxy) final;
++  void WaitUntilReady(const tsl::AsyncValueRef<Thunk::ExecuteEvent>& done);
++
++ private:
++  struct Pending {
++    Thunk::Task body;
++    Thunk::Task publish;
++  };
++
++  struct State {
++    bool CallerReady() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
++      return !queue.empty() ||
++             (done && publish_queue.empty() && active_callbacks == 0 &&
++              active_publishers == 0 && pending_async_publishes == 0);
++    }
++
++    bool WorkerReady() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
++      return (!queue.empty() && (caller_busy || queue.size() > 1)) ||
++             (shutting_down && queue.empty());
++    }
++
++    bool PublisherReady() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
++      return !publish_queue.empty() ||
++             (shutting_down && publish_queue.empty());
++    }
++
++    bool AllDrained() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
++      return queue.empty() && publish_queue.empty() && active_callbacks == 0 &&
++             active_publishers == 0 && pending_async_publishes == 0;
++    }
++
++    absl::Mutex mu;
++    std::deque<Pending> queue ABSL_GUARDED_BY(mu);
++    std::deque<Thunk::Task> publish_queue ABSL_GUARDED_BY(mu);
++    std::vector<std::thread> workers ABSL_GUARDED_BY(mu);
++    std::vector<std::thread> publish_workers ABSL_GUARDED_BY(mu);
++    int active_callbacks ABSL_GUARDED_BY(mu) = 0;
++    int active_publishers ABSL_GUARDED_BY(mu) = 0;
++    int pending_async_publishes ABSL_GUARDED_BY(mu) = 0;
++    // True while the calling thread is NOT parked in WaitUntilReady's pump
++    // (including during the initial ThunkExecutor::Execute walk, where the
++    // caller may block in a non-host thunk such as a synchronous collective
++    // before ever reaching WaitUntilReady).
++    bool caller_busy ABSL_GUARDED_BY(mu) = true;
++    bool done ABSL_GUARDED_BY(mu) = false;
++    bool shutting_down ABSL_GUARDED_BY(mu) = false;
++  };
++
++  static void EnsureWorkersLocked(const std::shared_ptr<State>& state)
++      ABSL_EXCLUSIVE_LOCKS_REQUIRED(state->mu);
++  static void EnsurePublishersLocked(const std::shared_ptr<State>& state)
++      ABSL_EXCLUSIVE_LOCKS_REQUIRED(state->mu);
++
++  std::thread::id caller_thread_id_;
++  std::shared_ptr<State> state_;
++};
++
++}  // namespace xla::cpu
++
++#endif  // XLA_BACKENDS_CPU_RUNTIME_HOST_CALLBACK_RUNNER_H_
+diff --git a/xla/backends/cpu/runtime/host_callback_runner_test.cc b/xla/backends/cpu/runtime/host_callback_runner_test.cc
+new file mode 100644
+index 00000000..db885959
+--- /dev/null
++++ b/xla/backends/cpu/runtime/host_callback_runner_test.cc
+@@ -0,0 +1,950 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/backends/cpu/runtime/host_callback_runner.h"
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
++#include "xla/backends/cpu/runtime/buffer_allocations.h"
++#include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
++#include "xla/backends/cpu/runtime/thunk.h"
++#include "xla/backends/cpu/runtime/thunk_executor.h"
++#include "xla/backends/cpu/runtime/thunk_testlib.h"
++#include "xla/literal.h"
++#include "xla/literal_util.h"
++#include "xla/runtime/buffer_use.h"
++#include "xla/service/buffer_allocation.h"
++#include "xla/shape.h"
++#include "xla/shape_util.h"
++#include "xla/tsl/concurrency/async_value.h"
++#include "xla/tsl/concurrency/async_value_ref.h"
++#include "xla/tsl/platform/env.h"
++#include "xla/tsl/platform/logging.h"
++#include "xla/tsl/platform/statusor.h"
++#include "xla/tsl/platform/test.h"
++#include "xla/tsl/platform/threadpool.h"
++#include "xla/xla_data.pb.h"
++
++#define EIGEN_USE_THREADS
++
++#include "unsupported/Eigen/CXX11/Tensor"
++
++namespace xla::cpu {
++namespace {
++
++ThunkExecutor::Options OptionsForTest() {
++  ThunkExecutor::Options options;
++  options.execute_sequential_num_thunks_threshold = 0;
++  options.execute_sequential_buffer_threshold = 0;
++  options.ready_queue_type = ThunkExecutor::Options::ReadyQueueType::kFifo;
++  return options;
++}
++
++template <typename Runner>
++class TaskRunnerAdaptor final : public Thunk::TaskRunner {
++ public:
++  explicit TaskRunnerAdaptor(Runner runner) : runner_(std::move(runner)) {}
++  void operator()(Thunk::Task task) final { runner_(std::move(task)); }
++
++ private:
++  Runner runner_;
++};
++
++template <typename Runner>
++TaskRunnerAdaptor<Runner> MakeTaskRunnerFrom(Runner runner) {
++  return TaskRunnerAdaptor<Runner>(std::move(runner));
++}
++
++// Crashes the test unless it finishes within `timeout`, so a lost wakeup or
++// deadlock before callbacks even enter cannot hang the test binary.
++class ScopedWatchdog {
++ public:
++  explicit ScopedWatchdog(
++      std::chrono::seconds timeout = std::chrono::seconds(30))
++      : thread_(tsl::Env::Default()->StartThread({}, "watchdog", [this, timeout] {
++          std::unique_lock<std::mutex> lock(mu_);
++          CHECK(cv_.wait_for(lock, timeout, [&] { return done_; }))
++              << "HostCallbackRunner liveness test deadlocked.";
++        })) {}
++
++  ~ScopedWatchdog() {
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      done_ = true;
++    }
++    cv_.notify_all();
++    thread_.reset();
++  }
++
++ private:
++  std::mutex mu_;
++  std::condition_variable cv_;
++  bool done_ = false;
++  std::unique_ptr<tsl::Thread> thread_;
++};
++
++class ReleaseGate {
++ public:
++  void Wait() {
++    std::unique_lock<std::mutex> lock(mu_);
++    cv_.wait(lock, [&] { return released_; });
++  }
++
++  void Release() {
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      released_ = true;
++    }
++    cv_.notify_all();
++  }
++
++ private:
++  std::mutex mu_;
++  std::condition_variable cv_;
++  bool released_ = false;
++};
++
++class BoundedBarrier {
++ public:
++  explicit BoundedBarrier(int count) : remaining_(count) {}
++
++  bool ArriveAndWait(std::chrono::seconds timeout = std::chrono::seconds(10)) {
++    std::unique_lock<std::mutex> lock(mu_);
++    if (--remaining_ == 0) {
++      cv_.notify_all();
++      return true;
++    }
++    return cv_.wait_for(lock, timeout, [&] { return remaining_ == 0; });
++  }
++
++ private:
++  std::mutex mu_;
++  std::condition_variable cv_;
++  int remaining_;
++};
++
++class IntraOpAsyncComputeThunk final : public Thunk {
++ public:
++  IntraOpAsyncComputeThunk(std::string name, BufferAllocation::Slice slice,
++                           Shape shape, ReleaseGate* gate,
++                           std::function<void()> on_run)
++      : Thunk(Kind::kKernel, Info{std::move(name)}),
++        slice_(slice),
++        shape_(shape),
++        gate_(gate),
++        on_run_(std::move(on_run)) {}
++
++  tsl::AsyncValueRef<ExecuteEvent> Execute(const ExecuteParams& params) final {
++    auto ret = tsl::MakeConstructedAsyncValueRef<ExecuteEvent>();
++    params.intra_op_threadpool->getPool()->Schedule(
++        [ret, gate = gate_, on_run = on_run_] {
++          if (gate != nullptr) {
++            gate->Wait();
++          }
++          if (on_run) {
++            on_run();
++          }
++          ret.SetStateConcrete();
++        });
++    return ret;
++  }
++
++  BufferUses buffer_uses() const final {
++    return {BufferUse::Write(slice_, shape_)};
++  }
++
++ private:
++  BufferAllocation::Slice slice_;
++  Shape shape_;
++  ReleaseGate* gate_;
++  std::function<void()> on_run_;
++};
++
++class BlockingHostCustomCallThunk final : public Thunk {
++ public:
++  BlockingHostCustomCallThunk(std::string name, BufferUses uses,
++                              std::function<absl::Status()> body)
++      : Thunk(Kind::kCustomCall, Info{std::move(name)}),
++        uses_(std::move(uses)),
++        body_(std::move(body)) {}
++
++  tsl::AsyncValueRef<ExecuteEvent> Execute(const ExecuteParams&) final {
++    absl::Status status = body_();
++    if (!status.ok()) {
++      return status;
++    }
++    return OkExecuteEvent();
++  }
++
++  BufferUses buffer_uses() const final { return uses_; }
++
++ private:
++  BufferUses uses_;
++  std::function<absl::Status()> body_;
++};
++
++// Simulates an async typed FFI custom call (`ffi::InvokeAsync`) that returns a
++// pending ExecuteEvent and completes it later on the intra-op Eigen pool ONLY
++// after a waiter (e.g. PublishAsync's AndThen) has attached to the event.
++class DeferredAsyncFfiCustomCallThunk final : public Thunk {
++ public:
++  DeferredAsyncFfiCustomCallThunk(
++      std::string name, BufferUses uses,
++      std::function<void(std::thread::id)> on_submit,
++      std::function<void(std::thread::id)> on_complete)
++      : Thunk(Kind::kCustomCall, Info{std::move(name)}),
++        uses_(std::move(uses)),
++        on_submit_(std::move(on_submit)),
++        on_complete_(std::move(on_complete)) {}
++
++  tsl::AsyncValueRef<ExecuteEvent> Execute(const ExecuteParams& params) final {
++    if (on_submit_) {
++      on_submit_(std::this_thread::get_id());
++    }
++    auto ffi_event = tsl::MakeConstructedAsyncValueRef<ExecuteEvent>();
++    params.intra_op_threadpool->getPool()->Schedule(
++        [ffi_event, on_complete = on_complete_]() {
++          while (!ffi_event.GetAsyncValue()->HasWaiter()) {
++            std::this_thread::yield();
++          }
++          if (on_complete) {
++            on_complete(std::this_thread::get_id());
++          }
++          ffi_event.SetStateConcrete();
++        });
++    return ffi_event;
++  }
++
++  BufferUses buffer_uses() const final { return uses_; }
++
++ private:
++  BufferUses uses_;
++  std::function<void(std::thread::id)> on_submit_;
++  std::function<void(std::thread::id)> on_complete_;
++};
++
++// Non-host thunk (e.g. a synchronous CPU collective) that blocks inline inside
++// an upstream callback's continuation until another independent callback runs.
++class BlockingContinuationThunk final : public Thunk {
++ public:
++  BlockingContinuationThunk(std::string name, BufferUses uses,
++                            std::function<absl::Status()> body)
++      : Thunk(Kind::kCollective, Info{std::move(name)}),
++        uses_(std::move(uses)),
++        body_(std::move(body)) {}
++
++  tsl::AsyncValueRef<ExecuteEvent> Execute(const ExecuteParams&) final {
++    absl::Status status = body_();
++    if (!status.ok()) {
++      return status;
++    }
++    return OkExecuteEvent();
++  }
++
++  BufferUses buffer_uses() const final { return uses_; }
++
++ private:
++  BufferUses uses_;
++  std::function<absl::Status()> body_;
++};
++
++TEST(HostCallbackRunnerTest, PreventsIntraOpPoolStarvation) {
++  ScopedWatchdog watchdog;
++  constexpr int kPoolThreads = 2;
++  constexpr int kCallers = 8;
++
++  BufferAllocation alloc(/*index=*/0, /*size=*/80, /*color=*/0);
++  Shape shape = ShapeUtil::MakeShape(S32, {5});
++  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/20);
++  BufferAllocation::Slice slice1(&alloc, /*offset=*/20, /*size=*/20);
++  BufferAllocation::Slice slice2(&alloc, /*offset=*/40, /*size=*/20);
++
++  tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen", kPoolThreads);
++  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++  ThreadPoolTaskRunner task_runner(pool.AsEigenThreadPool());
++
++  BoundedBarrier all_callers_barrier(kCallers);
++  std::mutex tid_mu;
++  std::set<std::thread::id> eigen_tids;
++  std::set<std::thread::id> cb_tids;
++  std::atomic<int> compute_on_worker{0};
++  std::atomic<int> callbacks_completed{0};
++
++  std::vector<std::thread> callers;
++  callers.reserve(kCallers);
++  for (int i = 0; i < kCallers; ++i) {
++    callers.emplace_back([&, i]() {
++      const std::thread::id caller_tid = std::this_thread::get_id();
++      ReleaseGate gate;
++      ThunkSequence sequence;
++      sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++          absl::StrCat("compute0_", i), slice0, shape, &gate, [&]() {
++            const std::thread::id tid = std::this_thread::get_id();
++            {
++              std::lock_guard<std::mutex> lock(tid_mu);
++              eigen_tids.insert(tid);
++            }
++            if (tid != caller_tid) {
++              compute_on_worker.fetch_add(1, std::memory_order_relaxed);
++            }
++          }));
++      sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++          absl::StrCat("compute1_", i), slice1, shape, &gate, [&]() {
++            const std::thread::id tid = std::this_thread::get_id();
++            {
++              std::lock_guard<std::mutex> lock(tid_mu);
++              eigen_tids.insert(tid);
++            }
++            if (tid != caller_tid) {
++              compute_on_worker.fetch_add(1, std::memory_order_relaxed);
++            }
++          }));
++      sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++          absl::StrCat("host_cb_", i),
++          Thunk::BufferUses{BufferUse::Read(slice0, shape),
++                            BufferUse::Read(slice1, shape),
++                            BufferUse::Write(slice2, shape)},
++          [&]() -> absl::Status {
++            {
++              std::lock_guard<std::mutex> lock(tid_mu);
++              cb_tids.insert(std::this_thread::get_id());
++            }
++            if (!all_callers_barrier.ArriveAndWait()) {
++              return absl::DeadlineExceededError(
++                  "timed out waiting for all callers at host barrier");
++            }
++            callbacks_completed.fetch_add(1, std::memory_order_relaxed);
++            return absl::OkStatus();
++          }));
++
++      TF_ASSERT_OK_AND_ASSIGN(
++          ThunkExecutor executor,
++          ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
++
++      auto data = LiteralUtil::CreateFull({80}, uint8_t{0});
++      BufferAllocations allocations = CreateBufferAllocations(data);
++      CallerHostCallbackRunner host_runner;
++      Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                     &task_runner};
++      params.host_callback_runner = &host_runner;
++
++      auto event = executor.Execute(params);
++      const bool unresolved = !event.IsAvailable();
++      gate.Release();
++      EXPECT_TRUE(unresolved);
++      host_runner.WaitUntilReady(event);
++      EXPECT_TRUE(event.IsConcrete()) << event.GetError();
++    });
++  }
++  for (auto& t : callers) {
++    t.join();
++  }
++  EXPECT_EQ(callbacks_completed.load(), kCallers);
++  EXPECT_EQ(compute_on_worker.load(), 2 * kCallers);
++  for (std::thread::id cb_tid : cb_tids) {
++    EXPECT_EQ(eigen_tids.count(cb_tid), 0);
++  }
++}
++
++TEST(HostCallbackRunnerTest,
++     PreservesParallelComputeAndCallbacksInOneExecutable) {
++  ScopedWatchdog watchdog;
++  constexpr int kPoolThreads = 2;
++  constexpr int kRounds = 20;
++
++  BufferAllocation alloc(/*index=*/0, /*size=*/80, /*color=*/0);
++  Shape shape = ShapeUtil::MakeShape(S32, {5});
++  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/20);
++  BufferAllocation::Slice slice1(&alloc, /*offset=*/20, /*size=*/20);
++  BufferAllocation::Slice slice2(&alloc, /*offset=*/40, /*size=*/20);
++  BufferAllocation::Slice slice3(&alloc, /*offset=*/60, /*size=*/20);
++
++  tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen-par",
++                               kPoolThreads);
++  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++  ThreadPoolTaskRunner task_runner(pool.AsEigenThreadPool());
++
++  std::mutex tid_mu;
++  std::set<std::thread::id> eigen_tids;
++  std::set<std::thread::id> cb_tids;
++  ReleaseGate gate;
++  std::vector<std::unique_ptr<BoundedBarrier>> compute_barriers;
++  std::vector<std::unique_ptr<BoundedBarrier>> cb_barriers;
++  compute_barriers.reserve(kRounds);
++  cb_barriers.reserve(kRounds);
++  for (int r = 0; r < kRounds; ++r) {
++    compute_barriers.push_back(std::make_unique<BoundedBarrier>(2));
++    cb_barriers.push_back(std::make_unique<BoundedBarrier>(2));
++  }
++  std::atomic<bool> compute_both_started{true};
++
++  ThunkSequence sequence;
++  for (int r = 0; r < kRounds; ++r) {
++    BoundedBarrier* comp_b = compute_barriers[r].get();
++    BoundedBarrier* cb_b = cb_barriers[r].get();
++    sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++        absl::StrCat("c0_", r), slice0, shape, r == 0 ? &gate : nullptr,
++        [&, comp_b]() {
++          {
++            std::lock_guard<std::mutex> lock(tid_mu);
++            eigen_tids.insert(std::this_thread::get_id());
++          }
++          if (!comp_b->ArriveAndWait()) {
++            compute_both_started.store(false);
++          }
++        }));
++    sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++        absl::StrCat("c1_", r), slice1, shape, r == 0 ? &gate : nullptr,
++        [&, comp_b]() {
++          {
++            std::lock_guard<std::mutex> lock(tid_mu);
++            eigen_tids.insert(std::this_thread::get_id());
++          }
++          if (!comp_b->ArriveAndWait()) {
++            compute_both_started.store(false);
++          }
++        }));
++    sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++        absl::StrCat("cb0_", r),
++        Thunk::BufferUses{BufferUse::Read(slice0, shape),
++                          BufferUse::Write(slice2, shape)},
++        [&, cb_b]() -> absl::Status {
++          {
++            std::lock_guard<std::mutex> lock(tid_mu);
++            cb_tids.insert(std::this_thread::get_id());
++          }
++          if (!cb_b->ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "independent callback 0 timed out at peer barrier");
++          }
++          return absl::OkStatus();
++        }));
++    sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++        absl::StrCat("cb1_", r),
++        Thunk::BufferUses{BufferUse::Read(slice1, shape),
++                          BufferUse::Write(slice3, shape)},
++        [&, cb_b]() -> absl::Status {
++          {
++            std::lock_guard<std::mutex> lock(tid_mu);
++            cb_tids.insert(std::this_thread::get_id());
++          }
++          if (!cb_b->ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "independent callback 1 timed out at peer barrier");
++          }
++          return absl::OkStatus();
++        }));
++    if (r + 1 < kRounds) {
++      sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++          absl::StrCat("join_", r),
++          Thunk::BufferUses{BufferUse::Read(slice2, shape),
++                            BufferUse::Read(slice3, shape),
++                            BufferUse::Write(slice0, shape),
++                            BufferUse::Write(slice1, shape)},
++          []() -> absl::Status { return absl::OkStatus(); }));
++    }
++  }
++
++  TF_ASSERT_OK_AND_ASSIGN(
++      ThunkExecutor executor,
++      ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
++
++  auto data = LiteralUtil::CreateFull({80}, uint8_t{0});
++  BufferAllocations allocations = CreateBufferAllocations(data);
++  CallerHostCallbackRunner host_runner;
++  Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                 &task_runner};
++  params.host_callback_runner = &host_runner;
++
++  auto event = executor.Execute(params);
++  const bool unresolved = !event.IsAvailable();
++  gate.Release();
++  ASSERT_TRUE(unresolved);
++  host_runner.WaitUntilReady(event);
++  ASSERT_TRUE(event.IsConcrete()) << event.GetError();
++  EXPECT_TRUE(compute_both_started.load());
++  // Bounded strictly to peak concurrent callbacks (2) plus the calling thread
++  // (at most 3 if round 0 finishes before WaitUntilReady enters the pump, or 2
++  // once pumping), never growing with kRounds (20).
++  EXPECT_LE(cb_tids.size(), 3);
++  for (std::thread::id cb_tid : cb_tids) {
++    EXPECT_EQ(eigen_tids.count(cb_tid), 0);
++  }
++}
++
++TEST(HostCallbackRunnerTest, ReusesCallerForSequentialAsync) {
++  ScopedWatchdog watchdog;
++  constexpr int kPoolThreads = 2;
++  constexpr int kCallers = 8;
++
++  BufferAllocation alloc(/*index=*/0, /*size=*/40, /*color=*/0);
++  Shape shape = ShapeUtil::MakeShape(S32, {5});
++  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/20);
++  BufferAllocation::Slice slice1(&alloc, /*offset=*/20, /*size=*/20);
++
++  tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen-seq",
++                               kPoolThreads);
++  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++  ThreadPoolTaskRunner task_runner(pool.AsEigenThreadPool());
++
++  BoundedBarrier all_callers_barrier(kCallers);
++  std::mutex tid_mu;
++  std::set<std::thread::id> eigen_tids;
++  std::set<std::thread::id> cb_tids;
++  std::atomic<int> callbacks_completed{0};
++
++  std::vector<std::thread> callers;
++  callers.reserve(kCallers);
++  for (int i = 0; i < kCallers; ++i) {
++    callers.emplace_back([&, i]() {
++      ReleaseGate gate;
++      ThunkSequence sequence;
++      sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++          absl::StrCat("seq_compute_", i), slice0, shape, &gate, [&]() {
++            std::lock_guard<std::mutex> lock(tid_mu);
++            eigen_tids.insert(std::this_thread::get_id());
++          }));
++      sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++          absl::StrCat("seq_host_cb_", i),
++          Thunk::BufferUses{BufferUse::Read(slice0, shape),
++                            BufferUse::Write(slice1, shape)},
++          [&]() -> absl::Status {
++            {
++              std::lock_guard<std::mutex> lock(tid_mu);
++              cb_tids.insert(std::this_thread::get_id());
++            }
++            if (!all_callers_barrier.ArriveAndWait()) {
++              return absl::DeadlineExceededError(
++                  "timed out waiting for sequential callers at host barrier");
++            }
++            callbacks_completed.fetch_add(1, std::memory_order_relaxed);
++            return absl::OkStatus();
++          }));
++
++      TF_ASSERT_OK_AND_ASSIGN(ThunkExecutor executor,
++                              ThunkExecutor::Create(std::move(sequence)));
++
++      auto data = LiteralUtil::CreateFull({40}, uint8_t{0});
++      BufferAllocations allocations = CreateBufferAllocations(data);
++      CallerHostCallbackRunner host_runner;
++      Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                     &task_runner};
++      params.host_callback_runner = &host_runner;
++
++      auto event = executor.Execute(params);
++      const bool unresolved = !event.IsAvailable();
++      gate.Release();
++      EXPECT_TRUE(unresolved);
++      host_runner.WaitUntilReady(event);
++      EXPECT_TRUE(event.IsConcrete()) << event.GetError();
++    });
++  }
++  for (auto& t : callers) {
++    t.join();
++  }
++  EXPECT_EQ(callbacks_completed.load(), kCallers);
++  for (std::thread::id cb_tid : cb_tids) {
++    EXPECT_EQ(eigen_tids.count(cb_tid), 0);
++  }
++}
++
++TEST(HostCallbackRunnerTest, PropagatesError) {
++  ScopedWatchdog watchdog;
++  BufferAllocation alloc(/*index=*/0, /*size=*/40, /*color=*/0);
++  Shape shape = ShapeUtil::MakeShape(S32, {5});
++  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/20);
++  BufferAllocation::Slice slice1(&alloc, /*offset=*/20, /*size=*/20);
++
++  tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen-err", 2);
++  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++  ThreadPoolTaskRunner task_runner(pool.AsEigenThreadPool());
++
++  std::thread::id compute_tid;
++  std::thread::id cb_tid;
++  ReleaseGate gate;
++
++  ThunkSequence sequence;
++  sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++      "compute", slice0, shape, &gate,
++      [&]() { compute_tid = std::this_thread::get_id(); }));
++  sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++      "failing_cb",
++      Thunk::BufferUses{BufferUse::Read(slice0, shape),
++                        BufferUse::Write(slice1, shape)},
++      [&]() -> absl::Status {
++        cb_tid = std::this_thread::get_id();
++        return absl::InternalError("host callback boom");
++      }));
++
++  TF_ASSERT_OK_AND_ASSIGN(
++      ThunkExecutor executor,
++      ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
++
++  auto data = LiteralUtil::CreateFull({40}, uint8_t{0});
++  BufferAllocations allocations = CreateBufferAllocations(data);
++  CallerHostCallbackRunner host_runner;
++  Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                 &task_runner};
++  params.host_callback_runner = &host_runner;
++
++  auto event = executor.Execute(params);
++  const bool unresolved = !event.IsAvailable();
++  gate.Release();
++  ASSERT_TRUE(unresolved);
++  host_runner.WaitUntilReady(event);
++  ASSERT_TRUE(event.IsError());
++  EXPECT_NE(cb_tid, compute_tid);
++  EXPECT_EQ(event.GetError().message(), "host callback boom");
++}
++
++TEST(HostCallbackRunnerTest, ProgressesWhenContinuationBlocks) {
++  ScopedWatchdog watchdog;
++  // Tested both with a normal Eigen TaskRunner and with an inline TaskRunner
++  // (simulating Eigen ScheduleWithHint's queue-full inline fallback).
++  for (bool inline_task_runner : {false, true}) {
++    BufferAllocation alloc(/*index=*/0, /*size=*/120, /*color=*/0);
++    Shape shape = ShapeUtil::MakeShape(S32, {5});
++    BufferAllocation::Slice slice_a0(&alloc, /*offset=*/0, /*size=*/20);
++    BufferAllocation::Slice slice_a1(&alloc, /*offset=*/20, /*size=*/20);
++    BufferAllocation::Slice slice_x0(&alloc, /*offset=*/40, /*size=*/20);
++    BufferAllocation::Slice slice_x1(&alloc, /*offset=*/60, /*size=*/20);
++    BufferAllocation::Slice slice_b0(&alloc, /*offset=*/80, /*size=*/20);
++    BufferAllocation::Slice slice_b1(&alloc, /*offset=*/100, /*size=*/20);
++
++    tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen-cont", 3);
++    Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++    ThreadPoolTaskRunner async_runner(pool.AsEigenThreadPool());
++    auto saturated_inline_runner =
++        MakeTaskRunnerFrom([](Thunk::Task task) { task(); });
++    Thunk::TaskRunner* runner =
++        inline_task_runner
++            ? static_cast<Thunk::TaskRunner*>(&saturated_inline_runner)
++            : static_cast<Thunk::TaskRunner*>(&async_runner);
++
++    ReleaseGate start_gate;
++    ReleaseGate cb_a_entered;
++    ReleaseGate collective_entered;
++    BoundedBarrier cb_b_done(2);
++    BoundedBarrier cb_a_release(2);
++    std::atomic<bool> cb_b_ran{false};
++    std::thread::id cb_x_tid;
++    std::thread::id collective_tid;
++
++    ThunkSequence sequence;
++    sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++        "compute_a", slice_a0, shape, &start_gate, nullptr));
++    sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++        "cb_a",
++        Thunk::BufferUses{BufferUse::Read(slice_a0, shape),
++                          BufferUse::Write(slice_a1, shape)},
++        [&]() -> absl::Status {
++          cb_a_entered.Release();
++          if (!cb_a_release.ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "cb_a timed out waiting for blocking continuation");
++          }
++          return absl::OkStatus();
++        }));
++
++    sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++        "compute_x", slice_x0, shape, &start_gate,
++        [&]() { cb_a_entered.Wait(); }));
++    sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++        "cb_x",
++        Thunk::BufferUses{BufferUse::Read(slice_x0, shape),
++                          BufferUse::Write(slice_x1, shape)},
++        [&]() -> absl::Status {
++          cb_x_tid = std::this_thread::get_id();
++          return absl::OkStatus();
++        }));
++    sequence.push_back(std::make_unique<BlockingContinuationThunk>(
++        "blocking_collective",
++        Thunk::BufferUses{BufferUse::Read(slice_x1, shape),
++                          BufferUse::Write(slice_x0, shape)},
++        [&]() -> absl::Status {
++          collective_tid = std::this_thread::get_id();
++          collective_entered.Release();
++          if (!cb_b_done.ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "blocking continuation timed out waiting for cb_b");
++          }
++          cb_a_release.ArriveAndWait();
++          return absl::OkStatus();
++        }));
++
++    sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++        "compute_b", slice_b0, shape, &start_gate,
++        [&]() { collective_entered.Wait(); }));
++    sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++        "cb_b",
++        Thunk::BufferUses{BufferUse::Read(slice_b0, shape),
++                          BufferUse::Write(slice_b1, shape)},
++        [&]() -> absl::Status {
++          cb_b_ran.store(true);
++          if (!cb_b_done.ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "cb_b timed out waking blocking continuation");
++          }
++          return absl::OkStatus();
++        }));
++
++    TF_ASSERT_OK_AND_ASSIGN(
++        ThunkExecutor executor,
++        ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
++
++    auto data = LiteralUtil::CreateFull({120}, uint8_t{0});
++    BufferAllocations allocations = CreateBufferAllocations(data);
++    CallerHostCallbackRunner host_runner;
++    Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                   runner};
++    params.host_callback_runner = &host_runner;
++
++    auto event = executor.Execute(params);
++    const bool unresolved = !event.IsAvailable();
++    start_gate.Release();
++    ASSERT_TRUE(unresolved);
++    host_runner.WaitUntilReady(event);
++    ASSERT_TRUE(event.IsConcrete())
++        << "inline_task_runner=" << inline_task_runner << ": "
++        << event.GetError();
++    EXPECT_TRUE(cb_b_ran.load());
++    EXPECT_NE(collective_tid, cb_x_tid);
++  }
++}
++
++TEST(HostCallbackRunnerTest,
++     RoutesDeferredAsyncFfiCompletionThroughPublisher) {
++  ScopedWatchdog watchdog;
++  // Verifies BOTH bounced and direct-caller async FFI custom calls whose future
++  // stays pending until PublishAsync has attached its waiter (HasWaiter() ==
++  // true) and then completes on the intra-op Eigen pool: downstream blocking
++  // continuations (kCollective) must execute on the publisher pool rather than
++  // inline on the completing Eigen worker or callback thread.
++  for (bool bounced_path : {true, false}) {
++    BufferAllocation alloc(/*index=*/0, /*size=*/120, /*color=*/0);
++    Shape shape = ShapeUtil::MakeShape(S32, {5});
++    BufferAllocation::Slice slice_a0(&alloc, /*offset=*/0, /*size=*/20);
++    BufferAllocation::Slice slice_a1(&alloc, /*offset=*/20, /*size=*/20);
++    BufferAllocation::Slice slice_x0(&alloc, /*offset=*/40, /*size=*/20);
++    BufferAllocation::Slice slice_x1(&alloc, /*offset=*/60, /*size=*/20);
++    BufferAllocation::Slice slice_b0(&alloc, /*offset=*/80, /*size=*/20);
++    BufferAllocation::Slice slice_b1(&alloc, /*offset=*/100, /*size=*/20);
++
++    // 2-thread Eigen pool: if the blocking collective ran inline on the Eigen
++    // worker that completed the FFI future, it would occupy an Eigen thread;
++    // asserting `collective_tid != ffi_complete_tid` and `!= ffi_submit_tid`
++    // proves the publisher pool ran it off Eigen and off the callback thread.
++    tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen-ffi", 3);
++    Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++    ThreadPoolTaskRunner task_runner(pool.AsEigenThreadPool());
++
++    const std::thread::id caller_tid = std::this_thread::get_id();
++    ReleaseGate start_gate;
++    ReleaseGate cb_a_entered;
++    ReleaseGate collective_entered;
++    BoundedBarrier cb_b_done(2);
++    BoundedBarrier cb_a_release(2);
++    std::atomic<bool> cb_b_ran{false};
++    std::thread::id ffi_submit_tid;
++    std::thread::id ffi_complete_tid;
++    std::thread::id collective_tid;
++
++    ThunkSequence sequence;
++    if (bounced_path) {
++      sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++          "compute_a", slice_a0, shape, &start_gate, nullptr));
++      sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++          "cb_a",
++          Thunk::BufferUses{BufferUse::Read(slice_a0, shape),
++                            BufferUse::Write(slice_a1, shape)},
++          [&]() -> absl::Status {
++            cb_a_entered.Release();
++            if (!cb_a_release.ArriveAndWait()) {
++              return absl::DeadlineExceededError(
++                  "cb_a timed out waiting for async FFI continuation");
++            }
++            return absl::OkStatus();
++          }));
++      sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++          "compute_x", slice_x0, shape, &start_gate,
++          [&]() { cb_a_entered.Wait(); }));
++    }
++
++    sequence.push_back(std::make_unique<DeferredAsyncFfiCustomCallThunk>(
++        "async_ffi_x",
++        bounced_path ? Thunk::BufferUses{BufferUse::Read(slice_x0, shape),
++                                         BufferUse::Write(slice_x1, shape)}
++                     : Thunk::BufferUses{BufferUse::Write(slice_x1, shape)},
++        [&](std::thread::id tid) { ffi_submit_tid = tid; },
++        [&](std::thread::id tid) { ffi_complete_tid = tid; }));
++    sequence.push_back(std::make_unique<BlockingContinuationThunk>(
++        "blocking_collective",
++        Thunk::BufferUses{BufferUse::Read(slice_x1, shape),
++                          BufferUse::Write(slice_x0, shape)},
++        [&]() -> absl::Status {
++          collective_tid = std::this_thread::get_id();
++          collective_entered.Release();
++          if (!cb_b_done.ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "async FFI continuation timed out waiting for cb_b");
++          }
++          if (bounced_path) {
++            cb_a_release.ArriveAndWait();
++          }
++          return absl::OkStatus();
++        }));
++
++    sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++        "compute_b", slice_b0, shape, &start_gate,
++        [&]() { collective_entered.Wait(); }));
++    sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++        "cb_b",
++        Thunk::BufferUses{BufferUse::Read(slice_b0, shape),
++                          BufferUse::Write(slice_b1, shape)},
++        [&]() -> absl::Status {
++          cb_b_ran.store(true);
++          if (!cb_b_done.ArriveAndWait()) {
++            return absl::DeadlineExceededError(
++                "cb_b timed out waking async FFI continuation");
++          }
++          return absl::OkStatus();
++        }));
++
++    TF_ASSERT_OK_AND_ASSIGN(
++        ThunkExecutor executor,
++        ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
++
++    auto data = LiteralUtil::CreateFull({120}, uint8_t{0});
++    BufferAllocations allocations = CreateBufferAllocations(data);
++    CallerHostCallbackRunner host_runner;
++    Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                   &task_runner};
++    params.host_callback_runner = &host_runner;
++
++    auto event = executor.Execute(params);
++    const bool unresolved = !event.IsAvailable();
++    start_gate.Release();
++    ASSERT_TRUE(unresolved);
++    host_runner.WaitUntilReady(event);
++    ASSERT_TRUE(event.IsConcrete())
++        << "bounced_path=" << bounced_path << ": " << event.GetError();
++    EXPECT_TRUE(cb_b_ran.load());
++    if (!bounced_path) {
++      EXPECT_EQ(ffi_submit_tid, caller_tid);
++    } else {
++      EXPECT_NE(ffi_submit_tid, ffi_complete_tid);
++    }
++    EXPECT_NE(collective_tid, ffi_complete_tid);
++    EXPECT_NE(collective_tid, ffi_submit_tid);
++    EXPECT_NE(collective_tid, caller_tid);
++  }
++}
++
++TEST(HostCallbackRunnerTest, ProgressesWhenCallerBlocksBeforeWaitUntilReady) {
++  ScopedWatchdog watchdog;
++  // Reproduces a caller blocking in a root non-host collective during
++  // ThunkExecutor::Execute() before ever reaching WaitUntilReady(). An async
++  // compute branch completes on Eigen and enqueues a single host callback that
++  // unblocks the collective; because caller_busy starts true until the caller
++  // actually enters the WaitUntilReady pump, an overflow worker takes that
++  // callback immediately instead of reserving it for the blocked caller.
++  BufferAllocation alloc(/*index=*/0, /*size=*/80, /*color=*/0);
++  Shape shape = ShapeUtil::MakeShape(S32, {5});
++  BufferAllocation::Slice slice_b0(&alloc, /*offset=*/0, /*size=*/20);
++  BufferAllocation::Slice slice_b1(&alloc, /*offset=*/20, /*size=*/20);
++  BufferAllocation::Slice slice_c0(&alloc, /*offset=*/40, /*size=*/20);
++
++  tsl::thread::ThreadPool pool(tsl::Env::Default(), "tiny-eigen-root", 2);
++  Eigen::ThreadPoolDevice device(pool.AsEigenThreadPool(), pool.NumThreads());
++  ThreadPoolTaskRunner task_runner(pool.AsEigenThreadPool());
++
++  const std::thread::id caller_tid = std::this_thread::get_id();
++  ReleaseGate collective_entered;
++  BoundedBarrier cb_b_done(2);
++  std::atomic<bool> cb_b_ran{false};
++  std::thread::id collective_tid;
++
++  ThunkSequence sequence;
++  // Root 0 (popped first under kFifo): schedules async compute on Eigen and
++  // returns a pending event immediately, allowing the caller to proceed to
++  // Root 1 inside Execute().
++  sequence.push_back(std::make_unique<IntraOpAsyncComputeThunk>(
++      "compute_b", slice_b0, shape, nullptr,
++      [&]() { collective_entered.Wait(); }));
++  sequence.push_back(std::make_unique<BlockingHostCustomCallThunk>(
++      "cb_b",
++      Thunk::BufferUses{BufferUse::Read(slice_b0, shape),
++                        BufferUse::Write(slice_b1, shape)},
++      [&]() -> absl::Status {
++        cb_b_ran.store(true);
++        if (!cb_b_done.ArriveAndWait()) {
++          return absl::DeadlineExceededError(
++              "cb_b timed out waking root collective");
++        }
++        return absl::OkStatus();
++      }));
++
++  // Root 1: runs synchronously on the caller thread inside Execute() before
++  // WaitUntilReady() is called.
++  sequence.push_back(std::make_unique<BlockingContinuationThunk>(
++      "root_collective",
++      Thunk::BufferUses{BufferUse::Write(slice_c0, shape)},
++      [&]() -> absl::Status {
++        collective_tid = std::this_thread::get_id();
++        collective_entered.Release();
++        if (!cb_b_done.ArriveAndWait()) {
++          return absl::DeadlineExceededError(
++              "root collective timed out waiting for cb_b");
++        }
++        return absl::OkStatus();
++      }));
++
++  TF_ASSERT_OK_AND_ASSIGN(
++      ThunkExecutor executor,
++      ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
++
++  auto data = LiteralUtil::CreateFull({80}, uint8_t{0});
++  BufferAllocations allocations = CreateBufferAllocations(data);
++  CallerHostCallbackRunner host_runner;
++  Thunk::ExecuteParams params = {nullptr, &allocations, nullptr, &device,
++                                 &task_runner};
++  // Keep both roots on the caller's ReadyQueue so Root 1 executes directly on
++  // the caller inside Execute() while Root 0's Eigen continuation runs on pool.
++  params.session = Thunk::ExecuteSession(/*max_workers=*/1,
++                                         /*split_threshold=*/1000);
++  params.host_callback_runner = &host_runner;
++
++  auto event = executor.Execute(params);
++  host_runner.WaitUntilReady(event);
++  ASSERT_TRUE(event.IsConcrete()) << event.GetError();
++  EXPECT_EQ(collective_tid, caller_tid);
++  EXPECT_TRUE(cb_b_ran.load());
++}
++
++}  // namespace
++}  // namespace xla::cpu
+diff --git a/xla/backends/cpu/runtime/thunk.h b/xla/backends/cpu/runtime/thunk.h
+index 8bbf1a00..ef1a17bf 100644
+--- a/xla/backends/cpu/runtime/thunk.h
++++ b/xla/backends/cpu/runtime/thunk.h
+@@ -161,6 +161,41 @@ class Thunk {
+     virtual void operator()(Task task) = 0;
+   };
+ 
++  // An execute event that becomes ready when all tasks are completed.
++  using ExecuteEvent = tsl::Chain;
++
++  //===--------------------------------------------------------------------===//
++  // HostCallbackRunner
++  //===--------------------------------------------------------------------===//
++
++  // An abstract runner bound to the synchronous execution's calling thread.
++  // When set in ExecuteParams, ThunkExecutor dispatches host-blocking thunks
++  // (kCustomCall, kInfeed, kOutfeed) onto this runner whenever they are reached
++  // on a worker thread (e.g. the intra-op Eigen thread pool), so blocking host
++  // callbacks never occupy or starve the finite compute pool while independent
++  // non-blocking thunks continue executing in parallel. Independent concurrent
++  // host callbacks within the same executable may overflow onto dedicated
++  // helper threads so they can still make parallel progress, and downstream
++  // continuations (including deferred asynchronous FFI completions) are
++  // published asynchronously rather than inline on callback or Eigen threads.
++  class HostCallbackRunner {
++   public:
++    using Callback = absl::FunctionRef<void()>;
++
++    virtual ~HostCallbackRunner() = default;
++    virtual bool OnCallerThread() const = 0;
++    // Runs `body` off the compute thread pool, releases the live-callback slot,
++    // and hands `publish` to the asynchronous publisher pool.
++    virtual void Enqueue(Task body, Task publish) = 0;
++    virtual void RunOnCaller(Callback fn) = 0;
++    // Routes a pending `result` event's eventual completion onto the
++    // asynchronous publisher pool to resolve `proxy`, preventing the completing
++    // worker (e.g. an FFI thread pool worker) from running downstream
++    // continuations inline.
++    virtual void PublishAsync(tsl::AsyncValueRef<ExecuteEvent> result,
++                              tsl::AsyncValueRef<ExecuteEvent> proxy) = 0;
++  };
++
+   //===--------------------------------------------------------------------===//
+   // ExecuteSession
+   //===--------------------------------------------------------------------===//
+@@ -310,11 +345,9 @@ class Thunk {
+     const CustomOptions* custom_options = nullptr;
+ 
+     YnnParams ynn_params;
++    HostCallbackRunner* host_callback_runner = nullptr;
+   };
+ 
+-  // An execute event that becomes ready when all tasks are completed.
+-  using ExecuteEvent = tsl::Chain;
+-
+   // Returns ExecuteEvent that is immediately ready with OK status.
+   static tsl::AsyncValueRef<ExecuteEvent> OkExecuteEvent() {
+     return ok_event_->AsRef();
+diff --git a/xla/backends/cpu/runtime/thunk_executor.cc b/xla/backends/cpu/runtime/thunk_executor.cc
+index 53a387bf..fe9035e2 100644
+--- a/xla/backends/cpu/runtime/thunk_executor.cc
++++ b/xla/backends/cpu/runtime/thunk_executor.cc
+@@ -133,6 +133,19 @@ CreateThunkOperationsAsPtrs(const ThunkSequence& thunk_sequence) {
+   return operations;
+ }
+ 
++// Returns true for thunks that may call into user/host code and block on
++// external synchronization (e.g., Pallas interpret barriers or host callbacks).
++bool MayBlockOnHost(const Thunk& thunk) {
++  switch (thunk.kind()) {
++    case Thunk::Kind::kCustomCall:
++    case Thunk::Kind::kInfeed:
++    case Thunk::Kind::kOutfeed:
++      return true;
++    default:
++      return false;
++  }
++}
++
+ }  // namespace
+ 
+ ThunkExecutor::ThunkExecutor(ThunkSequence thunk_sequence,
+@@ -222,6 +235,46 @@ ThunkExecutor::ExecuteState::ExecuteState(ThunkExecutor* executor)
+ // start and end events for profiling.
+ tsl::AsyncValueRef<Thunk::ExecuteEvent> ThunkExecutor::TracedExecute(
+     Thunk& thunk, const Thunk::ExecuteParams& params) {
++  if (ABSL_PREDICT_FALSE(params.host_callback_runner != nullptr &&
++                         MayBlockOnHost(thunk))) {
++    Thunk::HostCallbackRunner* runner = params.host_callback_runner;
++    if (!runner->OnCallerThread()) {
++      auto event = tsl::MakeConstructedAsyncValueRef<Thunk::ExecuteEvent>();
++      auto result =
++          std::make_shared<tsl::AsyncValueRef<Thunk::ExecuteEvent>>();
++      runner->Enqueue(
++          [&thunk, &params, result]() {
++            *result = TracedExecuteDirect(thunk, params);
++          },
++          [event, result, runner]() mutable {
++            if (result->IsAvailable()) {
++              if (result->IsError()) {
++                event.SetError(result->GetError());
++              } else {
++                event.SetStateConcrete();
++              }
++            } else {
++              runner->PublishAsync(std::move(*result), std::move(event));
++            }
++          });
++      return event;
++    }
++    tsl::AsyncValueRef<Thunk::ExecuteEvent> result;
++    runner->RunOnCaller(
++        [&]() { result = TracedExecuteDirect(thunk, params); });
++    if (result.IsAvailable()) {
++      return result;
++    }
++    auto proxy = tsl::MakeConstructedAsyncValueRef<Thunk::ExecuteEvent>();
++    runner->PublishAsync(std::move(result), proxy);
++    return proxy;
++  }
++
++  return TracedExecuteDirect(thunk, params);
++}
++
++tsl::AsyncValueRef<Thunk::ExecuteEvent> ThunkExecutor::TracedExecuteDirect(
++    Thunk& thunk, const Thunk::ExecuteParams& params) {
+   // If profiler is not active avoid overheads of calling AndThen below.
+   if (ABSL_PREDICT_TRUE(!tsl::profiler::TraceMe::Active())) {
+     return thunk.Execute(params);
+diff --git a/xla/backends/cpu/runtime/thunk_executor.h b/xla/backends/cpu/runtime/thunk_executor.h
+index c60f8e85..1f15c47b 100644
+--- a/xla/backends/cpu/runtime/thunk_executor.h
++++ b/xla/backends/cpu/runtime/thunk_executor.h
+@@ -24,7 +24,6 @@ limitations under the License.
+ #include <string>
+ #include <type_traits>
+ #include <utility>
+-#include <vector>
+ 
+ #include "absl/base/optimization.h"
+ #include "absl/base/thread_annotations.h"
+@@ -225,6 +224,11 @@ class ThunkExecutor {
+   static tsl::AsyncValueRef<ExecuteEvent> TracedExecute(
+       Thunk& thunk, const Thunk::ExecuteParams& params);
+ 
++  // Executes given `thunk` directly on the current thread (with profiling
++  // annotations when active), without bouncing via `host_callback_runner`.
++  static tsl::AsyncValueRef<ExecuteEvent> TracedExecuteDirect(
++      Thunk& thunk, const Thunk::ExecuteParams& params);
++
+   // Executes thunks sequentially starting from the first thunk in the
+   // sequence.
+   tsl::AsyncValueRef<ExecuteEvent> ExecuteSequential(
+diff --git a/xla/pjrt/cpu/BUILD b/xla/pjrt/cpu/BUILD
+index 447a047b..b0d5ae61 100644
+--- a/xla/pjrt/cpu/BUILD
++++ b/xla/pjrt/cpu/BUILD
+@@ -194,6 +194,7 @@ cc_library(
+         "//xla/backends/cpu:target_machine_options",
+         "//xla/backends/cpu/collectives:cpu_collectives",
+         "//xla/backends/cpu/runtime:buffer_allocations",
++        "//xla/backends/cpu/runtime:host_callback_runner",
+         "//xla/backends/cpu/runtime:thread_pool_task_runner",
+         "//xla/backends/cpu/runtime:thunk",
+         "//xla/backends/cpu/runtime:thunk_executor",
+diff --git a/xla/pjrt/cpu/cpu_client.cc b/xla/pjrt/cpu/cpu_client.cc
+index e8f98911..aeb2e003 100644
+--- a/xla/pjrt/cpu/cpu_client.cc
++++ b/xla/pjrt/cpu/cpu_client.cc
+@@ -53,6 +53,7 @@ limitations under the License.
+ #include "xla/backends/cpu/collectives/cpu_collectives.h"
+ #include "xla/backends/cpu/constant_allocation.h"
+ #include "xla/backends/cpu/runtime/buffer_allocations.h"
++#include "xla/backends/cpu/runtime/host_callback_runner.h"
+ #include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
+ #include "xla/backends/cpu/runtime/thunk.h"
+ #include "xla/backends/cpu/runtime/thunk_executor.h"
+@@ -1804,11 +1805,14 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
+     }
+   }
+ 
++  const bool synchronous =
++      options.execution_mode == ExecuteOptions::ExecutionMode::kSynchronous;
++
+   auto execute_thunks =
+       [cpu_executable, buffer_table = std::move(buffer_table),
+        wrapped_override_pool = std::move(wrapped_override_pool),
+        wrapped_override_device = std::move(wrapped_override_device),
+-       run_options = std::move(run_options), ftz]() mutable
++       run_options = std::move(run_options), ftz, synchronous]() mutable
+       -> absl::StatusOr<tsl::AsyncValueRef<cpu::Thunk::ExecuteEvent>> {
+     // Set denormal and rounding behavior to match the default TF
+     // ThreadPool behavior, unless xla_cpu_ftz is disabled.
+@@ -1859,6 +1863,11 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
+                                               ? intra_op_thread_pool->getPool()
+                                               : nullptr);
+ 
++    std::optional<cpu::CallerHostCallbackRunner> host_callback_runner;
++    if (synchronous) {
++      host_callback_runner.emplace();
++    }
++
+     cpu::Thunk::ExecuteParams execute_params = {
+         cpu_executable->function_library(),
+         &allocations,
+@@ -1874,6 +1883,9 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
+         static_cast<uint64_t>(static_cast<uint32_t>(run_options.rng_seed())),
+         run_options.custom_options(),
+     };
++    if (host_callback_runner.has_value()) {
++      execute_params.host_callback_runner = &*host_callback_runner;
++    }
+ 
+     auto thunks_execute_event =
+         cpu_executable->thunks().Execute(execute_params);
+@@ -1884,7 +1896,11 @@ PjRtRawLoadedExecutable::RawExecuteResult CpuPjRtRawLoadedExecutable::Execute(
+           {{"run_id", run_options.run_id().ToInt()},
+            {"device_ordinal", run_options.device_ordinal()}});
+     });
+-    tsl::BlockUntilReady(thunks_execute_event);
++    if (host_callback_runner.has_value()) {
++      host_callback_runner->WaitUntilReady(thunks_execute_event);
++    } else {
++      tsl::BlockUntilReady(thunks_execute_event);
++    }
+     return thunks_execute_event;
+   };
+ 
