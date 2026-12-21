@@ -341,6 +341,10 @@ archive_override(
         # Register the CUDA-only `__rime$kernel` native custom-call handler compiling planned Rime
         # kernels through XLA's CUDA CompilationProvider into native CustomKernelThunks.
         "//third_party:xla/rime_custom_kernel_handler.patch",
+        # Flatten tuple operands and results of `stablehlo.composite` calls when importing HLO with
+        # `flatten_computation_args_result_` so Shardy propagation accepts multi-output composites
+        # (upstream TODO b/354721812). Delete when upstream flattens composite calls in HloFunctionImporter.
+        "//third_party:xla/xla_composite_flatten_shardy.patch",
     ],
 )
 

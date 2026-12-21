@@ -1,0 +1,101 @@
+diff --git a/xla/hlo/translate/hlo_to_mhlo/hlo_function_importer.cc b/xla/hlo/translate/hlo_to_mhlo/hlo_function_importer.cc
+index 1d41521a..a91c6e84 100644
+--- a/xla/hlo/translate/hlo_to_mhlo/hlo_function_importer.cc
++++ b/xla/hlo/translate/hlo_to_mhlo/hlo_function_importer.cc
+@@ -1070,9 +1070,6 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
+                                          /*is_main=*/false));
+       mlir::Operation* new_operation;
+       if (instruction->is_composite()) {
+-        // TODO: b/354721812 -  Support flatten_computation_args_result_ flag
+-        // for composite calls
+-
+         mlir::DictionaryAttr frontend_attributes_attr =
+             builder_->getDictionaryAttr(frontend_attributes);
+         if (frontend_attributes.empty() ||
+@@ -1117,14 +1114,27 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
+         int32_t version = std::stoi(
+             frontend_attributes_map.find("composite.version")->second);
+ 
++        auto attach_composite_attrs = [&](mlir::Operation* op) {
++          op->setAttr("composite_attributes", composite_attributes);
++          for (const auto& attr : attributes) {
++            op->setAttr(attr.getName(), attr.getValue());
++          }
++        };
++        if (!flatten_computation_args_result_) {
++          new_operation = mlir::stablehlo::CompositeOp::create(
++              *func_builder, loc, result_type, operands, name, {},
++              decomposition, version);
++          attach_composite_attrs(new_operation);
++          return new_operation;
++        }
++        llvm::SmallVector<Value> flattened_operands = FlattenTupleValues(
++            func_builder, loc, operands, function.getNumArguments());
+         new_operation = mlir::stablehlo::CompositeOp::create(
+-            *func_builder, loc, result_type, operands, name, {}, decomposition,
+-            version);
+-        new_operation->setAttr("composite_attributes", composite_attributes);
+-        for (const auto& attr : attributes) {
+-          new_operation->setAttr(attr.getName(), attr.getValue());
+-        }
+-        return new_operation;
++            *func_builder, loc, function.getResultTypes(), flattened_operands,
++            name, {}, decomposition, version);
++        attach_composite_attrs(new_operation);
++        return CreateTupleFromOpResults(func_builder, loc, new_operation,
++                                        result_type);
+       }
+ 
+       // Shardy currently requires roundtripping passes after HW specific passes
+diff --git a/xla/service/spmd/shardy/shardy_xla_pass_test.cc b/xla/service/spmd/shardy/shardy_xla_pass_test.cc
+index 6a8c0e44..b31f7c91 100644
+--- a/xla/service/spmd/shardy/shardy_xla_pass_test.cc
++++ b/xla/service/spmd/shardy/shardy_xla_pass_test.cc
+@@ -3500,6 +3500,47 @@ TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
+   EXPECT_EQ(add->get_frontend_attribute("_xla_other_attribute"), "keep_me");
+ }
+ 
++TEST_P(ShardyXLATest, MultiOutputCompositeFlattensForShardyPropagation) {
++  const char* const hloString = R"(
++    HloModule multi_output_composite_module, num_partitions=4,
++      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2, "y"=2]>}}
++
++    %decomp (x: f32[8,4]) -> (f32[8,4], s32[8,4], f32[8,4]) {
++      %x = f32[8,4]{1,0} parameter(0)
++      %neg = f32[8,4]{1,0} negate(%x)
++      %idx = s32[8,4]{1,0} convert(%x)
++      ROOT %res = (f32[8,4]{1,0}, s32[8,4]{1,0}, f32[8,4]{1,0}) tuple(%neg, %idx, %x)
++    }
++
++    ENTRY %main {
++      %p0 = f32[8,4]{1,0} parameter(0),
++        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"x\"}, {\"y\"}]>"}
++      %comp = (f32[8,4]{1,0}, s32[8,4]{1,0}, f32[8,4]{1,0}) call(%p0),
++        to_apply=%decomp, is_composite=true,
++        frontend_attributes={composite.attributes="{k = 4 : i64}",composite.name="rime.router",composite.version="1"}
++      %g0 = f32[8,4]{1,0} get-tuple-element(%comp), index=0
++      %g1 = s32[8,4]{1,0} get-tuple-element(%comp), index=1
++      %g2 = f32[8,4]{1,0} get-tuple-element(%comp), index=2
++      %sum = f32[8,4]{1,0} add(%g0, %g2)
++      ROOT %out = (f32[8,4]{1,0}, s32[8,4]{1,0}) tuple(%sum, %g1)
++    })";
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(hloString));
++  runShardyWithSdyImport(module.get());
++
++  const HloInstruction* comp = nullptr;
++  for (const HloInstruction* inst :
++       module->entry_computation()->instructions()) {
++    if (inst->opcode() == HloOpcode::kCall && inst->is_composite()) {
++      comp = inst;
++    }
++  }
++  ASSERT_NE(comp, nullptr);
++  EXPECT_TRUE(comp->shape().IsTuple());
++  EXPECT_EQ(comp->shape().tuple_shapes_size(), 3);
++  EXPECT_EQ(comp->get_frontend_attribute("composite.name"), "rime.router");
++}
++
+ // NOLINTEND(misc-override-with-different-visibility)
+ 
+ INSTANTIATE_TEST_SUITE_P(

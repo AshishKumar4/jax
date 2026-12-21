@@ -2163,7 +2163,7 @@ class LayoutInTypesTest(jtu.JaxTestCase):
       compiled(x_deleted)
 
     w_const.delete()
-    with self.assertRaisesRegex(RuntimeError, 'Array has been deleted.'):
+    with self.assertRaisesRegex(ValueError, 'Array has been deleted.'):
       compiled(x_match)
 
 
