@@ -1,0 +1,15 @@
+module(
+    name = "rime_xla",
+    version = "0.1.4",
+)
+
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.25")
+
+rime_xla_ext = use_extension("//:rime_xla_fetch.bzl", "rime_xla_ext")
+use_repo(
+    rime_xla_ext,
+    "rime_xla_linux_x86_64",
+    "rime_xla_linux_aarch64",
+    "rime_xla_macos_aarch64",
+)

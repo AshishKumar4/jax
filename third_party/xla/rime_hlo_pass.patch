@@ -1,0 +1,1743 @@
+diff --git a/xla/backends/gpu/BUILD b/xla/backends/gpu/BUILD
+index 83e64fe6..3c262ae5 100644
+--- a/xla/backends/gpu/BUILD
++++ b/xla/backends/gpu/BUILD
+@@ -737,8 +737,10 @@ cc_library(
+         "//xla/backends/gpu/hlo/transforms:cudnn_pad_for_convolutions",
+         "//xla/backends/gpu/hlo/transforms:cudnn_simplify_padding",
+         "//xla/backends/gpu/hlo/transforms:ragged_dot_cudnn_support",
++        "//xla/backends/gpu/hlo/transforms:rime_composite_rewriter",
+         "//xla/backends/gpu/hlo/transforms:triangular_solve_rewriter",
+         "//xla/backends/gpu/libraries/cub:cub_sort_thunk_emitter_registration",
++        "//xla/backends/gpu/libraries/rime:rime_xla_bridge",
+         "//xla/backends/gpu/target_lowering:nvptx_backend",
+         "//xla/backends/gpu/target_lowering:ptx_compile_options_from_debug_options",
+         "//xla/backends/gpu/target_lowering:target_constants",
+diff --git a/xla/backends/gpu/gpu_compiler.cc b/xla/backends/gpu/gpu_compiler.cc
+index eecd740d..3b16bbe5 100644
+--- a/xla/backends/gpu/gpu_compiler.cc
++++ b/xla/backends/gpu/gpu_compiler.cc
+@@ -800,7 +800,7 @@ Decision IsScaledDotSupportedByBackend(const HloInstruction* instr,
+ }
+ 
+ absl::Status RunOptimizationPasses(
+-    const GpuCompiler& compiler, HloModule* hlo_module,
++    GpuCompiler& compiler, HloModule* hlo_module,
+     const GpuTargetConfig& gpu_target_config,
+     const AlgebraicSimplifierOptions& layout_insensitive_algsimp_opts,
+     se::StreamExecutor* absl_nullable stream_exec,
+@@ -918,6 +918,9 @@ absl::Status RunOptimizationPasses(
+ 
+   pipeline.AddPass<DynamicIndexSplitter>();
+ 
++  ABSL_RETURN_IF_ERROR(compiler.AddBackendSpecificPreInlinePasses(
++      &pipeline, *hlo_module, gpu_target_config, stream_exec));
++
+   pipeline.AddPass<CallInliner>(
+       /*single_call_site=*/false,
+       /*composites_to_preserve=*/absl::flat_hash_set<std::string>());
+@@ -2816,6 +2819,16 @@ GpuCompiler::CompileToBackendResult(
+     xla::cpu::TargetMachineOptions cpu_target_machine_options =
+         gpu_topology.host_target_machine_options().value();
+ 
++    absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++        cuda_compilation_provider = absl::UnimplementedError(
++            "CUDA CompilationProvider is not available on this backend");
++    if (gpu_topology.gpu_target_config()
++            .device_description.gpu_compute_capability()
++            .IsCuda()) {
++      cuda_compilation_provider = GetCudaCompilationProvider(
++          module->config().debug_options(), stream_exec);
++    }
++
+     ABSL_ASSIGN_OR_RETURN(
+         compile_module_results,
+         CompileModuleToThunks(
+@@ -2823,7 +2836,7 @@ GpuCompiler::CompileToBackendResult(
+             gpu_topology, alias_info.get(),
+             std::move(buffer_size_bytes_function), llvm_options_lock,
+             &kernel_compiler, std::move(cpu_target_machine_options),
+-            &mlir_context_pool_));
++            &mlir_context_pool_, cuda_compilation_provider));
+ 
+     backend_result.binary = std::move(compile_module_results.constants_binary);
+   }
+diff --git a/xla/backends/gpu/gpu_compiler.h b/xla/backends/gpu/gpu_compiler.h
+index d438033f..2a149ad3 100644
+--- a/xla/backends/gpu/gpu_compiler.h
++++ b/xla/backends/gpu/gpu_compiler.h
+@@ -65,6 +65,10 @@ limitations under the License.
+ #include "xla/util.h"
+ #include "xla/xla.pb.h"
+ 
++namespace stream_executor::cuda {
++class CompilationProvider;
++}  // namespace stream_executor::cuda
++
+ namespace xla {
+ namespace gpu {
+ 
+@@ -161,6 +165,15 @@ class GpuCompiler : public LLVMCompiler {
+   // Clears the MLIR context pool.
+   void ClearMlirContextPool();
+ 
++  // Adds backend-specific passes to run post-SPMD immediately before
++  // `CallInliner` (e.g., CUDA-only composite lowering).
++  virtual absl::Status AddBackendSpecificPreInlinePasses(
++      HloPassPipeline* pipeline, const HloModule& hlo_module,
++      const GpuTargetConfig& gpu_target_config,
++      se::StreamExecutor* absl_nullable stream_exec) {
++    return absl::OkStatus();
++  }
++
+  protected:
+   struct BackendCompileResult {
+     std::string asm_text;
+@@ -191,6 +204,15 @@ class GpuCompiler : public LLVMCompiler {
+       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
+       const MultiProcessKeyValueStore& key_value_store);
+ 
++  // Returns the backend's active CUDA CompilationProvider when compiling for
++  // CUDA, or an Unimplemented error on non-CUDA backends.
++  virtual absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++  GetCudaCompilationProvider(const DebugOptions& debug_options,
++                             se::StreamExecutor* absl_nullable stream_exec) {
++    return absl::UnimplementedError(
++        "CUDA CompilationProvider is not available on this backend");
++  }
++
+   // Runs cuDNN fusion and custom call compiler passes.
+   virtual absl::Status RunCudnnCompilerPasses(
+       HloModule* module, se::StreamExecutor* stream_exec,
+diff --git a/xla/backends/gpu/hlo/gpu_pipeline.cc b/xla/backends/gpu/hlo/gpu_pipeline.cc
+index f55beaa0..09090776 100644
+--- a/xla/backends/gpu/hlo/gpu_pipeline.cc
++++ b/xla/backends/gpu/hlo/gpu_pipeline.cc
+@@ -42,7 +42,7 @@ void AppendPreSPMDPartitionerPasses(
+   pipeline.AppendPass("composite-rewriter");
+   pipeline.AppendPass("convert-memory-placement-to-internal-annotations");
+   pipeline.AppendPass("flatten-call-graph");
+-  pipeline.AppendPass("call-inliner");
++  pipeline.AppendPass("call-inliner", {{"preserve_composite_prefix", "rime."}});
+   // ZeroSizedHloElimination replaces zero-sized ops with constants and
+   // GpuAlgebraicSimplifier folds those constants into users.
+   pipeline.AppendPass("zero_sized_hlo_elimination");
+diff --git a/xla/backends/gpu/hlo/transforms/BUILD b/xla/backends/gpu/hlo/transforms/BUILD
+index a9a616f8..ba335e6d 100644
+--- a/xla/backends/gpu/hlo/transforms/BUILD
++++ b/xla/backends/gpu/hlo/transforms/BUILD
+@@ -3057,6 +3057,37 @@ cc_library(
+     ],
+ )
+ 
++cc_library(
++    name = "rime_composite_rewriter",
++    srcs = ["rime_composite_rewriter.cc"],
++    hdrs = ["rime_composite_rewriter.h"],
++    tags = [
++        "cuda-only",
++        "gpu",
++    ],
++    deps = [
++        "//xla:shape_util",
++        "//xla:xla_data_proto_cc",
++        "//xla/backends/gpu/libraries/rime:rime_xla_bridge",
++        "//xla/hlo/ir:hlo",
++        "//xla/hlo/pass:hlo_pass",
++        "//xla/service/gpu:backend_configs_cc",
++        "//xla/stream_executor:device_description",
++        "@com_google_absl//absl/container:flat_hash_map",
++        "@com_google_absl//absl/container:flat_hash_set",
++        "@com_google_absl//absl/log",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@llvm-project//llvm:Support",
++        "@llvm-project//mlir:AsmParser",
++        "@llvm-project//mlir:IR",
++        "@llvm-project//mlir:Support",
++        "@rime_xla//:rime_xla",
++    ],
++)
++
+ xla_cc_test(
+     name = "rename_fusions_test",
+     srcs = ["rename_fusions_test.cc"],
+diff --git a/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
+new file mode 100644
+index 00000000..013dac08
+--- /dev/null
++++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
+@@ -0,0 +1,1237 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h"
++
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <string>
++#include <utility>
++#include <variant>
++#include <vector>
++
++#include "absl/container/flat_hash_map.h"
++#include "absl/container/flat_hash_set.h"
++#include "absl/log/log.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/escaping.h"
++#include "absl/strings/match.h"
++#include "absl/strings/numbers.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "mlir/AsmParser/AsmParser.h"
++#include "mlir/IR/Attributes.h"
++#include "mlir/IR/BuiltinAttributes.h"
++#include "mlir/IR/MLIRContext.h"
++#include "mlir/Support/LLVM.h"
++#include "rime_xla_wire.hpp"
++#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
++#include "xla/hlo/ir/hlo_casting_utils.h"
++#include "xla/hlo/ir/hlo_computation.h"
++#include "xla/hlo/ir/hlo_instruction.h"
++#include "xla/hlo/ir/hlo_instructions.h"
++#include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/layout_util.h"
++#include "xla/service/gpu/backend_configs.pb.h"
++#include "xla/shape.h"
++#include "xla/shape_util.h"
++#include "xla/xla_data.pb.h"
++
++namespace xla::gpu {
++namespace {
++
++constexpr absl::string_view kRimeCompositePrefix = "rime.";
++constexpr absl::string_view kCompositeAttrPrefix = "composite.";
++
++absl::StatusOr<int64_t> ExtractSignedInt64(mlir::IntegerAttr attr,
++                                           absl::string_view key) {
++  const llvm::APInt val = attr.getValue();
++  if (val.getBitWidth() > 64) {
++    return absl::UnimplementedError(absl::StrCat(
++        "Integer width ", val.getBitWidth(),
++        " exceeds 64 bits in Rime composite attribute '", key, "'"));
++  }
++  if (attr.getType().isUnsignedInteger()) {
++    const uint64_t u = val.getZExtValue();
++    if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
++      return absl::UnimplementedError(absl::StrCat(
++          "Unsigned integer exceeds int64_t range in Rime composite attribute '",
++          key, "'"));
++    }
++    return static_cast<int64_t>(u);
++  }
++  return val.getSExtValue();
++}
++
++absl::StatusOr<std::vector<rime::xla_wire::NamedAttr>> ParseCompositeAttrs(
++    absl::string_view raw_attrs) {
++  std::vector<rime::xla_wire::NamedAttr> out;
++  if (raw_attrs.empty() || raw_attrs == "{}") {
++    return out;
++  }
++  mlir::MLIRContext context;
++  mlir::Attribute parsed = mlir::parseAttribute(raw_attrs, &context);
++  if (!parsed) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Malformed composite.attributes MLIR dict: ", raw_attrs));
++  }
++  auto dict = mlir::dyn_cast<mlir::DictionaryAttr>(parsed);
++  if (!dict) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Expected DictionaryAttr in composite.attributes: ",
++                     raw_attrs));
++  }
++  out.reserve(dict.size());
++  for (mlir::NamedAttribute entry : dict) {
++    std::string key = entry.getName().str();
++    mlir::Attribute val = entry.getValue();
++    if (auto b = mlir::dyn_cast<mlir::BoolAttr>(val)) {
++      out.push_back({std::move(key), b.getValue()});
++    } else if (auto i = mlir::dyn_cast<mlir::IntegerAttr>(val)) {
++      ABSL_ASSIGN_OR_RETURN(int64_t v, ExtractSignedInt64(i, key));
++      out.push_back({std::move(key), v});
++    } else if (auto f = mlir::dyn_cast<mlir::FloatAttr>(val)) {
++      mlir::Type fty = f.getType();
++      if (!fty.isF16() && !fty.isBF16() && !fty.isF32() && !fty.isF64()) {
++        return absl::UnimplementedError(absl::StrCat(
++            "Unsupported float type in Rime composite attribute '", key, "'"));
++      }
++      out.push_back({std::move(key), f.getValueAsDouble()});
++    } else if (auto s = mlir::dyn_cast<mlir::StringAttr>(val)) {
++      out.push_back({std::move(key), s.getValue().str()});
++    } else if (auto arr = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(val)) {
++      std::vector<int64_t> xs(arr.asArrayRef().begin(), arr.asArrayRef().end());
++      out.push_back({std::move(key), std::move(xs)});
++    } else if (auto arr = mlir::dyn_cast<mlir::ArrayAttr>(val)) {
++      std::vector<int64_t> xs;
++      xs.reserve(arr.size());
++      for (mlir::Attribute elem : arr) {
++        if (mlir::isa<mlir::BoolAttr>(elem)) {
++          return absl::UnimplementedError(absl::StrCat(
++              "Boolean array element unsupported in Rime composite attribute '",
++              key, "'"));
++        }
++        auto ei = mlir::dyn_cast<mlir::IntegerAttr>(elem);
++        if (!ei) {
++          return absl::UnimplementedError(absl::StrCat(
++              "Non-integer array element in Rime composite attribute '", key,
++              "'"));
++        }
++        ABSL_ASSIGN_OR_RETURN(int64_t v, ExtractSignedInt64(ei, key));
++        xs.push_back(v);
++      }
++      out.push_back({std::move(key), std::move(xs)});
++    } else {
++      return absl::UnimplementedError(
++          absl::StrCat("Unsupported MLIR attribute kind for Rime composite "
++                       "attribute '",
++                       key, "'"));
++    }
++  }
++  return out;
++}
++
++absl::StatusOr<Shape> ApplyMinorToMajorLayout(
++    const Shape& base, const std::vector<uint32_t>& minor_to_major) {
++  if (!base.IsArray()) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Cannot apply array layout to ", base.ToString(true)));
++  }
++  Shape out = base;
++  if (minor_to_major.empty()) {
++    LayoutUtil::SetToDefaultLayout(&out);
++    return out;
++  }
++  if (static_cast<int64_t>(minor_to_major.size()) != out.dimensions().size()) {
++    return absl::InvalidArgumentError(absl::StrCat(
++        "Rime layout rank ", minor_to_major.size(), " does not match shape ",
++        out.ToString(true)));
++  }
++  std::vector<int64_t> m2m;
++  m2m.reserve(minor_to_major.size());
++  for (uint32_t d : minor_to_major) {
++    m2m.push_back(static_cast<int64_t>(d));
++  }
++  *out.mutable_layout() = LayoutUtil::MakeLayout(m2m);
++  ABSL_RETURN_IF_ERROR(LayoutUtil::ValidateLayoutInShape(out));
++  return out;
++}
++
++bool IsRimeCompositeCall(const HloInstruction* instruction) {
++  if (instruction->opcode() != HloOpcode::kCall ||
++      !instruction->is_composite() || !instruction->has_frontend_attributes()) {
++    return false;
++  }
++  std::optional<std::string> composite_name =
++      instruction->get_frontend_attribute("composite.name");
++  return composite_name.has_value() &&
++         absl::StartsWith(*composite_name, kRimeCompositePrefix);
++}
++
++bool SameSharding(const HloInstruction* a, const HloInstruction* b) {
++  if (a->has_sharding() != b->has_sharding()) {
++    return false;
++  }
++  return !a->has_sharding() || a->sharding() == b->sharding();
++}
++
++absl::flat_hash_map<std::string, std::string> NonCompositeFrontendAttributes(
++    const HloInstruction* inst) {
++  absl::flat_hash_map<std::string, std::string> attrs;
++  if (!inst->has_frontend_attributes()) {
++    return attrs;
++  }
++  for (const auto& [k, v] : inst->frontend_attributes().map()) {
++    if (!absl::StartsWith(k, kCompositeAttrPrefix)) {
++      attrs.emplace(k, v);
++    }
++  }
++  return attrs;
++}
++
++bool SameNonCompositeFrontendAttributes(const HloInstruction* a,
++                                        const HloInstruction* b) {
++  return NonCompositeFrontendAttributes(a) == NonCompositeFrontendAttributes(b);
++}
++
++bool SamePlacementAndAttrs(const HloInstruction* ref,
++                           const HloInstruction* other) {
++  return SameSharding(ref, other) &&
++         SameNonCompositeFrontendAttributes(ref, other);
++}
++
++bool HasLocalityDomainStreamAnnotation(const HloInstruction* inst) {
++  std::optional<std::string> ann =
++      inst->get_frontend_attribute("_xla_stream_annotation");
++  return ann.has_value() && absl::StartsWith(*ann, "locality_domain");
++}
++
++const rime::xla_wire::NamedAttr* FindAttr(
++    const std::vector<rime::xla_wire::NamedAttr>& attrs,
++    absl::string_view key) {
++  for (const rime::xla_wire::NamedAttr& a : attrs) {
++    if (a.key == key) {
++      return &a;
++    }
++  }
++  return nullptr;
++}
++
++void UpsertAttr(std::vector<rime::xla_wire::NamedAttr>& attrs,
++                absl::string_view key, rime::xla_wire::AttrValue value) {
++  for (rime::xla_wire::NamedAttr& a : attrs) {
++    if (a.key == key) {
++      a.value = std::move(value);
++      return;
++    }
++  }
++  attrs.push_back({std::string(key), std::move(value)});
++}
++
++bool GetBoolAttr(const std::vector<rime::xla_wire::NamedAttr>& attrs,
++                 absl::string_view key, bool default_val) {
++  if (const rime::xla_wire::NamedAttr* a = FindAttr(attrs, key); a != nullptr) {
++    if (const auto* b = std::get_if<bool>(&a->value); b != nullptr) {
++      return *b;
++    }
++  }
++  return default_val;
++}
++
++std::optional<std::string> OutputDTypeTag(PrimitiveType ty) {
++  switch (ty) {
++    case F32:
++      return std::string("f32");
++    case BF16:
++      return std::string("bf16");
++    case F16:
++      return std::string("f16");
++    default:
++      return std::nullopt;
++  }
++}
++
++struct CompositeMetadata {
++  std::string name;
++  uint32_t version = 0;
++  std::vector<rime::xla_wire::NamedAttr> attrs;
++};
++
++absl::StatusOr<std::optional<CompositeMetadata>> ParseRimeCompositeMetadata(
++    const HloInstruction* call) {
++  CompositeMetadata meta;
++  meta.name = *call->get_frontend_attribute("composite.name");
++  if (std::optional<std::string> ver_str =
++          call->get_frontend_attribute("composite.version");
++      ver_str.has_value()) {
++    uint32_t parsed_ver = 0;
++    if (!absl::SimpleAtoi(*ver_str, &parsed_ver)) {
++      return absl::InvalidArgumentError(
++          absl::StrCat("Invalid composite.version '", *ver_str, "' on ",
++                       meta.name));
++    }
++    meta.version = parsed_ver;
++  }
++  if (std::optional<std::string> attrs_str =
++          call->get_frontend_attribute("composite.attributes");
++      attrs_str.has_value()) {
++    absl::StatusOr<std::vector<rime::xla_wire::NamedAttr>> attrs =
++        ParseCompositeAttrs(*attrs_str);
++    if (absl::IsUnimplemented(attrs.status())) {
++      VLOG(2) << "Rime declined " << meta.name << ": " << attrs.status();
++      return std::nullopt;
++    }
++    ABSL_RETURN_IF_ERROR(attrs.status());
++    meta.attrs = std::move(*attrs);
++  }
++  return meta;
++}
++
++// Optionally consumes a single final `convert(f32_tail -> bf16|f16)` on an F32
++// epilogue result (matching Rime's single final store cast).
++HloInstruction* MaybeTrailingNarrowConvert(HloInstruction* tail,
++                                           const HloInstruction* ref) {
++  if (tail->IsRoot() || tail->user_count() != 1) {
++    return nullptr;
++  }
++  HloInstruction* conv = tail->users().front();
++  if (conv->opcode() != HloOpcode::kConvert || conv->HasSideEffect() ||
++      !conv->control_predecessors().empty() ||
++      !conv->control_successors().empty() || !SamePlacementAndAttrs(ref, conv) ||
++      !conv->shape().IsArray() ||
++      conv->shape().dimensions() != tail->shape().dimensions() ||
++      (conv->shape().element_type() != BF16 &&
++       conv->shape().element_type() != F16) ||
++      !rime_bridge::TensorDescFromShape(conv->shape()).ok()) {
++    return nullptr;
++  }
++  return conv;
++}
++
++struct FusableSwigluInfo {
++  bool accurate = false;
++  bool uses_pdl = false;
++};
++
++// Matches `rime.swiglu(layout="packed", backward=false)` consuming an F32
++// GEMM output (no intermediate BF16/F16 rounding lost relative to Rime's F32
++// SwiGLU epilogue).
++std::optional<FusableSwigluInfo> TryMatchFusableSwiglu(
++    const HloInstruction* producer, const HloInstruction* cand) {
++  if (!IsRimeCompositeCall(cand) || cand->HasSideEffect() ||
++      cand->operand_count() != 1 || cand->operand(0) != producer ||
++      !cand->control_predecessors().empty() ||
++      !cand->control_successors().empty() ||
++      !SamePlacementAndAttrs(producer, cand) || !cand->shape().IsArray() ||
++      producer->shape().element_type() != F32 ||
++      cand->shape().element_type() != F32 ||
++      !rime_bridge::TensorDescFromShape(cand->shape()).ok()) {
++    return std::nullopt;
++  }
++  auto meta_or = ParseRimeCompositeMetadata(cand);
++  if (!meta_or.ok() || !meta_or->has_value()) {
++    return std::nullopt;
++  }
++  const CompositeMetadata& meta = **meta_or;
++  if (meta.name != "rime.swiglu" || meta.version != 1) {
++    return std::nullopt;
++  }
++  bool saw_packed = false;
++  bool saw_forward = false;
++  FusableSwigluInfo info;
++  for (const rime::xla_wire::NamedAttr& a : meta.attrs) {
++    if (a.key == "layout") {
++      const auto* s = std::get_if<std::string>(&a.value);
++      if (s == nullptr || *s != "packed") return std::nullopt;
++      saw_packed = true;
++    } else if (a.key == "backward") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr || *b) return std::nullopt;
++      saw_forward = true;
++    } else if (a.key == "accurate") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      info.accurate = *b;
++    } else if (a.key == "uses_pdl") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      info.uses_pdl = *b;
++    } else if (a.key == "threads_per_block") {
++      const auto* v = std::get_if<int64_t>(&a.value);
++      if (v == nullptr || *v != 0) return std::nullopt;
++    } else if (a.key == "row_width_hint") {
++      if (!std::holds_alternative<int64_t>(a.value)) return std::nullopt;
++    } else {
++      return std::nullopt;
++    }
++  }
++  if (!saw_packed || !saw_forward) {
++    return std::nullopt;
++  }
++  return info;
++}
++
++struct FusableBlockQuantizeInfo {
++  std::string format;  // "mxfp8" or "nvfp4"
++  std::optional<double> tensor_scale;
++  bool tiled_scales = false;
++  bool fused_gated_swiglu = false;
++  bool accurate = false;
++  bool uses_pdl = false;
++};
++
++// Matches `rime.block_quantize` directly consuming an F32 producer (no
++// intermediate BF16/F16 rounding lost relative to Rime's F32 quantizing
++// epilogue).
++std::optional<FusableBlockQuantizeInfo> TryMatchFusableBlockQuantize(
++    const HloInstruction* producer, const HloInstruction* cand,
++    bool allow_fused_swiglu) {
++  if (!IsRimeCompositeCall(cand) || cand->HasSideEffect() ||
++      cand->operand_count() != 1 || cand->operand(0) != producer ||
++      producer->shape().element_type() != F32 ||
++      !cand->control_predecessors().empty() ||
++      !cand->control_successors().empty() ||
++      !SamePlacementAndAttrs(producer, cand) || !cand->shape().IsTuple() ||
++      cand->shape().tuple_shapes().size() != 2 ||
++      !rime_bridge::TensorDescFromShape(cand->shape().tuple_shapes(0)).ok() ||
++      !rime_bridge::TensorDescFromShape(cand->shape().tuple_shapes(1)).ok()) {
++    return std::nullopt;
++  }
++  auto meta_or = ParseRimeCompositeMetadata(cand);
++  if (!meta_or.ok() || !meta_or->has_value()) {
++    return std::nullopt;
++  }
++  const CompositeMetadata& meta = **meta_or;
++  if (meta.name != "rime.block_quantize" || meta.version != 1) {
++    return std::nullopt;
++  }
++  FusableBlockQuantizeInfo info;
++  for (const rime::xla_wire::NamedAttr& a : meta.attrs) {
++    if (a.key == "format") {
++      const auto* s = std::get_if<std::string>(&a.value);
++      if (s == nullptr || (*s != "mxfp8" && *s != "nvfp4")) {
++        return std::nullopt;
++      }
++      info.format = *s;
++    } else if (a.key == "tensor_scale") {
++      const auto* d = std::get_if<double>(&a.value);
++      if (d == nullptr || !std::isfinite(*d) || *d <= 0.0) {
++        return std::nullopt;
++      }
++      info.tensor_scale = *d;
++    } else if (a.key == "transpose") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr || *b) return std::nullopt;
++    } else if (a.key == "keep_activation") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr || *b) return std::nullopt;
++    } else if (a.key == "tiled_scales") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      info.tiled_scales = *b;
++    } else if (a.key == "fused_gated_swiglu") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      info.fused_gated_swiglu = *b;
++    } else if (a.key == "accurate") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      info.accurate = *b;
++    } else if (a.key == "uses_pdl") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      info.uses_pdl = *b;
++    } else if (a.key == "threads_per_block") {
++      const auto* v = std::get_if<int64_t>(&a.value);
++      if (v == nullptr || *v != 0) return std::nullopt;
++    } else {
++      return std::nullopt;
++    }
++  }
++  if (info.format.empty()) {
++    return std::nullopt;
++  }
++  if (info.format == "nvfp4" && !info.tensor_scale.has_value()) {
++    return std::nullopt;
++  }
++  if (info.format == "mxfp8" && info.tensor_scale.has_value()) {
++    return std::nullopt;
++  }
++  if (info.fused_gated_swiglu && !allow_fused_swiglu) {
++    return std::nullopt;
++  }
++  return info;
++}
++
++// Matches exact F32 HLO `silu(x) = mul(x, logistic(x))` on an F32 producer.
++std::optional<std::vector<HloInstruction*>> TryMatchF32HloSilu(
++    HloInstruction* call) {
++  if (call->shape().element_type() != F32 || call->IsRoot() ||
++      call->user_count() != 2) {
++    return std::nullopt;
++  }
++  auto is_plain = [&](const HloInstruction* inst, HloOpcode op) {
++    return inst->opcode() == op && !inst->HasSideEffect() &&
++           inst->control_predecessors().empty() &&
++           inst->control_successors().empty() &&
++           SamePlacementAndAttrs(call, inst);
++  };
++  HloInstruction* u0 = call->users()[0];
++  HloInstruction* u1 = call->users()[1];
++  HloInstruction* sig = nullptr;
++  HloInstruction* mul = nullptr;
++  if (is_plain(u0, HloOpcode::kLogistic) &&
++      is_plain(u1, HloOpcode::kMultiply)) {
++    sig = u0;
++    mul = u1;
++  } else if (is_plain(u1, HloOpcode::kLogistic) &&
++             is_plain(u0, HloOpcode::kMultiply)) {
++    sig = u1;
++    mul = u0;
++  } else {
++    return std::nullopt;
++  }
++  if (sig->IsRoot() || sig->user_count() != 1 || sig->users().front() != mul ||
++      sig->operand(0) != call) {
++    return std::nullopt;
++  }
++  bool mul_operands_match =
++      (mul->operand(0) == call && mul->operand(1) == sig) ||
++      (mul->operand(0) == sig && mul->operand(1) == call);
++  if (!mul_operands_match || !ShapeUtil::Compatible(mul->shape(), call->shape())) {
++    return std::nullopt;
++  }
++  return std::vector<HloInstruction*>{sig, mul};
++}
++
++bool IsZeroConstantOrBroadcast(const HloInstruction* inst) {
++  const HloInstruction* cur = inst;
++  if (cur->opcode() == HloOpcode::kBroadcast) {
++    cur = cur->operand(0);
++  }
++  if (cur->opcode() == HloOpcode::kConvert) {
++    cur = cur->operand(0);
++  }
++  return cur->opcode() == HloOpcode::kConstant &&
++         cur->literal().IsAllFloat(0.0);
++}
++
++// Matches exact F32 HLO `relu(x)^2 = mul(max(x, 0), max(x, 0))` on an F32
++// producer.
++std::optional<std::vector<HloInstruction*>> TryMatchF32HloReluSq(
++    HloInstruction* call) {
++  if (call->shape().element_type() != F32 || call->IsRoot() ||
++      call->user_count() != 1) {
++    return std::nullopt;
++  }
++  auto is_plain = [&](const HloInstruction* inst) {
++    return !inst->HasSideEffect() && inst->control_predecessors().empty() &&
++           inst->control_successors().empty() &&
++           SamePlacementAndAttrs(call, inst);
++  };
++  HloInstruction* mx = call->users().front();
++  if (!is_plain(mx) || mx->opcode() != HloOpcode::kMaximum || mx->IsRoot() ||
++      mx->user_count() != 1 ||
++      !ShapeUtil::Compatible(mx->shape(), call->shape())) {
++    return std::nullopt;
++  }
++  HloInstruction* other =
++      mx->operand(0) == call ? mx->mutable_operand(1) : mx->mutable_operand(0);
++  if (!IsZeroConstantOrBroadcast(other)) {
++    return std::nullopt;
++  }
++  HloInstruction* sq = mx->users().front();
++  if (!is_plain(sq) || sq->opcode() != HloOpcode::kMultiply ||
++      sq->operand(0) != mx || sq->operand(1) != mx ||
++      !ShapeUtil::Compatible(sq->shape(), call->shape())) {
++    return std::nullopt;
++  }
++  return std::vector<HloInstruction*>{mx, sq};
++}
++
++// Extracts an exact F32 rank-1 `F32[expected_cols]` bias from
++// `broadcast(bias_f32, {1})` with zero intermediate narrowing converts.
++HloInstruction* ExtractExactF32ColBias(HloInstruction* cand,
++                                       int64_t expected_cols,
++                                       const HloInstruction* ref) {
++  if (cand->opcode() != HloOpcode::kBroadcast || cand->HasSideEffect() ||
++      !cand->control_predecessors().empty() ||
++      !cand->control_successors().empty() ||
++      !SamePlacementAndAttrs(ref, cand) || cand->dimensions().size() != 1 ||
++      cand->dimensions(0) != 1 || cand->shape().element_type() != F32) {
++    return nullptr;
++  }
++  HloInstruction* src = cand->mutable_operand(0);
++  if (src->shape().IsArray() && src->shape().dimensions().size() == 1 &&
++      src->shape().element_type() == F32 &&
++      src->shape().dimensions(0) == expected_cols &&
++      SameSharding(ref, src) &&
++      rime_bridge::TensorDescFromShape(src->shape()).ok()) {
++    return src;
++  }
++  return nullptr;
++}
++
++// Extracts a residual operand of `target_dtype` from an F32 add operand:
++// - when `target_dtype == F32`: the operand itself (must be F32)
++// - when `target_dtype == BF16|F16`: `convert(residual_of_target_dtype -> F32)`
++// matching Rime's epilogue contract `f32_acc + f32(residual_in_out_dtype)`.
++HloInstruction* ExtractResidualForOutDType(HloInstruction* add_operand,
++                                           PrimitiveType target_dtype,
++                                           const HloInstruction* call) {
++  if (add_operand == call || !add_operand->shape().IsArray() ||
++      add_operand->shape().dimensions() != call->shape().dimensions() ||
++      add_operand->shape().element_type() != F32) {
++    return nullptr;
++  }
++  HloInstruction* src = add_operand;
++  if (target_dtype != F32) {
++    if (add_operand->opcode() != HloOpcode::kConvert ||
++        add_operand->HasSideEffect() ||
++        !add_operand->control_predecessors().empty() ||
++        !add_operand->control_successors().empty() ||
++        !SamePlacementAndAttrs(call, add_operand)) {
++      return nullptr;
++    }
++    src = add_operand->mutable_operand(0);
++    if (src == call || !src->shape().IsArray() ||
++        src->shape().element_type() != target_dtype ||
++        src->shape().dimensions() != call->shape().dimensions()) {
++      return nullptr;
++    }
++  }
++  if (!SameSharding(call, src) ||
++      !rime_bridge::TensorDescFromShape(src->shape()).ok()) {
++    return nullptr;
++  }
++  return src;
++}
++
++absl::StatusOr<bool> TryRewriteRimeComposite(
++    HloComputation* computation, HloCallInstruction* call,
++    const rime::xla_wire::DeviceTarget& target,
++    absl::flat_hash_set<const HloInstruction*>& removed) {
++  if (!IsRimeCompositeCall(call)) {
++    return false;
++  }
++  if (call->HasSideEffect()) {
++    VLOG(2) << "Rime declined side-effecting composite "
++            << *call->get_frontend_attribute("composite.name");
++    return false;
++  }
++
++  ABSL_ASSIGN_OR_RETURN(std::optional<CompositeMetadata> maybe_meta,
++                        ParseRimeCompositeMetadata(call));
++  if (!maybe_meta.has_value()) {
++    return false;
++  }
++  const std::string composite_name = std::move(maybe_meta->name);
++  const uint32_t version = maybe_meta->version;
++  const std::vector<rime::xla_wire::NamedAttr> base_attrs =
++      std::move(maybe_meta->attrs);
++
++  // Build candidate fusion plans in priority order (most-fused first, unfused
++  // last) and consult `librime_xla.a` as the single source of truth for
++  // legality. Auto-fusion ONLY matches exact F32 epilogue chains whose
++  // intermediate rounding and floating-point addition order match Rime's
++  // epilogue contract (`(acc_f32 + bias_f32) + f32(residual)` -> single final
++  // cast or block-quantize), leaving BF16-rounded or differently-ordered chains
++  // intact.
++  struct FusionCandidate {
++    std::vector<HloInstruction*> fused_chain;
++    std::vector<HloInstruction*> extra_operands;
++    std::vector<rime::xla_wire::NamedAttr> attrs;
++    bool inplace_acc = false;
++  };
++  std::vector<FusionCandidate> candidates;
++
++  const bool is_locality_domain = HasLocalityDomainStreamAnnotation(call);
++  if (!is_locality_domain &&
++      (composite_name == "rime.gemm" || composite_name == "rime.grouped_gmm") &&
++      version == 1 && !call->IsRoot() &&
++      (call->user_count() == 1 || call->user_count() == 2) &&
++      call->control_predecessors().empty() &&
++      call->control_successors().empty() && call->shape().IsArray() &&
++      call->shape().dimensions().size() == 2 &&
++      call->shape().element_type() == F32 &&
++      rime_bridge::TensorDescFromShape(call->shape()).ok()) {
++    bool epilogue_eligible = true;
++    for (const rime::xla_wire::NamedAttr& a : base_attrs) {
++      if (a.key == "epilogue") {
++        const auto* s = std::get_if<std::string>(&a.value);
++        if (s == nullptr || (*s != "plain" && *s != "none")) {
++          epilogue_eligible = false;
++        }
++      } else if (a.key == "accumulate") {
++        const auto* b = std::get_if<bool>(&a.value);
++        if (b != nullptr && *b) {
++          epilogue_eligible = false;
++        }
++      } else if (a.key == "output_dtype") {
++        const auto* s = std::get_if<std::string>(&a.value);
++        if (s != nullptr && *s != "f32" && *s != "float32") {
++          epilogue_eligible = false;
++        }
++      }
++    }
++    const bool base_accurate = GetBoolAttr(base_attrs, "accurate", false);
++    const bool base_pdl = GetBoolAttr(base_attrs, "uses_pdl", false);
++    const bool base_tiled = GetBoolAttr(base_attrs, "tiled_scales", false);
++
++    auto append_f32_epilogue_candidates =
++        [&](const std::vector<HloInstruction*>& f32_chain,
++            const std::vector<HloInstruction*>& extra_ops,
++            const std::vector<rime::xla_wire::NamedAttr>& ep_attrs,
++            HloInstruction* f32_tail, bool prefix_accurate, bool prefix_pdl) {
++          // 1. Direct F32 -> `rime.block_quantize` (zero intermediate rounding).
++          if (!f32_tail->IsRoot() && f32_tail->user_count() == 1) {
++            HloInstruction* next = f32_tail->users().front();
++            if (auto bq = TryMatchFusableBlockQuantize(
++                    f32_tail, next, /*allow_fused_swiglu=*/false);
++                bq.has_value()) {
++              std::vector<HloInstruction*> q_chain = f32_chain;
++              q_chain.push_back(next);
++              std::vector<rime::xla_wire::NamedAttr> q_attrs = ep_attrs;
++              UpsertAttr(q_attrs, "output_dtype", bq->format);
++              if (base_tiled || bq->tiled_scales) {
++                UpsertAttr(q_attrs, "tiled_scales", true);
++              }
++              if (bq->tensor_scale.has_value()) {
++                UpsertAttr(q_attrs, "out_tensor_scale", *bq->tensor_scale);
++              }
++              if (prefix_accurate || bq->accurate) {
++                UpsertAttr(q_attrs, "accurate", true);
++              }
++              if (prefix_pdl || bq->uses_pdl) {
++                UpsertAttr(q_attrs, "uses_pdl", true);
++              }
++              candidates.push_back({std::move(q_chain), extra_ops,
++                                    std::move(q_attrs), /*inplace_acc=*/false});
++            }
++          }
++          // 2. Single final narrow cast F32 -> BF16/F16.
++          if (HloInstruction* narrow =
++                  MaybeTrailingNarrowConvert(f32_tail, call);
++              narrow != nullptr) {
++            if (auto dt = OutputDTypeTag(narrow->shape().element_type());
++                dt.has_value()) {
++              std::vector<HloInstruction*> n_chain = f32_chain;
++              n_chain.push_back(narrow);
++              std::vector<rime::xla_wire::NamedAttr> n_attrs = ep_attrs;
++              UpsertAttr(n_attrs, "output_dtype", *dt);
++              candidates.push_back({std::move(n_chain), extra_ops,
++                                    std::move(n_attrs), /*inplace_acc=*/false});
++            }
++          }
++          // 3. F32 epilogue output directly.
++          std::vector<rime::xla_wire::NamedAttr> f32_attrs = ep_attrs;
++          UpsertAttr(f32_attrs, "output_dtype", std::string("f32"));
++          candidates.push_back({f32_chain, extra_ops, std::move(f32_attrs),
++                                /*inplace_acc=*/false});
++        };
++
++    if (epilogue_eligible) {
++      if (auto silu_chain = TryMatchF32HloSilu(call); silu_chain.has_value()) {
++        std::vector<rime::xla_wire::NamedAttr> silu_attrs = base_attrs;
++        UpsertAttr(silu_attrs, "epilogue", std::string("silu"));
++        append_f32_epilogue_candidates(*silu_chain, {}, silu_attrs,
++                                       silu_chain->back(), base_accurate,
++                                       base_pdl);
++      } else if (call->user_count() == 1) {
++        HloInstruction* user1 = call->users().front();
++        if (auto swiglu = TryMatchFusableSwiglu(call, user1);
++            swiglu.has_value()) {
++          std::vector<rime::xla_wire::NamedAttr> swiglu_attrs = base_attrs;
++          UpsertAttr(swiglu_attrs, "epilogue", std::string("swiglu_packed"));
++          if (base_accurate || swiglu->accurate) {
++            UpsertAttr(swiglu_attrs, "accurate", true);
++          }
++          if (base_pdl || swiglu->uses_pdl) {
++            UpsertAttr(swiglu_attrs, "uses_pdl", true);
++          }
++          append_f32_epilogue_candidates(
++              {user1}, {}, swiglu_attrs, user1,
++              base_accurate || swiglu->accurate, base_pdl || swiglu->uses_pdl);
++        } else if (auto relu_sq_chain = TryMatchF32HloReluSq(call);
++                   relu_sq_chain.has_value()) {
++          std::vector<rime::xla_wire::NamedAttr> rs_attrs = base_attrs;
++          UpsertAttr(rs_attrs, "epilogue", std::string("relu_sq"));
++          append_f32_epilogue_candidates(*relu_sq_chain, {}, rs_attrs,
++                                         relu_sq_chain->back(), base_accurate,
++                                         base_pdl);
++        } else if (auto bq = TryMatchFusableBlockQuantize(
++                       call, user1, /*allow_fused_swiglu=*/true);
++                   bq.has_value()) {
++          std::vector<rime::xla_wire::NamedAttr> q_attrs = base_attrs;
++          if (bq->fused_gated_swiglu) {
++            UpsertAttr(q_attrs, "epilogue", std::string("swiglu_packed"));
++          }
++          UpsertAttr(q_attrs, "output_dtype", bq->format);
++          if (base_tiled || bq->tiled_scales) {
++            UpsertAttr(q_attrs, "tiled_scales", true);
++          }
++          if (bq->tensor_scale.has_value()) {
++            UpsertAttr(q_attrs, "out_tensor_scale", *bq->tensor_scale);
++          }
++          if (base_accurate || bq->accurate) {
++            UpsertAttr(q_attrs, "accurate", true);
++          }
++          if (base_pdl || bq->uses_pdl) {
++            UpsertAttr(q_attrs, "uses_pdl", true);
++          }
++          candidates.push_back({/*fused_chain=*/{user1},
++                                /*extra_operands=*/{},
++                                /*attrs=*/std::move(q_attrs),
++                                /*inplace_acc=*/false});
++        } else if (user1->opcode() == HloOpcode::kAdd &&
++                   user1->operand(0) != user1->operand(1) &&
++                   !user1->HasSideEffect() &&
++                   user1->control_predecessors().empty() &&
++                   user1->control_successors().empty() &&
++                   SamePlacementAndAttrs(call, user1) &&
++                   ShapeUtil::Compatible(user1->shape(), call->shape())) {
++          const int64_t cols = call->shape().dimensions(1);
++          HloInstruction* other1 = user1->operand(0) == call
++                                       ? user1->mutable_operand(1)
++                                       : user1->mutable_operand(0);
++          HloInstruction* bias =
++              (composite_name == "rime.gemm" && other1 != call)
++                  ? ExtractExactF32ColBias(other1, cols, call)
++                  : nullptr;
++          if (bias != nullptr) {
++            // Exact Rime order: `(acc_f32 + bias_f32) + f32(residual)`.
++            if (!user1->IsRoot() && user1->user_count() == 1) {
++              HloInstruction* user2 = user1->users().front();
++              if (user2->opcode() == HloOpcode::kAdd &&
++                  user2->operand(0) != user2->operand(1) &&
++                  !user2->HasSideEffect() &&
++                  user2->control_predecessors().empty() &&
++                  user2->control_successors().empty() &&
++                  SamePlacementAndAttrs(call, user2) &&
++                  ShapeUtil::Compatible(user2->shape(), call->shape())) {
++                HloInstruction* other2 = user2->operand(0) == user1
++                                             ? user2->mutable_operand(1)
++                                             : user2->mutable_operand(0);
++                if (other2 != call && other2 != user1) {
++                  if (HloInstruction* narrow =
++                          MaybeTrailingNarrowConvert(user2, call);
++                      narrow != nullptr) {
++                    PrimitiveType out_ty = narrow->shape().element_type();
++                    if (HloInstruction* res =
++                            ExtractResidualForOutDType(other2, out_ty, call);
++                        res != nullptr) {
++                      if (auto dt = OutputDTypeTag(out_ty); dt.has_value()) {
++                        std::vector<rime::xla_wire::NamedAttr> br_attrs =
++                            base_attrs;
++                        UpsertAttr(br_attrs, "epilogue",
++                                   std::string("bias_residual_add"));
++                        UpsertAttr(br_attrs, "output_dtype", *dt);
++                        candidates.push_back({{user1, user2, narrow},
++                                              {bias, res},
++                                              std::move(br_attrs),
++                                              /*inplace_acc=*/false});
++                      }
++                    }
++                  }
++                  if (HloInstruction* res_f32 =
++                          ExtractResidualForOutDType(other2, F32, call);
++                      res_f32 != nullptr) {
++                    std::vector<rime::xla_wire::NamedAttr> br_attrs =
++                        base_attrs;
++                    UpsertAttr(br_attrs, "epilogue",
++                               std::string("bias_residual_add"));
++                    UpsertAttr(br_attrs, "output_dtype", std::string("f32"));
++                    candidates.push_back({{user1, user2},
++                                          {bias, res_f32},
++                                          std::move(br_attrs),
++                                          /*inplace_acc=*/false});
++                  }
++                }
++              }
++            }
++            // Plain F32 bias epilogue (+ optional single final narrow/quant).
++            std::vector<rime::xla_wire::NamedAttr> b_attrs = base_attrs;
++            UpsertAttr(b_attrs, "epilogue", std::string("bias"));
++            append_f32_epilogue_candidates({user1}, {bias}, b_attrs, user1,
++                                           base_accurate, base_pdl);
++          } else {
++            // Plain F32 residual_add (do NOT fuse a subsequent bias add, as
++            // `(acc + res) + bias` has different floating-point add order from
++            // Rime's `(acc + bias) + res`).
++            if (HloInstruction* narrow =
++                    MaybeTrailingNarrowConvert(user1, call);
++                narrow != nullptr) {
++              PrimitiveType out_ty = narrow->shape().element_type();
++              if (HloInstruction* res =
++                      ExtractResidualForOutDType(other1, out_ty, call);
++                  res != nullptr) {
++                if (auto dt = OutputDTypeTag(out_ty); dt.has_value()) {
++                  std::vector<rime::xla_wire::NamedAttr> r_attrs = base_attrs;
++                  UpsertAttr(r_attrs, "epilogue", std::string("residual_add"));
++                  UpsertAttr(r_attrs, "output_dtype", *dt);
++                  candidates.push_back({{user1, narrow},
++                                        {res},
++                                        std::move(r_attrs),
++                                        /*inplace_acc=*/false});
++                }
++              }
++            }
++            if (HloInstruction* res_f32 =
++                    ExtractResidualForOutDType(other1, F32, call);
++                res_f32 != nullptr) {
++              std::vector<rime::xla_wire::NamedAttr> r_attrs = base_attrs;
++              UpsertAttr(r_attrs, "epilogue", std::string("residual_add"));
++              UpsertAttr(r_attrs, "output_dtype", std::string("f32"));
++              candidates.push_back({{user1},
++                                    {res_f32},
++                                    std::move(r_attrs),
++                                    /*inplace_acc=*/false});
++            }
++          }
++        }
++      }
++    }
++  }
++
++  // Always keep the unfused composite as final fallback candidate.
++  // Preserve explicit in-place accumulation (`rime.gemm_bf16_leaf` with 3
++  // operands or `accumulate=true` composites) so `PlanRegion` emits its
++  // required output-to-operand aliasing metadata.
++  const bool base_inplace_acc =
++      (composite_name == "rime.gemm_bf16_leaf" && call->operand_count() == 3) ||
++      GetBoolAttr(base_attrs, "accumulate", false);
++  candidates.push_back({/*fused_chain=*/{}, /*extra_operands=*/{}, base_attrs,
++                        /*inplace_acc=*/base_inplace_acc});
++  if (base_inplace_acc && composite_name != "rime.gemm_bf16_leaf") {
++    candidates.push_back({/*fused_chain=*/{}, /*extra_operands=*/{}, base_attrs,
++                          /*inplace_acc=*/false});
++  }
++
++  auto build_plan_request = [&](const std::vector<HloInstruction*>& ops,
++                                const Shape& res_shape,
++                                const std::vector<rime::xla_wire::NamedAttr>& attrs,
++                                bool inplace_acc_flag)
++      -> absl::StatusOr<std::optional<rime::xla_wire::RegionPlanRequest>> {
++    rime::xla_wire::RegionPlanRequest req;
++    req.composite_name = composite_name;
++    req.composite_version = version;
++    req.target = target;
++    req.has_inplace_accumulator = inplace_acc_flag;
++    req.attrs = attrs;
++
++    req.operands.reserve(ops.size());
++    for (const HloInstruction* operand : ops) {
++      absl::StatusOr<rime::xla_wire::TensorDesc> td =
++          rime_bridge::TensorDescFromShape(operand->shape());
++      if (absl::IsUnimplemented(td.status())) {
++        VLOG(2) << "Rime declined " << composite_name << ": " << td.status();
++        return std::nullopt;
++      }
++      ABSL_RETURN_IF_ERROR(td.status());
++      req.operands.push_back(std::move(*td));
++    }
++
++    if (res_shape.IsTuple()) {
++      req.results.reserve(res_shape.tuple_shapes().size());
++      for (const Shape& sub : res_shape.tuple_shapes()) {
++        absl::StatusOr<rime::xla_wire::TensorDesc> td =
++            rime_bridge::TensorDescFromShape(sub);
++        if (absl::IsUnimplemented(td.status())) {
++          VLOG(2) << "Rime declined " << composite_name << ": " << td.status();
++          return std::nullopt;
++        }
++        ABSL_RETURN_IF_ERROR(td.status());
++        req.results.push_back(std::move(*td));
++      }
++    } else {
++      absl::StatusOr<rime::xla_wire::TensorDesc> td =
++          rime_bridge::TensorDescFromShape(res_shape);
++      if (absl::IsUnimplemented(td.status())) {
++        VLOG(2) << "Rime declined " << composite_name << ": " << td.status();
++        return std::nullopt;
++      }
++      ABSL_RETURN_IF_ERROR(td.status());
++      req.results.push_back(std::move(*td));
++    }
++    return req;
++  };
++
++  std::vector<HloInstruction*> fused_chain;
++  std::vector<HloInstruction*> operands;
++  HloInstruction* fused_root = nullptr;
++  Shape out_shape;
++  rime::xla_wire::RegionPlanResponse resp;
++  bool accepted = false;
++  for (FusionCandidate& cand : candidates) {
++    // Reject any candidate whose extra operand aliases an instruction in the
++    // consumed chain (e.g. `y = gemm + bias; out = y + y` or `gemm + gemm`),
++    // which would otherwise remain referenced when removing `fused_chain`.
++    absl::flat_hash_set<const HloInstruction*> consumed;
++    consumed.insert(call);
++    for (const HloInstruction* inst : cand.fused_chain) {
++      consumed.insert(inst);
++    }
++    bool aliases_consumed = false;
++    for (const HloInstruction* extra : cand.extra_operands) {
++      if (consumed.contains(extra)) {
++        aliases_consumed = true;
++        break;
++      }
++    }
++    if (aliases_consumed) {
++      continue;
++    }
++
++    std::vector<HloInstruction*> cand_operands(call->operands().begin(),
++                                               call->operands().end());
++    cand_operands.insert(cand_operands.end(), cand.extra_operands.begin(),
++                         cand.extra_operands.end());
++    HloInstruction* cand_root =
++        cand.fused_chain.empty() ? nullptr : cand.fused_chain.back();
++    Shape cand_shape =
++        cand_root != nullptr ? cand_root->shape() : call->shape();
++
++    ABSL_ASSIGN_OR_RETURN(
++        std::optional<rime::xla_wire::RegionPlanRequest> maybe_req,
++        build_plan_request(cand_operands, cand_shape, cand.attrs,
++                           cand.inplace_acc));
++    if (!maybe_req.has_value()) {
++      continue;
++    }
++
++    rime::xla_wire::RegionPlanResponse cand_resp;
++    std::string err;
++    RimeXlaStatus status = rime::xla_wire::PlanRegion(*maybe_req, cand_resp, err);
++    if (status == RIME_XLA_STATUS_OK) {
++      fused_chain = std::move(cand.fused_chain);
++      operands = std::move(cand_operands);
++      fused_root = cand_root;
++      out_shape = std::move(cand_shape);
++      resp = std::move(cand_resp);
++      accepted = true;
++      break;
++    }
++    if (status == RIME_XLA_STATUS_DECLINED) {
++      VLOG(2) << "Rime declined candidate on " << composite_name << " (fused="
++              << cand.fused_chain.size() << "): " << err;
++      continue;
++    }
++    return rime_bridge::RimeStatusToAbslStatus(status, "rime_xla_plan_region",
++                                               err);
++  }
++  if (!accepted) {
++    return false;
++  }
++
++  const bool tuple_result = out_shape.IsTuple();
++  if (resp.operand_layouts.size() != operands.size()) {
++    return absl::InternalError(
++        "Rime plan returned mismatched operand layout count");
++  }
++  std::vector<Shape> operand_shapes_with_layout;
++  operand_shapes_with_layout.reserve(operands.size());
++  for (size_t i = 0; i < operands.size(); ++i) {
++    ABSL_ASSIGN_OR_RETURN(
++        Shape laid_out,
++        ApplyMinorToMajorLayout(operands[i]->shape(), resp.operand_layouts[i]));
++    operand_shapes_with_layout.push_back(std::move(laid_out));
++  }
++
++  Shape result_shape = out_shape;
++  if (tuple_result) {
++    if (resp.result_layouts.size() != result_shape.tuple_shapes().size()) {
++      return absl::InternalError(
++          "Rime plan returned mismatched tuple result layout count");
++    }
++    for (int64_t i = 0; i < result_shape.tuple_shapes().size(); ++i) {
++      ABSL_ASSIGN_OR_RETURN(
++          *result_shape.mutable_tuple_shapes(i),
++          ApplyMinorToMajorLayout(result_shape.tuple_shapes(i),
++                                  resp.result_layouts[static_cast<size_t>(i)]));
++    }
++  } else {
++    if (resp.result_layouts.size() != 1) {
++      return absl::InternalError(
++          "Rime plan returned mismatched single result layout count");
++    }
++    ABSL_ASSIGN_OR_RETURN(
++        result_shape,
++        ApplyMinorToMajorLayout(result_shape, resp.result_layouts[0]));
++  }
++
++  std::string plan_b64 = absl::Base64Escape(absl::string_view(
++      reinterpret_cast<const char*>(resp.backend_config.data()),
++      resp.backend_config.size()));
++  std::string attrs_dict = absl::StrCat("{plan_b64 = \"", plan_b64, "\"}");
++
++  auto configure_custom_call =
++      [&](HloCustomCallInstruction* custom_call) -> absl::Status {
++    GpuBackendConfig gpu_config;
++    gpu_config.mutable_custom_call_backend_config()->set_attributes(attrs_dict);
++    ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
++
++    if (!resp.output_aliases.empty()) {
++      const size_t num_results =
++          tuple_result ? static_cast<size_t>(result_shape.tuple_shapes().size())
++                       : 1u;
++      std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
++          aliasing;
++      aliasing.reserve(resp.output_aliases.size());
++      for (const rime::xla_wire::OutputAlias& alias : resp.output_aliases) {
++        if (alias.result_index >= num_results ||
++            alias.operand_index >= operands.size()) {
++          return absl::InternalError(absl::StrCat(
++              "Rime plan output alias (", alias.result_index, " -> ",
++              alias.operand_index, ") out of range"));
++        }
++        ShapeIndex out_idx =
++            tuple_result ? ShapeIndex{static_cast<int64_t>(alias.result_index)}
++                         : ShapeIndex{};
++        aliasing.push_back(
++            {out_idx,
++             {static_cast<int64_t>(alias.operand_index), ShapeIndex{}}});
++      }
++      custom_call->set_output_to_operand_aliasing(std::move(aliasing));
++    }
++    custom_call->set_metadata(call->metadata());
++    return absl::OkStatus();
++  };
++
++  if (is_locality_domain) {
++    // `ExplicitStreamAnnotationAsyncWrapper` requires `locality_domain:*` on a
++    // non-inlineable `kCall` whose body contains no nested stream annotations.
++    // Lower `__rime$kernel` inside a fresh wrapper computation and keep all
++    // non-composite scheduling attributes on the outer `kCall` boundary.
++    HloComputation::Builder wrapper_builder(
++        absl::StrCat(call->name(), ".rime_locality"));
++    std::vector<HloInstruction*> wrapper_params;
++    wrapper_params.reserve(operands.size());
++    for (size_t i = 0; i < operands.size(); ++i) {
++      wrapper_params.push_back(wrapper_builder.AddInstruction(
++          HloInstruction::CreateParameter(static_cast<int64_t>(i),
++                                          operands[i]->shape(),
++                                          absl::StrCat("p", i))));
++    }
++    auto* inner_cc = Cast<HloCustomCallInstruction>(
++        wrapper_builder.AddInstruction(HloInstruction::CreateCustomCall(
++            result_shape, wrapper_params, resp.custom_call_target,
++            operand_shapes_with_layout, /*opaque=*/"",
++            CustomCallApiVersion::API_VERSION_TYPED_FFI)));
++    ABSL_RETURN_IF_ERROR(configure_custom_call(inner_cc));
++    HloComputation* wrapper_comp =
++        computation->parent()->AddEmbeddedComputation(wrapper_builder.Build());
++    HloInstruction* outer_call = computation->AddInstruction(
++        HloInstruction::CreateCall(result_shape, operands, wrapper_comp));
++    outer_call->set_metadata(call->metadata());
++    for (const auto& [k, v] : NonCompositeFrontendAttributes(call)) {
++      outer_call->set_frontend_attribute(k, v);
++    }
++    if (call->has_sharding()) {
++      outer_call->set_sharding(call->sharding());
++    }
++    ABSL_RETURN_IF_ERROR(outer_call->CopyAllControlDepsFrom(call));
++    ABSL_RETURN_IF_ERROR(call->DropAllControlDeps());
++    ABSL_RETURN_IF_ERROR(call->ReplaceAllUsesWith(outer_call));
++    removed.insert(call);
++    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(call));
++    return true;
++  }
++
++  auto* custom_call = Cast<HloCustomCallInstruction>(
++      computation->AddInstruction(HloInstruction::CreateCustomCall(
++          result_shape, operands, resp.custom_call_target,
++          operand_shapes_with_layout, /*opaque=*/"",
++          CustomCallApiVersion::API_VERSION_TYPED_FFI)));
++  ABSL_RETURN_IF_ERROR(configure_custom_call(custom_call));
++
++  // Preserve non-composite frontend attributes (e.g. `_xla_stream_annotation`)
++  // so downstream scheduling passes see identical stream/placement metadata.
++  for (const auto& [k, v] : NonCompositeFrontendAttributes(call)) {
++    custom_call->set_frontend_attribute(k, v);
++  }
++  if (fused_root != nullptr && fused_root->has_sharding()) {
++    custom_call->set_sharding(fused_root->sharding());
++  } else if (call->has_sharding()) {
++    custom_call->set_sharding(call->sharding());
++  }
++  if (fused_root != nullptr) {
++    ABSL_RETURN_IF_ERROR(fused_root->ReplaceAllUsesWith(custom_call));
++    for (auto it = fused_chain.rbegin(); it != fused_chain.rend(); ++it) {
++      removed.insert(*it);
++      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(*it));
++    }
++    removed.insert(call);
++    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(call));
++  } else {
++    ABSL_RETURN_IF_ERROR(custom_call->CopyAllControlDepsFrom(call));
++    ABSL_RETURN_IF_ERROR(call->DropAllControlDeps());
++    ABSL_RETURN_IF_ERROR(call->ReplaceAllUsesWith(custom_call));
++    removed.insert(call);
++    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(call));
++  }
++  return true;
++}
++
++}  // namespace
++
++absl::StatusOr<bool> RimeCompositeRewriter::RewriteComputation(
++    HloComputation* computation) {
++  if (!device_description_.gpu_compute_capability().IsCuda()) {
++    return false;
++  }
++  bool has_composite = false;
++  for (const HloInstruction* instruction : computation->instructions()) {
++    if (IsRimeCompositeCall(instruction)) {
++      has_composite = true;
++      break;
++    }
++  }
++  if (!has_composite) {
++    return false;
++  }
++  ABSL_RETURN_IF_ERROR(rime_bridge::CheckRimeAbiVersion());
++  ABSL_ASSIGN_OR_RETURN(rime::xla_wire::DeviceTarget target,
++                        rime_bridge::DeviceTargetFromDescription(
++                            device_description_, driver_ptx_major_,
++                            driver_ptx_minor_));
++  absl::flat_hash_set<const HloInstruction*> removed;
++  bool changed = false;
++  for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
++    if (removed.contains(instruction)) {
++      continue;
++    }
++    if (IsRimeCompositeCall(instruction)) {
++      auto* call = Cast<HloCallInstruction>(instruction);
++      ABSL_ASSIGN_OR_RETURN(
++          bool rewrote,
++          TryRewriteRimeComposite(computation, call, target, removed));
++      changed |= rewrote;
++    }
++  }
++  return changed;
++}
++
++absl::StatusOr<bool> RimeCompositeRewriter::RunImpl(
++    HloModule* module,
++    const absl::flat_hash_set<absl::string_view>& execution_threads) {
++  bool changed = false;
++  for (HloComputation* computation :
++       module->MakeNonfusionComputations(execution_threads)) {
++    ABSL_ASSIGN_OR_RETURN(bool result, RewriteComputation(computation));
++    changed |= result;
++  }
++  return changed;
++}
++
++}  // namespace xla::gpu
+diff --git a/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h
+new file mode 100644
+index 00000000..c147636a
+--- /dev/null
++++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h
+@@ -0,0 +1,56 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_RIME_COMPOSITE_REWRITER_H_
++#define XLA_BACKENDS_GPU_HLO_TRANSFORMS_RIME_COMPOSITE_REWRITER_H_
++
++#include <cstdint>
++
++#include "absl/container/flat_hash_set.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/string_view.h"
++#include "xla/hlo/ir/hlo_computation.h"
++#include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/pass/hlo_pass_interface.h"
++#include "xla/stream_executor/device_description.h"
++
++namespace xla::gpu {
++
++// Rewrites post-SPMD `stablehlo.composite` calls whose `composite.name` starts
++// with `"rime."` into layout-constrained `"__rime$kernel"` custom calls by
++// consulting `librime_xla.a` under the active CUDA PTX ISA ceiling. Declined
++// composites are left untouched so the immediately following `CallInliner`
++// inlines their exact portable decompositions.
++class RimeCompositeRewriter : public HloModulePass {
++ public:
++  explicit RimeCompositeRewriter(
++      stream_executor::DeviceDescription device_description,
++      uint16_t driver_ptx_major = 0, uint16_t driver_ptx_minor = 0)
++      : device_description_(std::move(device_description)),
++        driver_ptx_major_(driver_ptx_major),
++        driver_ptx_minor_(driver_ptx_minor) {}
++
++  absl::string_view name() const override { return "rime-composite-rewriter"; }
++
++  absl::StatusOr<bool> RewriteComputation(HloComputation* computation);
++
++ protected:
++  absl::StatusOr<bool> RunImpl(
++      HloModule* module,
++      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
++
++ private:
++  stream_executor::DeviceDescription device_description_;
++  uint16_t driver_ptx_major_ = 0;
++  uint16_t driver_ptx_minor_ = 0;
++};
++
++}  // namespace xla::gpu
++
++#endif  // XLA_BACKENDS_GPU_HLO_TRANSFORMS_RIME_COMPOSITE_REWRITER_H_
+diff --git a/xla/backends/gpu/nvptx_compiler.cc b/xla/backends/gpu/nvptx_compiler.cc
+index ef7bbdbb..6ddc2f54 100644
+--- a/xla/backends/gpu/nvptx_compiler.cc
++++ b/xla/backends/gpu/nvptx_compiler.cc
+@@ -67,7 +67,9 @@ limitations under the License.
+ #include "xla/backends/gpu/hlo/transforms/cudnn_pad_for_convolutions.h"
+ #include "xla/backends/gpu/hlo/transforms/cudnn_simplify_padding.h"
+ #include "xla/backends/gpu/hlo/transforms/ragged_dot_cudnn_support.h"
++#include "xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h"
+ #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
++#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
+ #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
+ #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
+ #include "xla/backends/gpu/target_lowering/target_constants.h"
+@@ -162,6 +164,54 @@ class MatmulBfloat16Support : public FloatSupport {
+ 
+ }  // namespace
+ 
++namespace {
++
++bool ModuleHasRimeComposite(const HloModule& module) {
++  for (const HloComputation* comp : module.computations()) {
++    for (const HloInstruction* inst : comp->instructions()) {
++      if (inst->opcode() == HloOpcode::kCall && inst->is_composite() &&
++          inst->has_frontend_attributes()) {
++        std::optional<std::string> name =
++            inst->get_frontend_attribute("composite.name");
++        if (name.has_value() && absl::StartsWith(*name, "rime.")) {
++          return true;
++        }
++      }
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++absl::Status NVPTXCompiler::AddBackendSpecificPreInlinePasses(
++    HloPassPipeline* pipeline, const HloModule& hlo_module,
++    const GpuTargetConfig& gpu_target_config,
++    se::StreamExecutor* absl_nullable stream_exec) {
++  if (!ModuleHasRimeComposite(hlo_module)) {
++    return absl::OkStatus();
++  }
++  // Use this NVPTXCompiler's actual CompilationProvider (preserving live-device
++  // vs deviceless policy) so planning and native thunk emission observe the
++  // exact same PTX ISA ceiling and errors are never silently dropped.
++  ABSL_ASSIGN_OR_RETURN(
++      const se::cuda::CompilationProvider* provider,
++      GetCompilationProvider(hlo_module.config().debug_options(), stream_exec));
++  ABSL_ASSIGN_OR_RETURN(auto ptx_ceiling,
++                        rime_bridge::QueryPtxIsaCeiling(*provider));
++  pipeline->AddPass<RimeCompositeRewriter>(gpu_target_config.device_description,
++                                           ptx_ceiling.first,
++                                           ptx_ceiling.second);
++  return absl::OkStatus();
++}
++
++absl::StatusOr<const se::cuda::CompilationProvider*>
++NVPTXCompiler::GetCudaCompilationProvider(
++    const DebugOptions& debug_options,
++    se::StreamExecutor* absl_nullable stream_exec) {
++  return GetCompilationProvider(debug_options, stream_exec);
++}
++
+ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
+     HloModule* hlo_module, const se::GpuComputeCapability& gpu_version,
+     se::dnn::VersionInfo dnn_version,
+diff --git a/xla/backends/gpu/nvptx_compiler.h b/xla/backends/gpu/nvptx_compiler.h
+index 49501875..2f92cc6e 100644
+--- a/xla/backends/gpu/nvptx_compiler.h
++++ b/xla/backends/gpu/nvptx_compiler.h
+@@ -99,6 +99,19 @@ class NVPTXCompiler : public GpuCompiler {
+       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
+       const MultiProcessKeyValueStore& key_value_store) override;
+ 
++  absl::Status AddBackendSpecificPreInlinePasses(
++      HloPassPipeline* pipeline, const HloModule& hlo_module,
++      const GpuTargetConfig& gpu_target_config,
++      se::StreamExecutor* absl_nullable stream_exec) override;
++
++ protected:
++  absl::StatusOr<const se::cuda::CompilationProvider*>
++  GetCudaCompilationProvider(
++      const DebugOptions& debug_options,
++      se::StreamExecutor* absl_nullable stream_exec) override;
++
++ public:
++
+   absl::Status RunCudnnCompilerPasses(HloModule* module,
+                                       se::StreamExecutor* stream_exec,
+                                       const GpuTargetConfig& gpu_target_config,
+diff --git a/xla/hlo/transforms/call_inliner.cc b/xla/hlo/transforms/call_inliner.cc
+index abea5616..f15bb6f3 100644
+--- a/xla/hlo/transforms/call_inliner.cc
++++ b/xla/hlo/transforms/call_inliner.cc
+@@ -15,6 +15,7 @@ limitations under the License.
+ 
+ #include "xla/hlo/transforms/call_inliner.h"
+ 
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -254,10 +255,35 @@ class CallInlinerFactory : public HloPassFactory {
+ 
+   absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
+       const HloPassContext&, const HloPassOptions& options) const override {
++    std::optional<std::function<CallInliner::InlineOverridePolicy(
++        const CallGraph&, const HloInstruction*)>>
++        override_policy;
++    if (std::optional<std::string> prefix =
++            options.Get<std::string>("preserve_composite_prefix");
++        prefix.has_value() && !prefix->empty()) {
++      override_policy = [prefix = std::move(*prefix)](
++                            const CallGraph&,
++                            const HloInstruction* instruction) {
++        if (instruction->opcode() != HloOpcode::kCall ||
++            !instruction->is_composite() ||
++            !instruction->has_frontend_attributes()) {
++          return CallInliner::InlineOverridePolicy::kAllowInline;
++        }
++        std::optional<std::string> name =
++            instruction->get_frontend_attribute("composite.name");
++        if (!name.has_value() || !absl::StartsWith(*name, prefix)) {
++          return CallInliner::InlineOverridePolicy::kAllowInline;
++        }
++        // Preserve matching composite provenance through Shardy/SPMD
++        // propagation and partitioning; post-SPMD rewriters decide legality on
++        // the partitioned local shapes and pure-local callee contract.
++        return CallInliner::InlineOverridePolicy::kProhibitInline;
++      };
++    }
+     return std::make_unique<CallInliner>(
+         options.Get<bool>("single_call_site").value_or(false),
+         /*composites_to_preserve=*/absl::flat_hash_set<std::string>{},
+-        /*override_policy=*/std::nullopt,
++        std::move(override_policy),
+         options.Get<bool>("propagate_metadata").value_or(true));
+   }
+ };
+diff --git a/xla/hlo/utils/hlo_query.cc b/xla/hlo/utils/hlo_query.cc
+index e0f3f29b..6baf29fc 100644
+--- a/xla/hlo/utils/hlo_query.cc
++++ b/xla/hlo/utils/hlo_query.cc
+@@ -16,7 +16,9 @@ limitations under the License.
+ #include "xla/hlo/utils/hlo_query.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
++#include <functional>
+ 
+ #include "absl/algorithm/container.h"
+ #include "absl/container/flat_hash_set.h"
+@@ -417,5 +419,47 @@ bool IsSparseConvolution(const HloInstruction& instruction) {
+           instruction.sparsity_config().has_rhs());
+ }
+ 
++bool IsPureLocalComputation(const HloComputation* computation) {
++  if (computation == nullptr) {
++    return false;
++  }
++  constexpr std::array<absl::string_view, 3> kSpmdBoundaryCalls = {
++      "Sharding", "SPMDFullToShardShape", "SPMDShardToFullShape"};
++  absl::flat_hash_set<const HloComputation*> visited;
++  std::function<bool(const HloComputation*)> is_local_pure =
++      [&](const HloComputation* comp) -> bool {
++    if (!visited.insert(comp).second) {
++      return true;
++    }
++    for (const HloInstruction* inst : comp->instructions()) {
++      const HloOpcode op = inst->opcode();
++      // SpmdPartitioningVisitor unconditionally creates a synthetic
++      // kPartitionId in every partitioned computation before spmd-cleanup DCE;
++      // ignore it only when dead and free of control dependencies.
++      const bool is_unused_partition_id =
++          op == HloOpcode::kPartitionId && inst->IsDead() &&
++          !inst->HasControlDependencies();
++      if (IsCollectiveCommunicationOp(op) ||
++          IsAsyncCollectiveStartOp(inst, /*include_send_recv=*/true) ||
++          IsAsyncCollectiveDoneOp(inst, /*include_send_recv=*/true) ||
++          op == HloOpcode::kSend || op == HloOpcode::kSendDone ||
++          op == HloOpcode::kRecv || op == HloOpcode::kRecvDone ||
++          (op == HloOpcode::kPartitionId && !is_unused_partition_id) ||
++          op == HloOpcode::kReplicaId ||
++          inst->HasSideEffectNoRecurse() ||
++          inst->IsCustomCall(kSpmdBoundaryCalls)) {
++        return false;
++      }
++      for (const HloComputation* sub : inst->called_computations()) {
++        if (!is_local_pure(sub)) {
++          return false;
++        }
++      }
++    }
++    return true;
++  };
++  return is_local_pure(computation);
++}
++
+ }  // namespace hlo_query
+ }  // namespace xla
+diff --git a/xla/hlo/utils/hlo_query.h b/xla/hlo/utils/hlo_query.h
+index 281006d1..73f389ea 100644
+--- a/xla/hlo/utils/hlo_query.h
++++ b/xla/hlo/utils/hlo_query.h
+@@ -237,6 +237,11 @@ bool IsScaledConvolution(const HloInstruction& instruction);
+ // its lhs or rhs.
+ bool IsSparseConvolution(const HloInstruction& instruction);
+ 
++// Returns whether `computation` (and any nested callees) contains no
++// collectives, send/recv, live partition/replica IDs, side effects, or SPMD
++// sharding-boundary custom calls.
++bool IsPureLocalComputation(const HloComputation* computation);
++
+ }  // namespace hlo_query
+ }  // namespace xla
+ 
+diff --git a/xla/service/spmd/spmd_partitioner.cc b/xla/service/spmd/spmd_partitioner.cc
+index 89a517fd..5e07f163 100644
+--- a/xla/service/spmd/spmd_partitioner.cc
++++ b/xla/service/spmd/spmd_partitioner.cc
+@@ -43,6 +43,7 @@ limitations under the License.
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
+ #include "absl/strings/ascii.h"
++#include "absl/strings/match.h"
+ #include "absl/strings/numbers.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/str_format.h"
+@@ -3012,6 +3013,39 @@ absl::Status SpmdPartitioningVisitor::HandleCall(HloInstruction* hlo) {
+         hlo->to_apply()));
+     call->set_raw_backend_config_string(hlo->raw_backend_config_string());
+     call->set_frontend_attributes(hlo->frontend_attributes());
++    auto should_preserve_rime_composite = [&]() -> bool {
++      if (!hlo->is_composite() || !hlo->has_frontend_attributes()) {
++        return false;
++      }
++      std::optional<std::string> comp_name =
++          hlo->get_frontend_attribute("composite.name");
++      if (!comp_name.has_value() || !absl::StartsWith(*comp_name, "rime.")) {
++        return false;
++      }
++      // CallGraph visits callees before callers, so `hlo->to_apply()` is
++      // already partitioned here. Preserve composite provenance whenever the
++      // partitioned callee is purely local (zero collectives, send/recv, live
++      // partition/replica IDs, side effects, or SPMD boundary ops) and its
++      // local parameter/root shapes match the partitioned call site.
++      const HloComputation* callee = hlo->to_apply();
++      if (!hlo_query::IsPureLocalComputation(callee)) {
++        return false;
++      }
++      if (call->shape() != callee->root_instruction()->shape() ||
++          call->operand_count() != callee->num_parameters()) {
++        return false;
++      }
++      for (int64_t i = 0; i < call->operand_count(); ++i) {
++        if (call->operand(i)->shape() !=
++            callee->parameter_instruction(i)->shape()) {
++          return false;
++        }
++      }
++      return true;
++    };
++    if (should_preserve_rime_composite()) {
++      call->set_is_composite(true);
++    }
+     return call;
+   });
+   return absl::OkStatus();
