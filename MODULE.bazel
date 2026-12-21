@@ -45,6 +45,12 @@ archive_override(
     patches = ["//third_party:rules_ml_toolchain/dependency_file.patch"],
 )
 
+bazel_dep(name = "rime_xla", version = "0.1.4")
+local_path_override(
+    module_name = "rime_xla",
+    path = "third_party/rime_xla",
+)
+
 bazel_dep(name = "xla")
 archive_override(
     module_name = "xla",
@@ -328,6 +334,13 @@ archive_override(
         # shard_map, large single-device clusters, or nested WarpMesh) from starving tf_XLAEigen in barrier
         # waits (Dew row 17840). Delete when upstream XLA:CPU stops running host callbacks on XLAEigen.
         "//third_party:xla/cpu_host_callback_caller_runner.patch",
+        # Preserve `rime.*` composites across pre-SPMD CallInliner, Shardy/ShardingPropagation,
+        # and SpmdPartitioner, then plan and lower CUDA-local composites post-SPMD into
+        # layout-constrained `__rime$kernel` custom calls via librime_xla.a.
+        "//third_party:xla/rime_hlo_pass.patch",
+        # Register the CUDA-only `__rime$kernel` native custom-call handler compiling planned Rime
+        # kernels through XLA's CUDA CompilationProvider into native CustomKernelThunks.
+        "//third_party:xla/rime_custom_kernel_handler.patch",
     ],
 )
 

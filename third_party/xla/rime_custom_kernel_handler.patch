@@ -1,0 +1,4045 @@
+diff --git a/MODULE.bazel b/MODULE.bazel
+index e7fda5c..66688a3 100644
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -52,6 +52,8 @@ bazel_dep(name = "libpfm", version = "4.13.0", repo_name = None)
+ # TODO: publish an official version of rules_ml_toolchain to BCR
+ bazel_dep(name = "rules_ml_toolchain")
+ 
++bazel_dep(name = "rime_xla", version = "0.1.4")
++
+ # To calculate integrity:
+ # wget -O temp_module_archive.tar.gz <archive URL>
+ # HASH=$(openssl dgst -sha256 -binary temp_module_archive.tar.gz | openssl base64 -A)
+diff --git a/xla/backends/gpu/BUILD b/xla/backends/gpu/BUILD
+index 3c262ae..7e38aeb 100644
+--- a/xla/backends/gpu/BUILD
++++ b/xla/backends/gpu/BUILD
+@@ -740,6 +740,7 @@ cc_library(
+         "//xla/backends/gpu/hlo/transforms:rime_composite_rewriter",
+         "//xla/backends/gpu/hlo/transforms:triangular_solve_rewriter",
+         "//xla/backends/gpu/libraries/cub:cub_sort_thunk_emitter_registration",
++        "//xla/backends/gpu/libraries/rime:rime_thunk_emitter_registration",
+         "//xla/backends/gpu/libraries/rime:rime_xla_bridge",
+         "//xla/backends/gpu/target_lowering:nvptx_backend",
+         "//xla/backends/gpu/target_lowering:ptx_compile_options_from_debug_options",
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD b/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD
+index 56bff9e..52a380b 100644
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD
+@@ -40,6 +40,8 @@ package_group(
+     packages = [
+         # Embedded CUDA CUB radix sort native custom-call handler.
+         "//xla/backends/gpu/libraries/cub",
++        # Rime in-process kernel compiler native custom-call handler.
++        "//xla/backends/gpu/libraries/rime",
+         # Demonstrator / test-only handler.
+         "//xla/backends/gpu/libraries/native_custom_call_thunks/...",
+     ],
+@@ -62,6 +64,7 @@ cc_library(
+         "//xla/service:gpu_topology",
+         "//xla/service:shaped_slice",
+         "//xla/stream_executor:device_description",
++        "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/types:span",
+     ],
+@@ -139,6 +142,7 @@ cc_library(
+         "//xla/stream_executor:kernel_spec",
+         "//xla/stream_executor:launch_dim",
+         "//xla/stream_executor/cuda:cuda_compute_capability",
++        "//xla/stream_executor/gpu:tma_metadata",
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h
+index 5a140b0..04c7c9f 100644
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h
+@@ -18,6 +18,7 @@ limitations under the License.
+ 
+ #include <cstdint>
+ 
++#include "absl/status/status.h"
+ #include "absl/status/statusor.h"
+ #include "absl/types/span.h"
+ #include "xla/backends/gpu/runtime/thunk.h"
+@@ -31,6 +32,10 @@ limitations under the License.
+ #include "xla/stream_executor/device_description.h"
+ #include "xla/xla.pb.h"
+ 
++namespace stream_executor::cuda {
++class CompilationProvider;
++}  // namespace stream_executor::cuda
++
+ namespace xla::gpu {
+ 
+ // Compile-time context passed to a custom-call thunk-folding handler
+@@ -99,6 +104,14 @@ class NativeCustomCallEmitterContext {
+   // (`absl::string_view`, `absl::Span`, nested `ffi::Dictionary`) are only
+   // valid while it is alive.
+   virtual absl::StatusOr<xla::ffi::Attributes> GetFfiAttributes() const = 0;
++
++  // Returns the owning NVPTXCompiler's CUDA CompilationProvider when compiling
++  // for CUDA, or an error status when unavailable.
++  virtual absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++  GetCudaCompilationProvider() const {
++    return absl::UnimplementedError(
++        "CUDA CompilationProvider is not available in this context");
++  }
+ };
+ 
+ }  // namespace xla::gpu
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc
+index c0d7fea..5c7cd20 100644
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc
+@@ -92,13 +92,17 @@ absl::StatusOr<const HloCustomCallInstruction*> FindCustomCall(
+ class NativeCustomCallHandlerTester::ContextImpl
+     : public NativeCustomCallEmitterContext {
+  public:
+-  ContextImpl(const HloCustomCallInstruction& instr,
+-              const BufferAssignment& buffer_assignment,
+-              const GpuTopology& topology, DebugOptions debug_options)
++  ContextImpl(
++      const HloCustomCallInstruction& instr,
++      const BufferAssignment& buffer_assignment, const GpuTopology& topology,
++      DebugOptions debug_options,
++      const stream_executor::cuda::CompilationProvider*
++          cuda_compilation_provider)
+       : instr_(instr),
+         buffer_assignment_(buffer_assignment),
+         topology_(topology),
+-        debug_options_(std::move(debug_options)) {}
++        debug_options_(std::move(debug_options)),
++        cuda_compilation_provider_(cuda_compilation_provider) {}
+ 
+   const GpuTopology& GetTargetTopology() const override { return topology_; }
+ 
+@@ -151,6 +155,16 @@ class NativeCustomCallHandlerTester::ContextImpl
+     return FfiAttributesFromBackendConfig(instr_, mlir_context_);
+   }
+ 
++  absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++  GetCudaCompilationProvider() const override {
++    if (cuda_compilation_provider_ == nullptr) {
++      return absl::UnimplementedError(
++          "CUDA CompilationProvider is not configured in "
++          "NativeCustomCallHandlerTester");
++    }
++    return cuda_compilation_provider_;
++  }
++
+  private:
+   absl::StatusOr<const HloInstruction*> GetOperand(
+       int64_t operand_index) const {
+@@ -173,6 +187,7 @@ class NativeCustomCallHandlerTester::ContextImpl
+   const BufferAssignment& buffer_assignment_;
+   const GpuTopology& topology_;
+   DebugOptions debug_options_;
++  const stream_executor::cuda::CompilationProvider* cuda_compilation_provider_;
+   mutable mlir::MLIRContext mlir_context_;
+   mutable int64_t next_thunk_id_ = 0;
+ };
+@@ -212,7 +227,7 @@ NativeCustomCallHandlerTester::Create(absl::string_view hlo_text,
+ 
+   tester->context_ = std::make_unique<ContextImpl>(
+       *tester->instruction_, *tester->buffer_assignment_, *tester->topology_,
+-      std::move(options.debug_options));
++      std::move(options.debug_options), options.cuda_compilation_provider);
+   return tester;
+ }
+ 
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h
+index 4874525..6d8b64c 100644
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h
+@@ -65,6 +65,11 @@ class NativeCustomCallHandlerTester {
+     // Debug options the handler sees. Defaults to the same values the compiler
+     // would use in the absence of any flag.
+     DebugOptions debug_options = DefaultDebugOptionsIgnoringFlags();
++
++    // Optional borrowed CUDA CompilationProvider exposed via
++    // `NativeCustomCallEmitterContext::GetCudaCompilationProvider()`.
++    const stream_executor::cuda::CompilationProvider*
++        cuda_compilation_provider = nullptr;
+   };
+ 
+   static absl::StatusOr<std::unique_ptr<NativeCustomCallHandlerTester>> Create(
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.cc b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.cc
+index 468a3e9..6d58d45 100644
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.cc
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.cc
+@@ -217,15 +217,25 @@ absl::StatusOr<ThunkSequence> MakeCustomKernelThunkSequence(
+     }
+   }
+ 
++  for (const auto& [index, _] : spec.tma_metadata.arg_index_to_tma_info) {
++    if (index < 0 || index >= static_cast<int64_t>(num_arguments)) {
++      return absl::InvalidArgumentError(absl::StrCat(
++          "TMA descriptor argument index ", index,
++          " is out of range; there are ", num_arguments, " kernel arguments"));
++    }
++  }
++
+   GpuKernelSpec gpu_spec{
+-      spec.name, LaunchDimensions{spec.block_dims, spec.thread_dims},
++      spec.name,
++      LaunchDimensions{spec.block_dims, spec.thread_dims, spec.cluster_dims},
+       kernel_arguments, spec.shared_memory_bytes, spec.use_pdl};
+   CustomKernel custom_kernel(gpu_spec, std::move(spec.kernel_spec));
+ 
+   return ThunkSequence::Of<CustomKernelThunk>(
+       ctx.GenerateThunkInfo(), std::move(custom_kernel), kernel_arguments,
+       ctx.GetTargetTopology().num_devices_per_process(), spec.use_pdl,
+-      std::move(spec.zeroed_output_buffer_indices));
++      std::move(spec.zeroed_output_buffer_indices),
++      std::move(spec.tma_metadata));
+ }
+ 
+ }  // namespace xla::gpu
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.h b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.h
+index e8ff819..2195402 100644
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.h
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.h
+@@ -18,6 +18,7 @@ limitations under the License.
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -33,6 +34,7 @@ limitations under the License.
+ #include "xla/shape_util.h"
+ #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+ #include "xla/stream_executor/device_description.h"
++#include "xla/stream_executor/gpu/tma_metadata.h"
+ #include "xla/stream_executor/kernel_spec.h"
+ #include "xla/stream_executor/launch_dim.h"
+ #include "xla/xla_data.pb.h"
+@@ -139,6 +141,7 @@ struct CustomKernelLaunchSpec {
+   // Launch geometry. Both default to a single block of a single thread.
+   stream_executor::BlockDim block_dims = stream_executor::BlockDim();
+   stream_executor::ThreadDim thread_dims = stream_executor::ThreadDim();
++  std::optional<stream_executor::ClusterDim> cluster_dims;
+   size_t shared_memory_bytes = 0;
+ 
+   // Whether to launch the kernel with Programmatic Dependent Launch, which
+@@ -151,6 +154,9 @@ struct CustomKernelLaunchSpec {
+   // Positions in `kernel_arguments` of buffers that the runtime must zero
+   // before the launch.
+   std::vector<int64_t> zeroed_output_buffer_indices;
++
++  // Optional TMA tensor-map descriptors keyed by `kernel_arguments` position.
++  stream_executor::gpu::TmaMetadata tma_metadata;
+ };
+ 
+ // Builds a single-thunk `ThunkSequence` that launches `spec` over
+diff --git a/xla/backends/gpu/libraries/rime/BUILD b/xla/backends/gpu/libraries/rime/BUILD
+new file mode 100644
+index 0000000..6c003a8
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/BUILD
+@@ -0,0 +1,143 @@
++# Copyright 2026 The Dew Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++
++load("//xla:xla.default.bzl", "xla_cc_test")
++load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
++
++package(
++    default_visibility = ["//xla:internal"],
++    licenses = ["notice"],
++)
++
++cc_library(
++    name = "rime_xla_bridge",
++    srcs = ["rime_xla_bridge.cc"],
++    hdrs = ["rime_xla_bridge.h"],
++    tags = [
++        "cuda-only",
++        "gpu",
++    ],
++    deps = [
++        "//xla:shape_util",
++        "//xla:xla_data_proto_cc",
++        "//xla/stream_executor:device_description",
++        "//xla/stream_executor/cuda:compilation_provider",
++        "//xla/stream_executor/cuda:cuda_compute_capability",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@rime_xla//:rime_xla",
++    ],
++)
++
++cc_library(
++    name = "rime_thunk_emitter",
++    srcs = ["rime_thunk_emitter.cc"],
++    hdrs = ["rime_thunk_emitter.h"],
++    tags = [
++        "cuda-only",
++        "gpu",
++    ],
++    deps = [
++        ":rime_xla_bridge",
++        "//xla:shape_util",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_utils",
++        "//xla/backends/gpu/runtime:thunk",
++        "//xla/backends/gpu/target_lowering:ptx_compile_options_from_debug_options",
++        "//xla/codegen/emitters:kernel_arguments",
++        "//xla/ffi:attributes",
++        "//xla/hlo/ir:hlo",
++        "//xla/service:buffer_allocation",
++        "//xla/stream_executor:kernel_args_packing_spec",
++        "//xla/stream_executor:kernel_spec",
++        "//xla/stream_executor:launch_dim",
++        "//xla/stream_executor/cuda:compilation_options",
++        "//xla/stream_executor/cuda:compilation_provider",
++        "//xla/stream_executor/cuda:cuda_compute_capability",
++        "//xla/stream_executor/gpu:tma_metadata",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@rime_xla//:rime_xla",
++    ],
++)
++
++cc_library(
++    name = "rime_thunk_emitter_registration",
++    srcs = ["rime_thunk_emitter_registration.cc"],
++    tags = [
++        "cuda-only",
++        "gpu",
++    ],
++    deps = [
++        ":rime_thunk_emitter",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registration",
++        "@rime_xla//:rime_xla",
++    ],
++    alwayslink = True,
++)
++
++xla_cc_test(
++    name = "rime_thunk_emitter_test",
++    srcs = ["rime_thunk_emitter_test.cc"],
++    tags = [
++        "cuda-only",
++        "gpu",
++    ],
++    deps = [
++        ":rime_thunk_emitter",
++        ":rime_thunk_emitter_registration",
++        "//xla:shape_util",
++        "//xla:xla_proto_cc",
++        "//xla/backends/gpu/hlo/transforms:explicit_stream_annotation_async_wrapper",
++        "//xla/backends/gpu/hlo/transforms:rime_composite_rewriter",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_testlib",
++        "//xla/backends/gpu/runtime:custom_kernel_thunk",
++        "//xla/backends/gpu/runtime:thunk",
++        "//xla/backends/gpu/runtime:thunk_payloads",
++        "//xla/backends/gpu/target_config",
++        "//xla/codegen/emitters:kernel_arguments",
++        "//xla/ffi:attributes",
++        "//xla/hlo/ir:hlo",
++        "//xla/hlo/pass:hlo_pass_context",
++        "//xla/hlo/pass:hlo_pass_options",
++        "//xla/hlo/pass:hlo_pass_pipeline",
++        "//xla/hlo/pass:hlo_pass_registry",
++        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
++        "//xla/hlo/transforms:call_inliner",
++        "//xla/hlo/transforms:sharding_propagation",
++        "//xla/hlo/utils:hlo_query",
++        "//xla/service:buffer_assignment",
++        "//xla/service:gpu_topology",
++        "//xla/service:hlo_module_config",
++        "//xla/service:hlo_verifier",
++        "//xla/service:shaped_slice",
++        "//xla/service/gpu:gpu_executable_proto_cc",
++        "//xla/service/spmd:spmd_partitioner",
++        "//xla/stream_executor:device_description",
++        "//xla/stream_executor/cuda:compilation_options",
++        "//xla/stream_executor/cuda:compilation_provider",
++        "//xla/stream_executor/cuda:cuda_compute_capability",
++        "//xla/tsl/lib/core:status_test_util",
++        "//xla/tsl/platform:statusor",
++        "@com_google_absl//absl/container:flat_hash_set",
++        "@com_google_absl//absl/status",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:status_matchers",
++        "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings",
++        "@com_google_absl//absl/strings:string_view",
++        "@com_google_absl//absl/types:span",
++        "@com_google_googletest//:gtest_main",
++        "@rime_xla//:rime_xla",
++    ],
++)
+diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
+new file mode 100644
+index 0000000..3565600
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
+@@ -0,0 +1,474 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "xla/backends/gpu/libraries/rime/rime_thunk_emitter.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/escaping.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "rime_xla_wire.hpp"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.h"
++#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
++#include "xla/backends/gpu/runtime/thunk.h"
++#include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
++#include "xla/codegen/emitters/kernel_arguments.h"
++#include "xla/ffi/attributes.h"
++#include "xla/hlo/ir/hlo_instructions.h"
++#include "xla/service/buffer_allocation.h"
++#include "xla/shape_util.h"
++#include "xla/stream_executor/cuda/compilation_options.h"
++#include "xla/stream_executor/cuda/compilation_provider.h"
++#include "xla/stream_executor/cuda/cuda_compute_capability.h"
++#include "xla/stream_executor/gpu/tma_metadata.h"
++#include "xla/stream_executor/kernel_args_packing_spec.h"
++#include "xla/stream_executor/kernel_spec.h"
++#include "xla/stream_executor/launch_dim.h"
++
++namespace xla::gpu {
++namespace {
++
++namespace se = ::stream_executor;
++
++#if RIME_XLA_ABI_VERSION >= 3
++absl::StatusOr<se::gpu::TmaDescriptor::TmaInterleave> ToTmaInterleave(
++    uint8_t value) {
++  switch (value) {
++    case 0:
++      return se::gpu::TmaDescriptor::TmaInterleave::kNone;
++    case 1:
++      return se::gpu::TmaDescriptor::TmaInterleave::k16B;
++    case 2:
++      return se::gpu::TmaDescriptor::TmaInterleave::k32B;
++    default:
++      return absl::InternalError(
++          absl::StrCat("Unknown Rime TMA interleave tag ", value));
++  }
++}
++
++absl::StatusOr<se::gpu::TmaDescriptor::TmaSwizzle> ToTmaSwizzle(uint8_t value) {
++  switch (value) {
++    case 0:
++      return se::gpu::TmaDescriptor::TmaSwizzle::kNone;
++    case 1:
++      return se::gpu::TmaDescriptor::TmaSwizzle::k32B;
++    case 2:
++      return se::gpu::TmaDescriptor::TmaSwizzle::k64B;
++    case 3:
++      return se::gpu::TmaDescriptor::TmaSwizzle::k128B;
++    default:
++      return absl::InternalError(
++          absl::StrCat("Unknown Rime TMA swizzle tag ", value));
++  }
++}
++
++absl::StatusOr<se::gpu::TmaDescriptor::TmaL2Promotion> ToTmaL2Promotion(
++    uint8_t value) {
++  switch (value) {
++    case 0:
++      return se::gpu::TmaDescriptor::TmaL2Promotion::kNone;
++    case 1:
++      return se::gpu::TmaDescriptor::TmaL2Promotion::k64B;
++    case 2:
++      return se::gpu::TmaDescriptor::TmaL2Promotion::k128B;
++    case 3:
++      return se::gpu::TmaDescriptor::TmaL2Promotion::k256B;
++    default:
++      return absl::InternalError(
++          absl::StrCat("Unknown Rime TMA L2 promotion tag ", value));
++  }
++}
++
++absl::StatusOr<se::gpu::TmaDescriptor::TmaFloatOobFill> ToTmaFloatOobFill(
++    uint8_t value) {
++  switch (value) {
++    case 0:
++      return se::gpu::TmaDescriptor::TmaFloatOobFill::kNone;
++    case 1:
++      return se::gpu::TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma;
++    default:
++      return absl::InternalError(
++          absl::StrCat("Unknown Rime TMA float OOB fill tag ", value));
++  }
++}
++#endif
++
++absl::StatusOr<std::vector<ShapeIndex>> ResultLeafIndices(
++    const HloCustomCallInstruction& instr) {
++  ABSL_ASSIGN_OR_RETURN(int64_t num_scratch, NumScratchBuffers(instr));
++  const Shape& root = instr.shape();
++  if (!root.IsTuple()) {
++    return std::vector<ShapeIndex>{ShapeIndex{}};
++  }
++  if (num_scratch > 0) {
++    const Shape& result_sub = root.tuple_shapes(0);
++    if (result_sub.IsArray()) {
++      return std::vector<ShapeIndex>{ShapeIndex{0}};
++    }
++    if (!result_sub.IsTuple()) {
++      return absl::InvalidArgumentError(
++          absl::StrCat("Unsupported Rime result shape ", root.ToString(true)));
++    }
++    std::vector<ShapeIndex> out;
++    out.reserve(result_sub.tuple_shapes().size());
++    for (int64_t i = 0; i < result_sub.tuple_shapes().size(); ++i) {
++      if (!result_sub.tuple_shapes(i).IsArray()) {
++        return absl::InvalidArgumentError(absl::StrCat(
++            "Unsupported nested Rime result shape ", root.ToString(true)));
++      }
++      out.push_back(ShapeIndex{0, i});
++    }
++    return out;
++  }
++  std::vector<ShapeIndex> out;
++  out.reserve(root.tuple_shapes().size());
++  for (int64_t i = 0; i < root.tuple_shapes().size(); ++i) {
++    if (!root.tuple_shapes(i).IsArray()) {
++      return absl::InvalidArgumentError(absl::StrCat(
++          "Unsupported nested Rime result shape ", root.ToString(true)));
++    }
++    out.push_back(ShapeIndex{i});
++  }
++  return out;
++}
++
++}  // namespace
++
++absl::StatusOr<ThunkSequence> EmitRimeNativeCustomCall(
++    const HloCustomCallInstruction& instr,
++    const NativeCustomCallEmitterContext& ctx) {
++  ABSL_ASSIGN_OR_RETURN(const se::cuda::CompilationProvider* provider,
++                        ctx.GetCudaCompilationProvider());
++  if (provider == nullptr) {
++    return absl::FailedPreconditionError(
++        "Rime native custom call requires an active CUDA CompilationProvider "
++        "from NVPTXCompiler");
++  }
++  return EmitRimeNativeCustomCallWithProvider(instr, ctx, *provider);
++}
++
++absl::StatusOr<ThunkSequence> EmitRimeNativeCustomCallWithProvider(
++    const HloCustomCallInstruction& instr,
++    const NativeCustomCallEmitterContext& ctx,
++    const se::cuda::CompilationProvider& compilation_provider) {
++  ABSL_ASSIGN_OR_RETURN(const se::CudaComputeCapability cc,
++                        GetCudaComputeCapability(ctx));
++  ABSL_RETURN_IF_ERROR(rime_bridge::CheckRimeAbiVersion());
++
++  ABSL_ASSIGN_OR_RETURN(xla::ffi::Attributes attrs, ctx.GetFfiAttributes());
++  ABSL_ASSIGN_OR_RETURN(absl::string_view plan_b64,
++                        attrs.Get<absl::string_view>("plan_b64"));
++  std::string decoded_plan;
++  if (!absl::Base64Unescape(plan_b64, &decoded_plan)) {
++    return absl::InvalidArgumentError(
++        "Malformed base64 'plan_b64' attribute on __rime$kernel custom call");
++  }
++
++  ABSL_ASSIGN_OR_RETURN(auto ptx_ceiling,
++                        rime_bridge::QueryPtxIsaCeiling(compilation_provider));
++
++  rime::xla_wire::CompileKernelRequest req;
++  req.backend_config.assign(decoded_plan.begin(), decoded_plan.end());
++  ABSL_ASSIGN_OR_RETURN(req.target,
++                        rime_bridge::DeviceTargetFromDescription(
++                            ctx.GetDeviceDescription(), ptx_ceiling.first,
++                            ptx_ceiling.second));
++
++  // Serialize finalized HLO operand/result subshapes (preserving bitcast/view
++  // shapes through buffer assignment) while using allocation slices strictly
++  // for aliasing and overlap identity.
++  req.operands.reserve(instr.operand_count());
++  std::vector<BufferAllocation::Slice> operand_slices;
++  operand_slices.reserve(instr.operand_count());
++  for (int64_t i = 0; i < instr.operand_count(); ++i) {
++    ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
++                          ctx.GetOperandAllocationSlice(i, ShapeIndex{}));
++    const Shape& op_shape = instr.operand(i)->shape();
++    ABSL_ASSIGN_OR_RETURN(rime::xla_wire::TensorDesc desc,
++                          rime_bridge::TensorDescFromShape(op_shape));
++    if (ShapeUtil::ByteSizeOf(op_shape) > slice.size()) {
++      return absl::InvalidArgumentError(absl::StrCat(
++          "Rime operand ", i, " shape ", op_shape.ToString(true), " exceeds ",
++          "allocation slice size ", slice.size()));
++    }
++    req.operands.push_back(std::move(desc));
++    operand_slices.push_back(slice);
++  }
++
++  ABSL_ASSIGN_OR_RETURN(std::vector<ShapeIndex> result_indices,
++                        ResultLeafIndices(instr));
++  req.results.reserve(result_indices.size());
++  std::vector<BufferAllocation::Slice> result_slices;
++  result_slices.reserve(result_indices.size());
++  for (size_t r_idx = 0; r_idx < result_indices.size(); ++r_idx) {
++    ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
++                          ctx.GetResultAllocationSlice(result_indices[r_idx]));
++    for (size_t prev_r = 0; prev_r < result_slices.size(); ++prev_r) {
++      if (result_slices[prev_r].OverlapsWith(slice)) {
++        return absl::InvalidArgumentError(
++            absl::StrCat("Rime result ", r_idx, " overlaps result ", prev_r));
++      }
++    }
++    const Shape& res_shape =
++        ShapeUtil::GetSubshape(instr.shape(), result_indices[r_idx]);
++    ABSL_ASSIGN_OR_RETURN(rime::xla_wire::TensorDesc desc,
++                          rime_bridge::TensorDescFromShape(res_shape));
++    if (ShapeUtil::ByteSizeOf(res_shape) > slice.size()) {
++      return absl::InvalidArgumentError(absl::StrCat(
++          "Rime result ", r_idx, " shape ", res_shape.ToString(true),
++          " exceeds allocation slice size ", slice.size()));
++    }
++    req.results.push_back(std::move(desc));
++    for (size_t o_idx = 0; o_idx < operand_slices.size(); ++o_idx) {
++      if (operand_slices[o_idx] == slice) {
++        req.output_aliases.push_back(
++            {static_cast<uint32_t>(r_idx), static_cast<uint32_t>(o_idx)});
++      } else if (operand_slices[o_idx].OverlapsWith(slice)) {
++        return absl::InvalidArgumentError(absl::StrCat(
++            "Rime result ", r_idx, " partially overlaps operand ", o_idx,
++            " without exact slice identity"));
++      }
++    }
++    result_slices.push_back(slice);
++  }
++
++  // Always emit verified PTX from librime_xla.a under the active provider's
++  // PTX ISA ceiling, then compile to CUBIN through XLA's selected CUDA
++  // CompilationProvider (already keyed in JAX's compilation cache).
++  req.ptxas_path = std::nullopt;
++  req.scratch_dir = std::nullopt;
++
++  rime::xla_wire::CompileKernelResponse compiled;
++  std::string err;
++  RimeXlaStatus status = rime::xla_wire::CompileKernel(req, compiled, err);
++  if (status != RIME_XLA_STATUS_OK) {
++    return rime_bridge::RimeStatusToAbslStatus(
++        status, "rime_xla_compile_kernel", err);
++  }
++
++  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_args,
++                        ctx.CreateKernelArguments());
++
++  se::KernelArgsPackingSpec packing_spec;
++#if RIME_XLA_ABI_VERSION >= 2
++  for (const rime::xla_wire::KernelArgBinding& binding :
++       compiled.arg_bindings) {
++    switch (binding.kind) {
++      case rime::xla_wire::KernelArgBindingKind::kOperand: {
++        const uint32_t idx = static_cast<uint32_t>(binding.value);
++        if (idx >= static_cast<uint32_t>(instr.operand_count())) {
++          return absl::InternalError(absl::StrCat(
++              "Rime operand binding index ", idx, " out of range (",
++              instr.operand_count(), " operands)"));
++        }
++        ABSL_ASSIGN_OR_RETURN(
++            int64_t pos,
++            kernel_args.PositionOfOperand(static_cast<int64_t>(idx)));
++        packing_spec.AddAddressArgument(pos);
++        break;
++      }
++      case rime::xla_wire::KernelArgBindingKind::kResult: {
++        const uint32_t idx = static_cast<uint32_t>(binding.value);
++        if (idx >= result_indices.size()) {
++          return absl::InternalError(absl::StrCat(
++              "Rime result binding index ", idx, " out of range (",
++              result_indices.size(), " results)"));
++        }
++        ABSL_ASSIGN_OR_RETURN(
++            int64_t pos, kernel_args.PositionOfResult(result_indices[idx]));
++        packing_spec.AddAddressArgument(pos);
++        break;
++      }
++      case rime::xla_wire::KernelArgBindingKind::kScalarU32:
++      case rime::xla_wire::KernelArgBindingKind::kScalarF32Bits: {
++        packing_spec.AddConstantArgument<uint32_t>(
++            static_cast<uint32_t>(binding.value));
++        break;
++      }
++      case rime::xla_wire::KernelArgBindingKind::kScalarU64:
++      case rime::xla_wire::KernelArgBindingKind::kScalarF64Bits: {
++        packing_spec.AddConstantArgument<uint64_t>(binding.value);
++        break;
++      }
++    }
++  }
++#else
++  for (const rime::xla_wire::BufferBinding& binding :
++       compiled.buffer_arg_bindings) {
++    int64_t pos = -1;
++    if (binding.kind == rime::xla_wire::BufferBindingKind::kOperand) {
++      if (binding.index >= static_cast<uint32_t>(instr.operand_count())) {
++        return absl::InternalError(absl::StrCat(
++            "Rime operand binding index ", binding.index, " out of range (",
++            instr.operand_count(), " operands)"));
++      }
++      ABSL_ASSIGN_OR_RETURN(
++          pos,
++          kernel_args.PositionOfOperand(static_cast<int64_t>(binding.index)));
++    } else {
++      if (binding.index >= result_indices.size()) {
++        return absl::InternalError(absl::StrCat(
++            "Rime result binding index ", binding.index, " out of range (",
++            result_indices.size(), " results)"));
++      }
++      ABSL_ASSIGN_OR_RETURN(
++          pos, kernel_args.PositionOfResult(result_indices[binding.index]));
++    }
++    packing_spec.AddAddressArgument(pos);
++  }
++#endif
++
++  std::vector<int64_t> zeroed_indices;
++  zeroed_indices.reserve(compiled.zeroed_output_indices.size());
++  for (uint32_t res_idx : compiled.zeroed_output_indices) {
++    if (res_idx >= result_indices.size()) {
++      return absl::InternalError(absl::StrCat(
++          "Rime zeroed_output_index ", res_idx, " out of range (",
++          result_indices.size(), " results)"));
++    }
++    ABSL_ASSIGN_OR_RETURN(
++        int64_t pos, kernel_args.PositionOfResult(result_indices[res_idx]));
++    zeroed_indices.push_back(pos);
++  }
++
++  if (compiled.entry_symbol.empty() || compiled.payload_bytes.empty()) {
++    return absl::InternalError(
++        "Rime compile returned empty entry_symbol or kernel payload");
++  }
++  if (compiled.payload_kind == rime::xla_wire::PayloadKind::kPtx &&
++      std::memchr(compiled.payload_bytes.data(), '\0',
++                  compiled.payload_bytes.size()) != nullptr) {
++    return absl::InternalError(
++        "Rime compile returned PTX payload containing embedded NUL byte");
++  }
++  if (compiled.grid_dims[0] == 0 || compiled.grid_dims[1] == 0 ||
++      compiled.grid_dims[2] == 0 || compiled.block_dims[0] == 0 ||
++      compiled.block_dims[1] == 0 || compiled.block_dims[2] == 0) {
++    return absl::InternalError(
++        "Rime compile returned zero grid or block launch dimension");
++  }
++
++  std::vector<uint8_t> cubin_bytes;
++  if (compiled.payload_kind == rime::xla_wire::PayloadKind::kCubin) {
++    cubin_bytes = std::move(compiled.payload_bytes);
++  } else {
++    absl::string_view ptx_view(
++        reinterpret_cast<const char*>(compiled.payload_bytes.data()),
++        compiled.payload_bytes.size());
++    se::cuda::CompilationOptions compile_options =
++        PtxCompileOptionsFromDebugOptions(ctx.GetDebugOptions());
++    ABSL_ASSIGN_OR_RETURN(
++        se::cuda::Assembly assembly,
++        compilation_provider.Compile(cc, ptx_view, compile_options));
++    if (assembly.cubin.empty()) {
++      return absl::InternalError(absl::StrCat(
++          "CUDA CompilationProvider '", compilation_provider.name(),
++          "' returned empty CUBIN for Rime kernel '", compiled.entry_symbol,
++          "'"));
++    }
++    cubin_bytes = std::move(assembly.cubin);
++  }
++
++#if RIME_XLA_ABI_VERSION >= 2
++  const size_t arity = compiled.arg_bindings.size();
++#else
++  const size_t arity = compiled.buffer_arg_bindings.size();
++#endif
++  se::KernelLoaderSpec loader_spec =
++      se::KernelLoaderSpec::CreateOwningCudaCubinInMemorySpec(
++          std::move(cubin_bytes), compiled.entry_symbol, arity,
++          std::move(packing_spec));
++
++  se::BlockDim block_dims(compiled.grid_dims[0], compiled.grid_dims[1],
++                          compiled.grid_dims[2]);
++  se::ThreadDim thread_dims(compiled.block_dims[0], compiled.block_dims[1],
++                            compiled.block_dims[2]);
++  std::optional<se::ClusterDim> cluster_dims;
++  if (compiled.cluster_dims[0] > 1 || compiled.cluster_dims[1] > 1 ||
++      compiled.cluster_dims[2] > 1) {
++    if (compiled.cluster_dims[0] == 0 || compiled.cluster_dims[1] == 0 ||
++        compiled.cluster_dims[2] == 0) {
++      return absl::InternalError("Rime compile returned zero cluster dimension");
++    }
++    cluster_dims = se::ClusterDim(compiled.cluster_dims[0],
++                                  compiled.cluster_dims[1],
++                                  compiled.cluster_dims[2]);
++  }
++
++  se::gpu::TmaMetadata tma_metadata;
++#if RIME_XLA_ABI_VERSION >= 3
++  for (const rime::xla_wire::TmaDescriptorBinding& td :
++       compiled.tma_descriptors) {
++    int64_t pos = -1;
++    if (!td.is_result) {
++      if (td.buffer_index >= static_cast<uint32_t>(instr.operand_count())) {
++        return absl::InternalError(absl::StrCat(
++            "Rime TMA operand index ", td.buffer_index, " out of range (",
++            instr.operand_count(), " operands)"));
++      }
++      ABSL_ASSIGN_OR_RETURN(
++          pos,
++          kernel_args.PositionOfOperand(static_cast<int64_t>(td.buffer_index)));
++    } else {
++      if (td.buffer_index >= result_indices.size()) {
++        return absl::InternalError(absl::StrCat(
++            "Rime TMA result index ", td.buffer_index, " out of range (",
++            result_indices.size(), " results)"));
++      }
++      ABSL_ASSIGN_OR_RETURN(
++          pos, kernel_args.PositionOfResult(result_indices[td.buffer_index]));
++    }
++    if (tma_metadata.arg_index_to_tma_info.contains(pos)) {
++      return absl::InternalError(absl::StrCat(
++          "Duplicate Rime TMA descriptor mapped to KernelArguments position ",
++          pos));
++    }
++    ABSL_ASSIGN_OR_RETURN(const auto interleave,
++                          ToTmaInterleave(td.interleave));
++    ABSL_ASSIGN_OR_RETURN(const auto swizzle, ToTmaSwizzle(td.swizzle));
++    ABSL_ASSIGN_OR_RETURN(const auto l2_promotion,
++                          ToTmaL2Promotion(td.l2_promotion));
++    ABSL_ASSIGN_OR_RETURN(const auto oob_fill,
++                          ToTmaFloatOobFill(td.float_oob_fill));
++    ABSL_ASSIGN_OR_RETURN(
++        se::gpu::TmaDescriptor se_desc,
++        se::gpu::TmaDescriptor::Create(
++            td.global_dims, td.global_strides, td.box_dims, td.element_strides,
++            static_cast<int>(td.element_byte_width), interleave, swizzle,
++            l2_promotion, oob_fill));
++    tma_metadata.arg_index_to_tma_info.emplace(pos, std::move(se_desc));
++  }
++#endif
++
++  return MakeCustomKernelThunkSequence(
++      ctx,
++      {/*name=*/compiled.entry_symbol,
++       /*kernel_spec=*/std::move(loader_spec),
++       /*block_dims=*/block_dims,
++       /*thread_dims=*/thread_dims,
++       /*cluster_dims=*/cluster_dims,
++       /*shared_memory_bytes=*/compiled.shared_memory_bytes,
++       /*use_pdl=*/compiled.use_pdl,
++       /*zeroed_output_buffer_indices=*/std::move(zeroed_indices),
++       /*tma_metadata=*/std::move(tma_metadata)},
++      kernel_args);
++}
++
++}  // namespace xla::gpu
+diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter.h b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.h
+new file mode 100644
+index 0000000..ae523c4
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.h
+@@ -0,0 +1,38 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#ifndef XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_THUNK_EMITTER_H_
++#define XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_THUNK_EMITTER_H_
++
++#include "absl/status/statusor.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
++#include "xla/backends/gpu/runtime/thunk.h"
++#include "xla/hlo/ir/hlo_instructions.h"
++#include "xla/stream_executor/cuda/compilation_provider.h"
++
++namespace xla::gpu {
++
++// Compile-time native custom-call handler for `"__rime$kernel"` emitted by
++// `RimeCompositeRewriter`. Compiles the planned kernel via `librime_xla.a`
++// using finalized HLO subshapes and XLA's selected CUDA CompilationProvider,
++// emitting a native `CustomKernelThunk`.
++absl::StatusOr<ThunkSequence> EmitRimeNativeCustomCall(
++    const HloCustomCallInstruction& instr,
++    const NativeCustomCallEmitterContext& ctx);
++
++// Same as `EmitRimeNativeCustomCall` with an explicit CUDA CompilationProvider
++// (used by unit tests with MockCompilationProvider).
++absl::StatusOr<ThunkSequence> EmitRimeNativeCustomCallWithProvider(
++    const HloCustomCallInstruction& instr,
++    const NativeCustomCallEmitterContext& ctx,
++    const stream_executor::cuda::CompilationProvider& compilation_provider);
++
++}  // namespace xla::gpu
++
++#endif  // XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_THUNK_EMITTER_H_
+diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter_registration.cc b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_registration.cc
+new file mode 100644
+index 0000000..82d11ca
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_registration.cc
+@@ -0,0 +1,21 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "rime_xla.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registration.h"
++#include "xla/backends/gpu/libraries/rime/rime_thunk_emitter.h"
++
++namespace xla::gpu {
++namespace {
++
++XLA_GPU_REGISTER_NATIVE_CUSTOM_CALL_HANDLER(RIME_XLA_CUSTOM_CALL_TARGET,
++                                            EmitRimeNativeCustomCall);
++
++}  // namespace
++}  // namespace xla::gpu
+diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
+new file mode 100644
+index 0000000..197e012
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
+@@ -0,0 +1,2673 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++#include "absl/container/flat_hash_set.h"
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/status_matchers.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "absl/types/span.h"
++#include "rime_xla.h"
++#include "xla/backends/gpu/hlo/transforms/explicit_stream_annotation_async_wrapper.h"
++#include "xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h"
++#include "xla/backends/gpu/libraries/rime/rime_thunk_emitter.h"
++#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
++#include "xla/backends/gpu/runtime/thunk.h"
++#include "xla/backends/gpu/runtime/thunk_payloads.h"
++#include "xla/backends/gpu/target_config/target_config.h"
++#include "xla/codegen/emitters/kernel_arguments.h"
++#include "xla/ffi/attributes.h"
++#include "xla/hlo/ir/hlo_casting_utils.h"
++#include "xla/hlo/ir/hlo_instructions.h"
++#include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/pass/hlo_pass_context.h"
++#include "xla/hlo/pass/hlo_pass_options.h"
++#include "xla/hlo/pass/hlo_pass_pipeline.h"
++#include "xla/hlo/pass/hlo_pass_registry.h"
++#include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
++#include "xla/hlo/transforms/call_inliner.h"
++#include "xla/hlo/transforms/sharding_propagation.h"
++#include "xla/hlo/utils/hlo_query.h"
++#include "xla/service/buffer_assignment.h"
++#include "xla/service/gpu/gpu_executable.pb.h"
++#include "xla/service/gpu_topology.h"
++#include "xla/service/hlo_module_config.h"
++#include "xla/service/hlo_verifier.h"
++#include "xla/service/shaped_slice.h"
++#include "xla/service/spmd/spmd_partitioner.h"
++#include "xla/shape.h"
++#include "xla/shape_util.h"
++#include "xla/stream_executor/cuda/compilation_options.h"
++#include "xla/stream_executor/cuda/compilation_provider.h"
++#include "xla/stream_executor/cuda/cuda_compute_capability.h"
++#include "xla/stream_executor/device_description.h"
++#include "xla/tsl/lib/core/status_test_util.h"
++#include "xla/tsl/platform/statusor.h"
++#include "xla/xla.pb.h"
++
++namespace xla::gpu {
++namespace {
++
++using ::absl_testing::IsOkAndHolds;
++using ::absl_testing::StatusIs;
++using ::testing::HasSubstr;
++using ::xla::spmd::SpmdPartitioner;
++using ::xla::spmd::SpmdPartitionerOptions;
++using RimeXlaPipelineTest = HloHardwareIndependentTestBase;
++
++class FakeCudaCompilationProvider final
++    : public stream_executor::cuda::CompilationProvider {
++ public:
++  explicit FakeCudaCompilationProvider(int latest_ptx_isa = 88)
++      : latest_ptx_isa_(latest_ptx_isa) {}
++
++  absl::StatusOr<stream_executor::cuda::Assembly> Compile(
++      const stream_executor::CudaComputeCapability& /*cc*/,
++      absl::string_view ptx,
++      const stream_executor::cuda::CompilationOptions& /*options*/)
++      const override {
++    if (ptx.empty()) {
++      return absl::InvalidArgumentError("empty PTX");
++    }
++    compiled_ptx_.push_back(std::string(ptx));
++    stream_executor::cuda::Assembly assembly;
++    // Valid ELF magic header for CustomKernelThunk payload tests.
++    assembly.cubin = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0};
++    return assembly;
++  }
++
++  absl::StatusOr<stream_executor::cuda::RelocatableModule>
++  CompileToRelocatableModule(
++      const stream_executor::CudaComputeCapability& /*cc*/,
++      absl::string_view /*ptx*/,
++      const stream_executor::cuda::CompilationOptions& /*options*/)
++      const override {
++    return absl::UnimplementedError("not used");
++  }
++
++  bool SupportsCompileToRelocatableModule() const override { return false; }
++  bool SupportsCompileAndLink() const override { return false; }
++
++  absl::StatusOr<stream_executor::cuda::Assembly> CompileAndLink(
++      const stream_executor::CudaComputeCapability& /*cc*/,
++      absl::Span<const RelocatableModuleOrPtx> /*inputs*/,
++      const stream_executor::cuda::CompilationOptions& /*options*/)
++      const override {
++    return absl::UnimplementedError("not used");
++  }
++
++  absl::StatusOr<int> GetLatestPtxIsaVersion() const override {
++    return latest_ptx_isa_;
++  }
++
++  std::string name() const override { return "FakeCudaCompilationProvider"; }
++
++  const std::vector<std::string>& compiled_ptx() const { return compiled_ptx_; }
++
++ private:
++  int latest_ptx_isa_;
++  mutable std::vector<std::string> compiled_ptx_;
++};
++
++absl::StatusOr<ThunkSequence> EmitWithFakeProvider(
++    const NativeCustomCallHandlerTester& tester, int latest_ptx_isa = 88) {
++  FakeCudaCompilationProvider provider(latest_ptx_isa);
++  return EmitRimeNativeCustomCallWithProvider(tester.instruction(),
++                                              tester.context(), provider);
++}
++
++int CountCollectives(const HloModule& module) {
++  int count = 0;
++  for (const HloComputation* comp : module.computations()) {
++    for (const HloInstruction* inst : comp->instructions()) {
++      if (hlo_query::IsCollectiveCommunicationOp(inst->opcode())) {
++        ++count;
++      }
++    }
++  }
++  return count;
++}
++
++int CountRimeCustomCalls(const HloModule& module) {
++  int count = 0;
++  for (const HloComputation* comp : module.computations()) {
++    for (const HloInstruction* inst : comp->instructions()) {
++      if (inst->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET)) {
++        ++count;
++      }
++    }
++  }
++  return count;
++}
++
++absl::StatusOr<stream_executor::DeviceDescription> HopperDescription() {
++  ABSL_ASSIGN_OR_RETURN(auto proto, GetGpuTargetConfig(GpuModel::H100_SXM));
++  ABSL_ASSIGN_OR_RETURN(auto cfg, GpuTargetConfig::FromProto(proto));
++  return cfg.device_description;
++}
++
++absl::StatusOr<stream_executor::DeviceDescription> B300Description() {
++  ABSL_ASSIGN_OR_RETURN(auto proto, GetGpuTargetConfig(GpuModel::B300));
++  ABSL_ASSIGN_OR_RETURN(auto cfg, GpuTargetConfig::FromProto(proto));
++  return cfg.device_description;
++}
++
++TEST_F(RimeXlaPipelineTest, LowersGemmCompositeAndDeduplicatesThunkPayloads) {
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_gemm_test
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      %c0 = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++      %c1 = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++      ROOT %out = (bf16[32,32]{1,0}, bf16[32,32]{1,0}) tuple(%c0, %c1)
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++  const HloInstruction* root = module->entry_computation()->root_instruction();
++  ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
++  const auto* cc0 = Cast<HloCustomCallInstruction>(root->operand(0));
++  const auto* cc1 = Cast<HloCustomCallInstruction>(root->operand(1));
++  EXPECT_EQ(cc0->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++  EXPECT_EQ(cc1->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++  EXPECT_TRUE(cc0->layout_constrained());
++
++  std::string rewritten_hlo = module->ToString();
++  NativeCustomCallHandlerTester::Options opt0;
++  opt0.gpu_model = GpuModel::H100_SXM;
++  opt0.instruction_name = std::string(cc0->name());
++  ASSERT_OK_AND_ASSIGN(auto tester0,
++                       NativeCustomCallHandlerTester::Create(rewritten_hlo, opt0));
++  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks0, EmitWithFakeProvider(*tester0));
++  ASSERT_EQ(thunks0.size(), 1);
++  ASSERT_EQ(thunks0[0]->kind(), Thunk::kCustomKernel);
++
++  NativeCustomCallHandlerTester::Options opt1;
++  opt1.gpu_model = GpuModel::H100_SXM;
++  opt1.instruction_name = std::string(cc1->name());
++  ASSERT_OK_AND_ASSIGN(auto tester1,
++                       NativeCustomCallHandlerTester::Create(rewritten_hlo, opt1));
++  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks1, EmitWithFakeProvider(*tester1));
++  ASSERT_EQ(thunks1.size(), 1);
++  ASSERT_EQ(thunks1[0]->kind(), Thunk::kCustomKernel);
++
++  GpuExecutableProto exec_proto;
++  ASSERT_OK_AND_ASSIGN(*exec_proto.add_thunks(), thunks0[0]->ToProto());
++  ASSERT_OK_AND_ASSIGN(*exec_proto.add_thunks(), thunks1[0]->ToProto());
++  InternThunkPayloads(exec_proto);
++  EXPECT_EQ(exec_proto.thunk_payloads_size(), 1);
++  ASSERT_OK(ResolveThunkPayloads(exec_proto));
++  EXPECT_EQ(exec_proto.thunk_payloads_size(), 0);
++}
++
++TEST_F(RimeXlaPipelineTest, BitcastedReshapedOperandUsesFinalizedHloSubshape) {
++  // Operand 0 comes from a rank-3 [2, 16, 64] parameter viewed through a
++  // layout-preserving rank-2 [32, 64] bitcast. Buffer assignment's HloValue
++  // shape stays rank-3, so the emitter MUST serialize the finalized HLO
++  // subshape [32, 64] rather than GetOperandShapedSlice().shape.
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_gemm_bitcast_view
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0_3d = bf16[2,16,64]{2,1,0} parameter(0)
++      %p0 = bf16[32,64]{1,0} bitcast(%p0_3d)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %gemm = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc, /*driver_ptx_major=*/8,
++                                 /*driver_ptx_minor=*/8);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++  NativeCustomCallHandlerTester::Options opt;
++  opt.gpu_model = GpuModel::H100_SXM;
++  ASSERT_OK_AND_ASSIGN(
++      auto tester,
++      NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++  FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/88);
++  ASSERT_OK_AND_ASSIGN(
++      ThunkSequence thunks,
++      EmitRimeNativeCustomCallWithProvider(tester->instruction(),
++                                           tester->context(), provider));
++  ASSERT_EQ(thunks.size(), 1);
++  ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  EXPECT_EQ(provider.compiled_ptx().size(), 1);
++}
++
++TEST_F(RimeXlaPipelineTest,
++       EnforcesPtxIsaCeilingAndPreservesFrontendAttributes) {
++  constexpr absl::string_view kB300StreamHlo = R"(
++    HloModule rime_b300_ptx_and_stream
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      ROOT %out = f32[256,256]{1,0} copy(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %res = f32[256,256]{1,0} parameter(2)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          _xla_stream_annotation="1",
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      ROOT %sum = f32[256,256]{1,0} add(%gemm, %res),
++        frontend_attributes={_xla_stream_annotation="2"}
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++
++  // 1. PTX 8.4 ceiling cannot load sm_103a (requires PTX 8.8): rewriter must
++  // decline BEFORE erasing the portable decomposition.
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kB300StreamHlo));
++    RimeCompositeRewriter old_ptx_rewriter(b300_desc, /*driver_ptx_major=*/8,
++                                           /*driver_ptx_minor=*/4);
++    EXPECT_THAT(old_ptx_rewriter.Run(mod.get()), IsOkAndHolds(false));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 0);
++  }
++
++  // 2. PTX 8.8 ceiling accepts the composite, preserves
++  // `_xla_stream_annotation="1"` on `__rime$kernel`, strips `composite.*`,
++  // refuses to fuse `%sum` across the stream annotation boundary ("1" vs "2"),
++  // and passes `ExplicitStreamAnnotationAsyncWrapper` + `HloVerifier`.
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kB300StreamHlo));
++    RimeCompositeRewriter ok_rewriter(b300_desc, /*driver_ptx_major=*/8,
++                                      /*driver_ptx_minor=*/8);
++    EXPECT_THAT(ok_rewriter.Run(mod.get()), IsOkAndHolds(true));
++    const HloInstruction* root = mod->entry_computation()->root_instruction();
++    ASSERT_EQ(root->opcode(), HloOpcode::kAdd);
++    const auto* cc = Cast<HloCustomCallInstruction>(root->operand(0));
++    EXPECT_EQ(cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++    EXPECT_EQ(cc->get_frontend_attribute("_xla_stream_annotation"), "1");
++    EXPECT_FALSE(cc->get_frontend_attribute("composite.name").has_value());
++
++    ExplicitStreamAnnotationAsyncWrapper async_wrapper;
++    EXPECT_THAT(async_wrapper.Run(mod.get()), IsOkAndHolds(true));
++    ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
++                          /*allow_mixed_precision=*/false)
++                  .Run(mod.get())
++                  .status());
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++  }
++
++  // 3. `locality_domain:0` + `inlineable="false"` must retain a non-inlineable
++  // `kCall` boundary with `__rime$kernel` inside and zero nested stream
++  // attributes so `ExplicitStreamAnnotationAsyncWrapper` accepts it cleanly.
++  constexpr absl::string_view kLocalityDomainHlo = R"(
++    HloModule rime_b300_locality_domain
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      ROOT %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          _xla_stream_annotation="locality_domain:0",
++          inlineable="false",
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kLocalityDomainHlo));
++    RimeCompositeRewriter ok_rewriter(b300_desc, /*driver_ptx_major=*/8,
++                                      /*driver_ptx_minor=*/8);
++    EXPECT_THAT(ok_rewriter.Run(mod.get()), IsOkAndHolds(true));
++    const HloInstruction* root = mod->entry_computation()->root_instruction();
++    ASSERT_EQ(root->opcode(), HloOpcode::kCall);
++    EXPECT_FALSE(root->is_composite());
++    EXPECT_EQ(root->get_frontend_attribute("_xla_stream_annotation"),
++              "locality_domain:0");
++    EXPECT_EQ(root->get_frontend_attribute("inlineable"), "false");
++    EXPECT_FALSE(root->get_frontend_attribute("composite.name").has_value());
++    const HloInstruction* inner_root = root->to_apply()->root_instruction();
++    EXPECT_TRUE(inner_root->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++    EXPECT_FALSE(
++        inner_root->get_frontend_attribute("_xla_stream_annotation").has_value());
++
++    ExplicitStreamAnnotationAsyncWrapper async_wrapper;
++    EXPECT_THAT(async_wrapper.Run(mod.get()), IsOkAndHolds(true));
++    CallInliner inliner(/*single_call_site=*/false, {});
++    ASSERT_OK(inliner.Run(mod.get()).status());
++    ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
++                          /*allow_mixed_precision=*/false)
++                  .Run(mod.get())
++                  .status());
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++  }
++
++  // 4. Registered `EmitRimeNativeCustomCall` reads the provider supplied via
++  // `NativeCustomCallEmitterContext::GetCudaCompilationProvider()` and fails
++  // cleanly if no provider is configured.
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kB300StreamHlo));
++    RimeCompositeRewriter ok_rewriter(b300_desc, /*driver_ptx_major=*/8,
++                                      /*driver_ptx_minor=*/8);
++    EXPECT_THAT(ok_rewriter.Run(mod.get()), IsOkAndHolds(true));
++    const auto* cc = Cast<HloCustomCallInstruction>(
++        mod->entry_computation()->root_instruction()->operand(0));
++    FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/88);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    opt.instruction_name = std::string(cc->name());
++    opt.cuda_compilation_provider = &provider;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, tester->EmitThunks());
++    ASSERT_EQ(thunks.size(), 1);
++    EXPECT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    EXPECT_EQ(provider.compiled_ptx().size(), 1);
++
++    opt.cuda_compilation_provider = nullptr;
++    ASSERT_OK_AND_ASSIGN(
++        auto no_provider_tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    EXPECT_THAT(no_provider_tester->EmitThunks(),
++                StatusIs(absl::StatusCode::kUnimplemented));
++  }
++}
++
++TEST_F(RimeXlaPipelineTest,
++       PreservesRowShardedSpmdGemmAndKeepsContractingAllReduce) {
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++
++  auto run_pipeline = [&](HloModule* module) -> absl::Status {
++    HloPassContext pass_ctx;
++    HloPassOptions opts = {{"preserve_composite_prefix", "rime."}};
++    ABSL_ASSIGN_OR_RETURN(
++        auto pre_inliner,
++        HloPassRegistry::Global().Create("call-inliner", pass_ctx, opts));
++    ABSL_RETURN_IF_ERROR(pre_inliner->Run(module).status());
++
++    HloPassPipeline pipeline("rime-spmd-tiled");
++    pipeline.AddPass<ShardingPropagation>(/*is_spmd=*/true);
++    pipeline.AddPass<SpmdPartitioner>(
++        /*num_partitions=*/module->config().num_partitions(),
++        /*num_replicas=*/1, SpmdPartitionerOptions{});
++    pipeline.AddPass<RimeCompositeRewriter>(desc, /*driver_ptx_major=*/8,
++                                            /*driver_ptx_minor=*/8);
++    pipeline.AddPass<CallInliner>(/*single_call_site=*/false,
++                                  absl::flat_hash_set<std::string>{});
++    pipeline.AddPass<HloVerifier>(/*layout_sensitive=*/false,
++                                  /*allow_mixed_precision=*/false);
++    return pipeline.Run(module).status();
++  };
++
++  // 1. Row-sharded `A[512, 256] (devices=[2,1]) @ B[256, 256] (replicated)`
++  // partitions cleanly into local `A[256, 256] @ B[256, 256]` with 0
++  // collectives and lowers to `__rime$kernel` on local shard shapes.
++  constexpr absl::string_view kRowShardedHlo = R"(
++    HloModule rime_spmd_row_sharded_gemm
++
++    %rime.gemm.decomp {
++      %a = bf16[512,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      %dot = f32[512,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      ROOT %out = bf16[512,256]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[512,256]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
++      %p1 = bf16[256,256]{1,0} parameter(1), sharding={replicated}
++      ROOT %gemm = bf16[512,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        sharding={devices=[2,1]<=[2]},
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    HloModuleConfig cfg = GetModuleConfigForTest();
++    cfg.set_use_spmd_partitioning(true);
++    cfg.set_num_partitions(2);
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kRowShardedHlo, cfg));
++    ASSERT_OK(run_pipeline(mod.get()));
++    EXPECT_EQ(CountCollectives(*mod), 0);
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    const auto* cc = Cast<HloCustomCallInstruction>(
++        mod->entry_computation()->root_instruction());
++    EXPECT_EQ(cc->shape().dimensions(0), 256);
++    EXPECT_EQ(cc->shape().dimensions(1), 256);
++  }
++
++  // 2. Contracting-K-sharded GEMM inserts AllReduce inside the callee, so
++  // composite provenance is dropped and post-SPMD CallInliner keeps AllReduce.
++  constexpr absl::string_view kContractingShardedHlo = R"(
++    HloModule rime_spmd_contracting_gemm
++
++    %rime.gemm.decomp {
++      %a = bf16[256,512]{1,0} parameter(0)
++      %b = bf16[256,512]{1,0} parameter(1)
++      %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      ROOT %out = bf16[256,256]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,512]{1,0} parameter(0), sharding={devices=[1,2]<=[2]}
++      %p1 = bf16[256,512]{1,0} parameter(1), sharding={devices=[1,2]<=[2]}
++      ROOT %gemm = bf16[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        sharding={replicated},
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    HloModuleConfig cfg = GetModuleConfigForTest();
++    cfg.set_use_spmd_partitioning(true);
++    cfg.set_num_partitions(2);
++    ASSERT_OK_AND_ASSIGN(
++        auto mod, ParseAndReturnVerifiedModule(kContractingShardedHlo, cfg));
++    ASSERT_OK(run_pipeline(mod.get()));
++    EXPECT_GE(CountCollectives(*mod), 1);
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 0);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, DeclinedCompositeFallsBackToCallInliner) {
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_declined_test
++
++    %rime.unknown_op.decomp {
++      %x = f32[8]{0} parameter(0)
++      ROOT %y = f32[8]{0} negate(%x)
++    }
++
++    ENTRY %main {
++      %p0 = f32[8]{0} parameter(0)
++      ROOT %c = f32[8]{0} call(%p0),
++        to_apply=%rime.unknown_op.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{}",
++          composite.name="rime.unknown_op",
++          composite.version="1"
++        }
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(false));
++  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
++            HloOpcode::kCall);
++
++  CallInliner inliner(/*single_call_site=*/false, {});
++  EXPECT_THAT(inliner.Run(module.get()), IsOkAndHolds(true));
++  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
++            HloOpcode::kNegate);
++}
++
++TEST_F(RimeXlaPipelineTest,
++       PreservesLocalSpmdAndKeepsCollectivesAcrossPartitioning) {
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++
++  auto run_spmd_and_rewrite = [&](HloModule* module,
++                                  bool run_pre_spmd_inliner) -> absl::Status {
++    if (run_pre_spmd_inliner) {
++      HloPassContext pass_ctx;
++      HloPassOptions opts = {{"preserve_composite_prefix", "rime."}};
++      ABSL_ASSIGN_OR_RETURN(
++          auto pre_inliner,
++          HloPassRegistry::Global().Create("call-inliner", pass_ctx, opts));
++      ABSL_RETURN_IF_ERROR(pre_inliner->Run(module).status());
++    }
++    HloPassPipeline pipeline("rime-spmd-to-rewrite");
++    pipeline.AddPass<ShardingPropagation>(/*is_spmd=*/true);
++    pipeline.AddPass<SpmdPartitioner>(
++        /*num_partitions=*/module->config().num_partitions(),
++        /*num_replicas=*/1, SpmdPartitionerOptions{});
++    pipeline.AddPass<RimeCompositeRewriter>(desc);
++    pipeline.AddPass<CallInliner>(/*single_call_site=*/false,
++                                  absl::flat_hash_set<std::string>{});
++    pipeline.AddPass<HloVerifier>(/*layout_sensitive=*/false,
++                                  /*allow_mixed_precision=*/false);
++    return pipeline.Run(module).status();
++  };
++
++  // 1. Maximal-device input feeding a replicated GEMM needs a Broadcast
++  // (AllReduce) to distribute device 0's input. Both the full pipeline (with
++  // pre-SPMD call-inliner) and direct SpmdPartitioner (testing HandleCall's
++  // own guard) MUST keep the AllReduce collective and NOT rewrite to Rime.
++  constexpr absl::string_view kMaximalToReplicatedHlo = R"(
++    HloModule rime_spmd_max_to_rep
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0), sharding={maximal device=0}
++      %p1 = bf16[64,32]{1,0} parameter(1), sharding={replicated}
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        sharding={replicated},
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  for (bool run_pre_inliner : {true, false}) {
++    HloModuleConfig cfg =
++        GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/4);
++    cfg.set_use_spmd_partitioning(true);
++    ASSERT_OK_AND_ASSIGN(
++        auto mod, ParseAndReturnVerifiedModule(kMaximalToReplicatedHlo, cfg));
++    ASSERT_OK(run_spmd_and_rewrite(mod.get(), run_pre_inliner));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 0);
++    EXPECT_GT(CountCollectives(*mod), 0);
++  }
++
++  // 2. Different maximal devices (device 0 + device 1 -> device 0) require
++  // cross-device transfer. Must NOT rewrite to Rime and collective must survive.
++  constexpr absl::string_view kCrossDeviceMaximalHlo = R"(
++    HloModule rime_spmd_diff_maximal
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0), sharding={maximal device=0}
++      %p1 = bf16[64,32]{1,0} parameter(1), sharding={maximal device=1}
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        sharding={maximal device=0},
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  for (bool run_pre_inliner : {true, false}) {
++    HloModuleConfig cfg =
++        GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/4);
++    cfg.set_use_spmd_partitioning(true);
++    ASSERT_OK_AND_ASSIGN(
++        auto mod, ParseAndReturnVerifiedModule(kCrossDeviceMaximalHlo, cfg));
++    ASSERT_OK(run_spmd_and_rewrite(mod.get(), run_pre_inliner));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 0);
++    EXPECT_GT(CountCollectives(*mod), 0);
++  }
++
++  // 3. Uniform {manual} operands and call: strictly local across SPMD, so the
++  // composite survives pre-SPMD inlining and SpmdPartitioner and lowers to
++  // __rime$kernel with zero collectives.
++  constexpr absl::string_view kManualSpmdHlo = R"(
++    HloModule rime_spmd_manual
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0), sharding={manual}
++      %p1 = bf16[64,32]{1,0} parameter(1), sharding={manual}
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        sharding={manual},
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    HloModuleConfig cfg =
++        GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/4);
++    cfg.set_use_spmd_partitioning(true);
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kManualSpmdHlo, cfg));
++    ASSERT_OK(run_spmd_and_rewrite(mod.get(), /*run_pre_spmd_inliner=*/true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    EXPECT_EQ(CountCollectives(*mod), 0);
++    EXPECT_TRUE(mod->entry_computation()->root_instruction()->IsCustomCall(
++        RIME_XLA_CUSTOM_CALL_TARGET));
++  }
++
++  // 4. Generic non-Rime composite under {manual} must NOT have is_composite
++  // restored by HandleCall (HandleCall change is strictly scoped to rime.*).
++  constexpr absl::string_view kNonRimeManualHlo = R"(
++    HloModule non_rime_spmd_manual
++
++    %other.op.decomp {
++      %a = bf16[32,32]{1,0} parameter(0)
++      ROOT %out = bf16[32,32]{1,0} negate(%a)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,32]{1,0} parameter(0), sharding={manual}
++      ROOT %c = bf16[32,32]{1,0} call(%p0),
++        to_apply=%other.op.decomp, is_composite=true,
++        sharding={manual},
++        frontend_attributes={
++          composite.attributes="{}",
++          composite.name="other.op",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    HloModuleConfig cfg =
++        GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/4);
++    cfg.set_use_spmd_partitioning(true);
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kNonRimeManualHlo, cfg));
++    ASSERT_OK(ShardingPropagation(/*is_spmd=*/true).Run(mod.get()).status());
++    ASSERT_OK(SpmdPartitioner(/*num_partitions=*/4, /*num_replicas=*/1,
++                              SpmdPartitionerOptions{})
++                  .Run(mod.get())
++                  .status());
++    const HloInstruction* root = mod->entry_computation()->root_instruction();
++    ASSERT_EQ(root->opcode(), HloOpcode::kCall);
++    EXPECT_FALSE(root->is_composite());
++  }
++
++  // 5. Both single-partition and multi-partition unannotated composites stay
++  // intact through pre-SPMD CallInliner so SpmdPartitioner partitions them and
++  // preserves pure-local composites onto Rime.
++  constexpr absl::string_view kUnannotatedHlo = R"(
++    HloModule rime_spmd_unannotated
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  HloPassContext pass_ctx;
++  HloPassOptions opts = {{"preserve_composite_prefix", "rime."}};
++  ASSERT_OK_AND_ASSIGN(
++      auto pre_inliner,
++      HloPassRegistry::Global().Create("call-inliner", pass_ctx, opts));
++  ASSERT_OK_AND_ASSIGN(auto single_mod,
++                       ParseAndReturnVerifiedModule(kUnannotatedHlo));
++  single_mod->mutable_config().set_num_partitions(1);
++  single_mod->mutable_config().set_use_spmd_partitioning(false);
++  EXPECT_THAT(pre_inliner->Run(single_mod.get()), IsOkAndHolds(false));
++  EXPECT_EQ(single_mod->entry_computation()->root_instruction()->opcode(),
++            HloOpcode::kCall);
++
++  ASSERT_OK_AND_ASSIGN(auto spmd_unannotated,
++                       ParseAndReturnVerifiedModule(kUnannotatedHlo));
++  spmd_unannotated->mutable_config().set_num_partitions(4);
++  spmd_unannotated->mutable_config().set_use_spmd_partitioning(true);
++  EXPECT_THAT(pre_inliner->Run(spmd_unannotated.get()), IsOkAndHolds(false));
++  EXPECT_EQ(spmd_unannotated->entry_computation()->root_instruction()->opcode(),
++            HloOpcode::kCall);
++  ASSERT_OK(
++      run_spmd_and_rewrite(spmd_unannotated.get(), /*run_pre_spmd_inliner=*/false));
++  EXPECT_EQ(CountRimeCustomCalls(*spmd_unannotated), 1);
++  EXPECT_EQ(CountCollectives(*spmd_unannotated), 0);
++}
++
++TEST_F(RimeXlaPipelineTest,
++       RelaysControlDepsDeclinesSideEffectsAndGuardsFusedAddLayout) {
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  RimeCompositeRewriter rewriter(desc);
++
++  // 1. Effectful decomposition must be declined so side effects are not erased.
++  constexpr absl::string_view kEffectfulHlo = R"(
++    HloModule rime_effectful
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %side = bf16[32,64]{1,0} custom-call(%a), custom_call_target="side_op",
++        custom_call_has_side_effect=true
++      %dot = f32[32,32]{1,0} dot(%side, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  ASSERT_OK_AND_ASSIGN(auto eff_mod,
++                       ParseAndReturnVerifiedModule(kEffectfulHlo));
++  EXPECT_THAT(rewriter.Run(eff_mod.get()), IsOkAndHolds(false));
++  EXPECT_EQ(eff_mod->entry_computation()->root_instruction()->opcode(),
++            HloOpcode::kCall);
++
++  // 2. Ordinary call with control predecessor and control successor must relay
++  // both control edges onto the replacement custom call cleanly.
++  constexpr absl::string_view kControlledHlo = R"(
++    HloModule rime_controlled
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      %pre = bf16[32,64]{1,0} custom-call(%p0), custom_call_target="pre_op",
++        custom_call_has_side_effect=true
++      %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        control-predecessors={%pre},
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++      %post = bf16[64,32]{1,0} custom-call(%p1), custom_call_target="post_op",
++        custom_call_has_side_effect=true, control-predecessors={%c}
++      ROOT %out = (bf16[32,32]{1,0}, bf16[64,32]{1,0}) tuple(%c, %post)
++    }
++  )";
++  ASSERT_OK_AND_ASSIGN(auto ctrl_mod,
++                       ParseAndReturnVerifiedModule(kControlledHlo));
++  EXPECT_THAT(rewriter.Run(ctrl_mod.get()), IsOkAndHolds(true));
++  ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
++                        /*allow_mixed_precision=*/false)
++                .Run(ctrl_mod.get())
++                .status());
++  const HloInstruction* root = ctrl_mod->entry_computation()->root_instruction();
++  const HloInstruction* cc = root->operand(0);
++  const HloInstruction* post = root->operand(1);
++  ASSERT_TRUE(cc->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++  ASSERT_EQ(cc->control_predecessors().size(), 1);
++  EXPECT_TRUE(cc->control_predecessors()[0]->IsCustomCall("pre_op"));
++  ASSERT_EQ(cc->control_successors().size(), 1);
++  EXPECT_EQ(cc->control_successors()[0], post);
++
++  // 3. Trailing add with non-default result memory space (:S(5)) must NOT be
++  // fused into the custom call (its memory space must remain intact on kAdd).
++  constexpr absl::string_view kAddNonDefaultLayoutHlo = R"(
++    HloModule rime_add_host_result
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      %p2 = bf16[32,32]{1,0} parameter(2)
++      %gemm = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++      ROOT %sum = bf16[32,32]{1,0:S(5)} add(%gemm, %p2)
++    }
++  )";
++  ASSERT_OK_AND_ASSIGN(auto add_mod,
++                       ParseAndReturnVerifiedModule(kAddNonDefaultLayoutHlo));
++  EXPECT_THAT(rewriter.Run(add_mod.get()), IsOkAndHolds(true));
++  const HloInstruction* add_root =
++      add_mod->entry_computation()->root_instruction();
++  ASSERT_EQ(add_root->opcode(), HloOpcode::kAdd);
++  EXPECT_EQ(add_root->shape().layout().memory_space(), 5);
++  EXPECT_TRUE(add_root->operand(0)->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++  EXPECT_EQ(add_root->operand(0)->operand_count(), 2);
++
++  // 4. Composite call with non-default result memory space (:S(5)) feeding a
++  // default-space trailing add must NOT fuse or rewrite (original :S(5) call
++  // placement must not be dropped).
++  constexpr absl::string_view kCallNonDefaultAddDefaultHlo = R"(
++    HloModule rime_call_host_add_default
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0:S(5)} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      %p2 = bf16[32,32]{1,0} parameter(2)
++      %gemm = bf16[32,32]{1,0:S(5)} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++      ROOT %sum = bf16[32,32]{1,0} add(%gemm, %p2)
++    }
++  )";
++  ASSERT_OK_AND_ASSIGN(
++      auto call_host_mod,
++      ParseAndReturnVerifiedModule(kCallNonDefaultAddDefaultHlo));
++  EXPECT_THAT(rewriter.Run(call_host_mod.get()), IsOkAndHolds(false));
++  const HloInstruction* call_host_root =
++      call_host_mod->entry_computation()->root_instruction();
++  ASSERT_EQ(call_host_root->opcode(), HloOpcode::kAdd);
++  EXPECT_EQ(call_host_root->operand(0)->opcode(), HloOpcode::kCall);
++  EXPECT_EQ(call_host_root->operand(0)->shape().layout().memory_space(), 5);
++}
++
++TEST_F(RimeXlaPipelineTest, DeclinesNonDefaultMemorySpaceAndUnsupportedMlirAttrs) {
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  RimeCompositeRewriter rewriter(desc);
++
++  // Non-default memory space on operand must decline cleanly without rewriting.
++  constexpr absl::string_view kHostMemHlo = R"(
++    HloModule rime_host_mem
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0:S(5)} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0:S(5)} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  ASSERT_OK_AND_ASSIGN(auto host_mod, ParseAndReturnVerifiedModule(kHostMemHlo));
++  EXPECT_THAT(rewriter.Run(host_mod.get()), IsOkAndHolds(false));
++
++  // Exercise each unsupported MLIR attribute kind separately under a recognized
++  // key (`transpose_a`), including >64-bit i128 that does not fit in int64_t,
++  // unsigned ui64 > int64_t::max(), boolean array, and non-IEEE float.
++  const std::vector<absl::string_view> kUnsupportedAttrs = {
++      "{transpose_a = [true, false], transpose_b = false}",
++      "{transpose_a = 170141183460469231731687303715884105727 : i128, transpose_b = false}",
++      "{transpose_a = 18446744073709551615 : ui64, transpose_b = false}",
++      "{transpose_a = 1.0 : f8E4M3FN, transpose_b = false}",
++  };
++  for (absl::string_view attrs : kUnsupportedAttrs) {
++    std::string hlo = absl::StrCat(R"(
++      HloModule rime_bad_attr
++
++      %rime.gemm_bf16_leaf.decomp {
++        %a = bf16[32,64]{1,0} parameter(0)
++        %b = bf16[64,32]{1,0} parameter(1)
++        %dot = f32[32,32]{1,0} dot(%a, %b),
++          lhs_contracting_dims={1}, rhs_contracting_dims={0}
++        ROOT %out = bf16[32,32]{1,0} convert(%dot)
++      }
++
++      ENTRY %main {
++        %p0 = bf16[32,64]{1,0} parameter(0)
++        %p1 = bf16[64,32]{1,0} parameter(1)
++        ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++          to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++          frontend_attributes={
++            composite.attributes=")",
++                                   attrs, R"(",
++            composite.name="rime.gemm_bf16_leaf",
++            composite.version="1"
++          }
++      }
++    )");
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(hlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(false)) << attrs;
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, RejectsPartialBufferOverlapOnEmit) {
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  RimeCompositeRewriter rewriter(desc);
++
++  // Reusable emitter context that places result 0 at [0, 2048), overlaps
++  // operand 0 (A, 4096 bytes) at [1024, 5120) inside the same allocation, and
++  // optionally keeps operand 2 (C_in) EXACTLY aliased at [0, 2048).
++  // Without EmitRimeNativeCustomCall's OverlapsWith check, both non-accumulating
++  // (aliases=[]) and accumulating (aliases=[(0,2)]) requests would satisfy
++  // compile.rs and succeed.
++  class PartialOverlapContext final : public NativeCustomCallEmitterContext {
++   public:
++    PartialOverlapContext(const NativeCustomCallEmitterContext& inner,
++                          BufferAllocation* alloc, bool exact_alias_op2)
++        : inner_(inner), alloc_(alloc), exact_alias_op2_(exact_alias_op2) {}
++
++    const GpuTopology& GetTargetTopology() const override {
++      return inner_.GetTargetTopology();
++    }
++    const stream_executor::DeviceDescription& GetDeviceDescription()
++        const override {
++      return inner_.GetDeviceDescription();
++    }
++    const DebugOptions& GetDebugOptions() const override {
++      return inner_.GetDebugOptions();
++    }
++    Thunk::ThunkInfo GenerateThunkInfo() const override {
++      return inner_.GenerateThunkInfo();
++    }
++    absl::StatusOr<ShapedSlice> GetResultShapedSlice(
++        const ShapeIndex& index) const override {
++      ABSL_ASSIGN_OR_RETURN(ShapedSlice s, inner_.GetResultShapedSlice(index));
++      s.slice = BufferAllocation::Slice(alloc_, /*offset=*/0, /*size=*/2048);
++      return s;
++    }
++    absl::StatusOr<ShapedSlice> GetOperandShapedSlice(
++        int64_t operand_index, const ShapeIndex& index) const override {
++      ABSL_ASSIGN_OR_RETURN(ShapedSlice s,
++                            inner_.GetOperandShapedSlice(operand_index, index));
++      if (operand_index == 0) {
++        s.slice =
++            BufferAllocation::Slice(alloc_, /*offset=*/1024, /*size=*/4096);
++      } else if (exact_alias_op2_ && operand_index == 2) {
++        s.slice = BufferAllocation::Slice(alloc_, /*offset=*/0, /*size=*/2048);
++      }
++      return s;
++    }
++    absl::StatusOr<BufferAllocation::Slice> GetResultAllocationSlice(
++        const ShapeIndex& /*index*/) const override {
++      return BufferAllocation::Slice(alloc_, /*offset=*/0, /*size=*/2048);
++    }
++    absl::StatusOr<BufferAllocation::Slice> GetOperandAllocationSlice(
++        int64_t operand_index, const ShapeIndex& index) const override {
++      if (operand_index == 0) {
++        return BufferAllocation::Slice(alloc_, /*offset=*/1024, /*size=*/4096);
++      }
++      if (exact_alias_op2_ && operand_index == 2) {
++        return BufferAllocation::Slice(alloc_, /*offset=*/0, /*size=*/2048);
++      }
++      return inner_.GetOperandAllocationSlice(operand_index, index);
++    }
++    absl::StatusOr<emitters::KernelArguments> CreateKernelArguments(
++        absl::Span<const Shape> unmanaged_arguments) const override {
++      return inner_.CreateKernelArguments(unmanaged_arguments);
++    }
++    absl::StatusOr<xla::ffi::Attributes> GetFfiAttributes() const override {
++      return inner_.GetFfiAttributes();
++    }
++
++   private:
++    const NativeCustomCallEmitterContext& inner_;
++    BufferAllocation* alloc_;
++    bool exact_alias_op2_;
++  };
++
++  BufferAllocation shared_alloc(/*index=*/99, /*size=*/6144, /*color=*/0);
++
++  // Case 1: Non-accumulating GEMM (operands A, B; expected aliases=[]), with A
++  // partially overlapping output C.
++  constexpr absl::string_view kPlainHlo = R"(
++    HloModule rime_partial_overlap_plain
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %gemm = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kPlainHlo));
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::H100_SXM;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++    PartialOverlapContext bad_ctx(tester->context(), &shared_alloc,
++                                  /*exact_alias_op2=*/false);
++    FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/88);
++    EXPECT_THAT(EmitRimeNativeCustomCallWithProvider(tester->instruction(),
++                                                     bad_ctx, provider),
++                StatusIs(absl::StatusCode::kInvalidArgument,
++                         HasSubstr("partially overlaps")));
++  }
++
++  // Case 2: Accumulating GEMM (operands A, B, C_in; expected aliases=[(0,2)])
++  // with C_in EXACTLY aliased to result 0 and A partially overlapping result 0.
++  constexpr absl::string_view kAccumHlo = R"(
++    HloModule rime_partial_overlap_accum
++
++    %rime.gemm_bf16_leaf.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %c = bf16[32,32]{1,0} parameter(2)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      %cv = bf16[32,32]{1,0} convert(%dot)
++      ROOT %out = bf16[32,32]{1,0} add(%cv, %c)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      %p2 = bf16[32,32]{1,0} parameter(2)
++      ROOT %gemm = bf16[32,32]{1,0} call(%p0, %p1, %p2),
++        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{transpose_a = false, transpose_b = false}",
++          composite.name="rime.gemm_bf16_leaf",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kAccumHlo));
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::H100_SXM;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++    PartialOverlapContext bad_ctx(tester->context(), &shared_alloc,
++                                  /*exact_alias_op2=*/true);
++    FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/88);
++    EXPECT_THAT(EmitRimeNativeCustomCallWithProvider(tester->instruction(),
++                                                     bad_ctx, provider),
++                StatusIs(absl::StatusCode::kInvalidArgument,
++                         HasSubstr("partially overlaps")));
++  }
++}
++
++#if RIME_XLA_ABI_VERSION >= 2
++TEST_F(RimeXlaPipelineTest, LowersStage4RowsCompositesWithScalarArgs) {
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_stage4_rows_test
++
++    %rime.swiglu.decomp {
++      %gu = bf16[64,256]{1,0} parameter(0)
++      %g = bf16[64,128]{1,0} slice(%gu), slice={[0:64], [0:128]}
++      %u = bf16[64,128]{1,0} slice(%gu), slice={[0:64], [128:256]}
++      ROOT %out = bf16[64,128]{1,0} multiply(%g, %u)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[64,256]{1,0} parameter(0)
++      ROOT %y = bf16[64,128]{1,0} call(%p0),
++        to_apply=%rime.swiglu.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{layout = \"packed\", backward = false}",
++          composite.name="rime.swiglu",
++          composite.version="1"
++        }
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++  const auto* cc = Cast<HloCustomCallInstruction>(
++      module->entry_computation()->root_instruction());
++  EXPECT_EQ(cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++  EXPECT_TRUE(cc->layout_constrained());
++
++  NativeCustomCallHandlerTester::Options opt;
++  opt.gpu_model = GpuModel::H100_SXM;
++  ASSERT_OK_AND_ASSIGN(auto tester,
++                       NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++  ASSERT_EQ(thunks.size(), 1);
++  ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++}
++#endif
++
++#if RIME_XLA_ABI_VERSION >= 3
++TEST_F(RimeXlaPipelineTest, LowersStage4AttentionAndGemmWithTmaDescriptors) {
++  constexpr absl::string_view kAttnHlo = R"(
++    HloModule rime_stage4_attn_tma_test
++
++    %rime.attention.decomp {
++      %q = bf16[4,256,64]{2,1,0} parameter(0)
++      %k = bf16[4,256,64]{2,1,0} parameter(1)
++      %v = bf16[4,256,64]{2,1,0} parameter(2)
++      %qf = f32[4,256,64]{2,1,0} convert(%q)
++      %lse = f32[4,256]{1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (f32[4,256,64]{2,1,0}, f32[4,256]{1,0}) tuple(%qf, %lse)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[4,256,64]{2,1,0} parameter(0)
++      %p1 = bf16[4,256,64]{2,1,0} parameter(1)
++      %p2 = bf16[4,256,64]{2,1,0} parameter(2)
++      ROOT %y = (f32[4,256,64]{2,1,0}, f32[4,256]{1,0}) call(%p0, %p1, %p2),
++        to_apply=%rime.attention.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{direction = \"forward\", mask = \"causal\", block_q = 64, block_kv = 64, head_dim = 64, scale = 0.125}",
++          composite.name="rime.attention",
++          composite.version="1"
++        }
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  {
++    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                         ParseAndReturnVerifiedModule(kAttnHlo));
++    RimeCompositeRewriter rewriter(desc);
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++    const auto* cc = Cast<HloCustomCallInstruction>(
++        module->entry_computation()->root_instruction());
++    EXPECT_EQ(cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++    EXPECT_TRUE(cc->layout_constrained());
++
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::H100_SXM;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    ASSERT_TRUE(proto.has_custom_kernel_thunk());
++    EXPECT_EQ(
++        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
++        3);
++  }
++
++  constexpr absl::string_view kGemmHlo = R"(
++    HloModule rime_stage4_gemm_tma_test
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      ROOT %out = bf16[256,256]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      ROOT %y = bf16[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                         ParseAndReturnVerifiedModule(kGemmHlo));
++    RimeCompositeRewriter rewriter(desc);
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++    const auto* cc = Cast<HloCustomCallInstruction>(
++        module->entry_computation()->root_instruction());
++    EXPECT_EQ(cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++    EXPECT_TRUE(cc->layout_constrained());
++
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::H100_SXM;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    ASSERT_TRUE(proto.has_custom_kernel_thunk());
++    EXPECT_EQ(
++        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
++        2);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, FusesExactF32BiasAndResidualIntoStage4GemmEpilogue) {
++  // Exact F32 GEMM -> `(acc_f32 + bias_f32) + f32(res_bf16)` -> final `bf16`
++  // cast matches Rime's `bias_residual_add` epilogue rounding and add order.
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_stage4_gemm_epilogue_fusion
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %bias = f32[256]{0} parameter(2)
++      %res = bf16[256,256]{1,0} parameter(3)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %bias_2d = f32[256,256]{1,0} broadcast(%bias), dimensions={1}
++      %with_bias = f32[256,256]{1,0} add(%gemm, %bias_2d)
++      %res_f32 = f32[256,256]{1,0} convert(%res)
++      %with_res = f32[256,256]{1,0} add(%with_bias, %res_f32)
++      ROOT %out = bf16[256,256]{1,0} convert(%with_res)
++    }
++  )";
++
++  ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++  const auto* cc = Cast<HloCustomCallInstruction>(
++      module->entry_computation()->root_instruction());
++  EXPECT_EQ(cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++  ASSERT_EQ(cc->operand_count(), 4);
++  EXPECT_EQ(cc->operand(2)->shape().element_type(), F32);
++  EXPECT_EQ(cc->operand(3)->shape().element_type(), BF16);
++  EXPECT_EQ(cc->shape().element_type(), BF16);
++
++  NativeCustomCallHandlerTester::Options opt;
++  opt.gpu_model = GpuModel::H100_SXM;
++  ASSERT_OK_AND_ASSIGN(
++      auto tester,
++      NativeCustomCallHandlerTester::Create(module->ToString(), opt));
++  ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++  ASSERT_EQ(thunks.size(), 1);
++  ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++  ASSERT_TRUE(proto.has_custom_kernel_thunk());
++  EXPECT_EQ(
++      proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
++      2);
++
++  // BF16-rounded GEMM + bias + residual alters rounding (`1 + 1/1024 - 1`
++  // rounds to 0 unfused vs 1/1024 fused): MUST NOT auto-fuse trailing adds.
++  constexpr absl::string_view kBf16NoFuseHlo = R"(
++    HloModule rime_stage4_gemm_bf16_rounding_nofuse
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      ROOT %out = bf16[256,256]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %bias = f32[256]{0} parameter(2)
++      %res = bf16[256,256]{1,0} parameter(3)
++      %gemm = bf16[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %bias_bf16 = bf16[256]{0} convert(%bias)
++      %bias_2d = bf16[256,256]{1,0} broadcast(%bias_bf16), dimensions={1}
++      %with_bias = bf16[256,256]{1,0} add(%gemm, %bias_2d)
++      ROOT %out = bf16[256,256]{1,0} add(%with_bias, %res)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kBf16NoFuseHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(mod->entry_computation()->root_instruction()->opcode(),
++              HloOpcode::kAdd);
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++  }
++
++  // Reversed F32 add order `add(add(gemm, res), bias)` differs from Rime's
++  // `(acc + bias) + res` add order: MUST NOT fuse the bias add.
++  constexpr absl::string_view kRevOrderHlo = R"(
++    HloModule rime_stage4_gemm_rev_order_nofuse
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %bias = f32[256]{0} parameter(2)
++      %res = f32[256,256]{1,0} parameter(3)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %with_res = f32[256,256]{1,0} add(%gemm, %res)
++      %bias_2d = f32[256,256]{1,0} broadcast(%bias), dimensions={1}
++      ROOT %out = f32[256,256]{1,0} add(%with_res, %bias_2d)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto rev_mod,
++                         ParseAndReturnVerifiedModule(kRevOrderHlo));
++    EXPECT_THAT(rewriter.Run(rev_mod.get()), IsOkAndHolds(true));
++    // Residual fuses into GEMM (3 operands), while outer bias add stays separate.
++    const HloInstruction* root = rev_mod->entry_computation()->root_instruction();
++    ASSERT_EQ(root->opcode(), HloOpcode::kAdd);
++    const auto* rev_cc = Cast<HloCustomCallInstruction>(root->operand(0));
++    EXPECT_EQ(rev_cc->operand_count(), 3);
++  }
++
++  // Self-add `y = gemm + bias; out = y + y` and `out = gemm + gemm` must NEVER
++  // treat an instruction inside the consumed chain as an extra residual operand
++  // (which would fail RemoveInstruction).
++  constexpr absl::string_view kSelfAddAfterBiasHlo = R"(
++    HloModule rime_stage4_gemm_bias_self_add
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %bias = f32[256]{0} parameter(2)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %bias_2d = f32[256,256]{1,0} broadcast(%bias), dimensions={1}
++      %y = f32[256,256]{1,0} add(%gemm, %bias_2d)
++      ROOT %out = f32[256,256]{1,0} add(%y, %y)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto self_mod,
++                         ParseAndReturnVerifiedModule(kSelfAddAfterBiasHlo));
++    EXPECT_THAT(rewriter.Run(self_mod.get()), IsOkAndHolds(true));
++    ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
++                          /*allow_mixed_precision=*/false)
++                  .Run(self_mod.get())
++                  .status());
++    const HloInstruction* self_root =
++        self_mod->entry_computation()->root_instruction();
++    ASSERT_EQ(self_root->opcode(), HloOpcode::kAdd);
++    EXPECT_EQ(self_root->operand(0), self_root->operand(1));
++    const auto* self_cc = Cast<HloCustomCallInstruction>(self_root->operand(0));
++    EXPECT_EQ(self_cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++    EXPECT_EQ(self_cc->operand_count(), 3);
++  }
++
++  constexpr absl::string_view kGemmSelfAddHlo = R"(
++    HloModule rime_stage4_gemm_self_add
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      ROOT %out = f32[256,256]{1,0} add(%gemm, %gemm)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto self_mod,
++                         ParseAndReturnVerifiedModule(kGemmSelfAddHlo));
++    EXPECT_THAT(rewriter.Run(self_mod.get()), IsOkAndHolds(true));
++    ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
++                          /*allow_mixed_precision=*/false)
++                  .Run(self_mod.get())
++                  .status());
++    const HloInstruction* self_root =
++        self_mod->entry_computation()->root_instruction();
++    ASSERT_EQ(self_root->opcode(), HloOpcode::kAdd);
++    EXPECT_EQ(self_root->operand(0), self_root->operand(1));
++    const auto* self_cc = Cast<HloCustomCallInstruction>(self_root->operand(0));
++    EXPECT_EQ(self_cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++    EXPECT_EQ(self_cc->operand_count(), 2);
++  }
++
++  // Multi-use F32 GEMM output must NOT fuse the trailing add (keeps 2 operands).
++  constexpr absl::string_view kMultiUseHlo = R"(
++    HloModule rime_stage4_gemm_multi_use
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %res = f32[256,256]{1,0} parameter(2)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %sum = f32[256,256]{1,0} add(%gemm, %res)
++      ROOT %out = (f32[256,256]{1,0}, f32[256,256]{1,0}) tuple(%gemm, %sum)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mu_mod,
++                         ParseAndReturnVerifiedModule(kMultiUseHlo));
++    EXPECT_THAT(rewriter.Run(mu_mod.get()), IsOkAndHolds(true));
++    const HloInstruction* mu_root =
++        mu_mod->entry_computation()->root_instruction();
++    ASSERT_EQ(mu_root->opcode(), HloOpcode::kTuple);
++    EXPECT_TRUE(mu_root->operand(0)->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++    EXPECT_EQ(mu_root->operand(0)->operand_count(), 2);
++    EXPECT_EQ(mu_root->operand(1)->opcode(), HloOpcode::kAdd);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest,
++       FusesSwigluAndBlockQuantizeIntoStage4GemmAndGroupedGmm) {
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++  RimeCompositeRewriter b300_rewriter(b300_desc);
++
++  // 1. Two-hop F32 `rime.gemm -> rime.swiglu(packed) -> rime.block_quantize(mxfp8)`
++  // fuses all 3 composites into ONE Stage 4 GEMM custom call with 2-TMA loads.
++  constexpr absl::string_view kGemmSwigluQuantHlo = R"(
++    HloModule rime_gemm_swiglu_mxfp8
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[512,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,512]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    %rime.swiglu.decomp {
++      %gu = f32[256,512]{1,0} parameter(0)
++      %g = f32[256,256]{1,0} slice(%gu), slice={[0:256], [0:256]}
++      %u = f32[256,256]{1,0} slice(%gu), slice={[0:256], [256:512]}
++      ROOT %out = f32[256,256]{1,0} multiply(%g, %u)
++    }
++
++    %rime.block_quantize.decomp {
++      %x = f32[256,256]{1,0} parameter(0)
++      %q = f8e4m3fn[256,256]{1,0} convert(%x)
++      %s = u8[256,8]{1,0} broadcast(u8[] constant(127)), dimensions={}
++      ROOT %out = (f8e4m3fn[256,256]{1,0}, u8[256,8]{1,0}) tuple(%q, %s)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[512,256]{1,0} parameter(1)
++      %gemm = f32[256,512]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %act = f32[256,256]{1,0} call(%gemm),
++        to_apply=%rime.swiglu.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{layout = \"packed\", backward = false}",
++          composite.name="rime.swiglu",
++          composite.version="1"
++        }
++      ROOT %q = (f8e4m3fn[256,256]{1,0}, u8[256,8]{1,0}) call(%act),
++        to_apply=%rime.block_quantize.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{format = \"mxfp8\", transpose = false, tiled_scales = false}",
++          composite.name="rime.block_quantize",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kGemmSwigluQuantHlo));
++    EXPECT_THAT(b300_rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    const auto* cc = Cast<HloCustomCallInstruction>(
++        mod->entry_computation()->root_instruction());
++    EXPECT_EQ(cc->custom_call_target(), RIME_XLA_CUSTOM_CALL_TARGET);
++    ASSERT_EQ(cc->operand_count(), 2);
++    ASSERT_TRUE(cc->shape().IsTuple());
++    ASSERT_EQ(cc->shape().tuple_shapes().size(), 2);
++
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    EXPECT_EQ(
++        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
++        2);
++  }
++
++  // 2. MoE F32 `rime.grouped_gmm -> rime.swiglu(packed) -> convert(bf16)` fuses into ONE kernel.
++  constexpr absl::string_view kGroupedSwigluHlo = R"(
++    HloModule rime_grouped_gmm_swiglu
++
++    %rime.grouped_gmm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %w = bf16[4,512,256]{2,1,0} parameter(1)
++      %off = s32[5]{0} parameter(2)
++      ROOT %out = f32[256,512]{1,0} broadcast(f32[] constant(0)), dimensions={}
++    }
++
++    %rime.swiglu.decomp {
++      %gu = f32[256,512]{1,0} parameter(0)
++      %g = f32[256,256]{1,0} slice(%gu), slice={[0:256], [0:256]}
++      %u = f32[256,256]{1,0} slice(%gu), slice={[0:256], [256:512]}
++      ROOT %out = f32[256,256]{1,0} multiply(%g, %u)
++    }
++
++    ENTRY %main {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %w = bf16[4,512,256]{2,1,0} parameter(1)
++      %off = s32[5]{0} parameter(2)
++      %gmm = f32[256,512]{1,0} call(%a, %w, %off),
++        to_apply=%rime.grouped_gmm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.grouped_gmm",
++          composite.version="1"
++        }
++      %act = f32[256,256]{1,0} call(%gmm),
++        to_apply=%rime.swiglu.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{layout = \"packed\", backward = false}",
++          composite.name="rime.swiglu",
++          composite.version="1"
++        }
++      ROOT %out = bf16[256,256]{1,0} convert(%act)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kGroupedSwigluHlo));
++    EXPECT_THAT(b300_rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  }
++
++  // 3. Transposed block_quantize MUST NOT fuse into rime.gemm (lowers as 2).
++  constexpr absl::string_view kTransposeQuantNoFuseHlo = R"(
++    HloModule rime_gemm_transpose_quant_nofuse
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    %rime.block_quantize.decomp {
++      %x = f32[256,256]{1,0} parameter(0)
++      %q = f8e4m3fn[256,256]{1,0} convert(%x)
++      %s = u8[256,8]{1,0} broadcast(u8[] constant(127)), dimensions={}
++      ROOT %out = (f8e4m3fn[256,256]{1,0}, u8[256,8]{1,0}) tuple(%q, %s)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      ROOT %q = (f8e4m3fn[256,256]{1,0}, u8[256,8]{1,0}) call(%gemm),
++        to_apply=%rime.block_quantize.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{format = \"mxfp8\", transpose = true, tiled_scales = false}",
++          composite.name="rime.block_quantize",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(
++        auto mod, ParseAndReturnVerifiedModule(kTransposeQuantNoFuseHlo));
++    EXPECT_THAT(b300_rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 2);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, LowersStage4FlashDecodeAndQsaAttentionComposites) {
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++  RimeCompositeRewriter rewriter(b300_desc);
++
++  // FlashDecoding split-KV (contiguous MLA Dqk=576, Dv=512, Fixed(0) p_max_pages)
++  // chained directly into FlashDecoding merge.
++  constexpr absl::string_view kDecodeHlo = R"(
++    HloModule rime_stage4_flash_decode_mla
++
++    %rime.attention_decode_split_kv.decomp {
++      %q = bf16[1,1,16,576]{3,2,1,0} parameter(0)
++      %k = bf16[1,1024,4,576]{3,2,1,0} parameter(1)
++      %v = bf16[1,1024,4,512]{3,2,1,0} parameter(2)
++      %cl = s32[1]{0} parameter(3)
++      %po = f32[16,1,4,512]{3,2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      %pl = f32[16,1,4]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (f32[16,1,4,512]{3,2,1,0}, f32[16,1,4]{2,1,0}) tuple(%po, %pl)
++    }
++
++    %rime.attention_decode_merge.decomp {
++      %po = f32[16,1,4,512]{3,2,1,0} parameter(0)
++      %pl = f32[16,1,4]{2,1,0} parameter(1)
++      %o = bf16[16,1,512]{2,1,0} broadcast(bf16[] constant(0)), dimensions={}
++      %l = f32[16,1]{1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (bf16[16,1,512]{2,1,0}, f32[16,1]{1,0}) tuple(%o, %l)
++    }
++
++    ENTRY %main {
++      %q = bf16[1,1,16,576]{3,2,1,0} parameter(0)
++      %k = bf16[1,1024,4,576]{3,2,1,0} parameter(1)
++      %v = bf16[1,1024,4,512]{3,2,1,0} parameter(2)
++      %cl = s32[1]{0} parameter(3)
++      %split = (f32[16,1,4,512]{3,2,1,0}, f32[16,1,4]{2,1,0}) call(%q, %k, %v, %cl),
++        to_apply=%rime.attention_decode_split_kv.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{mask = \"causal\", scale = 0.125, requested_splits = 4, uses_pdl = true}",
++          composite.name="rime.attention_decode_split_kv",
++          composite.version="1"
++        }
++      %po = f32[16,1,4,512]{3,2,1,0} get-tuple-element(%split), index=0
++      %pl = f32[16,1,4]{2,1,0} get-tuple-element(%split), index=1
++      ROOT %merged = (bf16[16,1,512]{2,1,0}, f32[16,1]{1,0}) call(%po, %pl),
++        to_apply=%rime.attention_decode_merge.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{uses_pdl = true}",
++          composite.name="rime.attention_decode_merge",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kDecodeHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 2);
++    const auto* merge_cc = Cast<HloCustomCallInstruction>(
++        mod->entry_computation()->root_instruction());
++    const auto* split_cc =
++        Cast<HloCustomCallInstruction>(merge_cc->operand(0)->operand(0));
++    std::string hlo_str = mod->ToString();
++    for (const HloCustomCallInstruction* cc : {split_cc, merge_cc}) {
++      NativeCustomCallHandlerTester::Options opt;
++      opt.gpu_model = GpuModel::B300;
++      opt.instruction_name = std::string(cc->name());
++      ASSERT_OK_AND_ASSIGN(
++          auto tester, NativeCustomCallHandlerTester::Create(hlo_str, opt));
++      ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++      ASSERT_EQ(thunks.size(), 1);
++      ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++      ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++      EXPECT_TRUE(proto.custom_kernel_thunk().use_pdl());
++    }
++  }
++
++  // QSA forward with MLA asymmetric Dqk=192/Dv=128, sinks, doc_ids, softcap.
++  constexpr absl::string_view kQsaFwdHlo = R"(
++    HloModule rime_stage4_qsa_fwd_mla
++
++    %rime.qsa_attention_fwd.decomp {
++      %q = bf16[2,64,8,192]{3,2,1,0} parameter(0)
++      %k = bf16[2,64,2,192]{3,2,1,0} parameter(1)
++      %v = bf16[2,64,2,128]{3,2,1,0} parameter(2)
++      %sinks = f32[8]{0} parameter(3)
++      %qdoc = s32[2,64]{1,0} parameter(4)
++      %kdoc = s32[2,64]{1,0} parameter(5)
++      %o = bf16[2,64,8,128]{3,2,1,0} broadcast(bf16[] constant(0)), dimensions={}
++      %l = f32[2,8,64]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (bf16[2,64,8,128]{3,2,1,0}, f32[2,8,64]{2,1,0}) tuple(%o, %l)
++    }
++
++    ENTRY %main {
++      %q = bf16[2,64,8,192]{3,2,1,0} parameter(0)
++      %k = bf16[2,64,2,192]{3,2,1,0} parameter(1)
++      %v = bf16[2,64,2,128]{3,2,1,0} parameter(2)
++      %sinks = f32[8]{0} parameter(3)
++      %qdoc = s32[2,64]{1,0} parameter(4)
++      %kdoc = s32[2,64]{1,0} parameter(5)
++      ROOT %y = (bf16[2,64,8,128]{3,2,1,0}, f32[2,8,64]{2,1,0}) call(%q, %k, %v, %sinks, %qdoc, %kdoc),
++        to_apply=%rime.qsa_attention_fwd.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{mask = \"causal\", scale = 0.125, has_sinks = true, has_doc_ids = true, softcap = true, softcap_val = 30.0}",
++          composite.name="rime.qsa_attention_fwd",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kQsaFwdHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, FusesSiluReluSqAndGroupedResidualIntoGemm) {
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++  RimeCompositeRewriter rewriter(b300_desc);
++
++  // 1. F32 rime.gemm -> F32 silu -> rime.block_quantize(mxfp8) collapses into
++  // ONE CustomKernelThunk with exact F32 rounding.
++  constexpr absl::string_view kGemmSiluMxFp8Hlo = R"(
++    HloModule rime_gemm_silu_mxfp8
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    %rime.block_quantize.decomp {
++      %x = f32[256,256]{1,0} parameter(0)
++      %q = f8e4m3fn[256,256]{1,0} convert(%x)
++      %s = u8[256,8]{1,0} broadcast(u8[] constant(127)), dimensions={}
++      ROOT %out = (f8e4m3fn[256,256]{1,0}, u8[256,8]{1,0}) tuple(%q, %s)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %sig = f32[256,256]{1,0} logistic(%gemm)
++      %prod = f32[256,256]{1,0} multiply(%gemm, %sig)
++      ROOT %q = (f8e4m3fn[256,256]{1,0}, u8[256,8]{1,0}) call(%prod),
++        to_apply=%rime.block_quantize.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{format = \"mxfp8\", transpose = false, tiled_scales = false}",
++          composite.name="rime.block_quantize",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kGemmSiluMxFp8Hlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    EXPECT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  }
++
++  // 2. F32 rime.gemm -> F32 relu(x)^2 -> single final BF16 cast fuses into ONE
++  // CustomKernelThunk.
++  constexpr absl::string_view kGemmReluSqHlo = R"(
++    HloModule rime_gemm_relu_sq
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %gemm = f32[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %zero = f32[256,256]{1,0} broadcast(f32[] constant(0)), dimensions={}
++      %r = f32[256,256]{1,0} maximum(%gemm, %zero)
++      %sq = f32[256,256]{1,0} multiply(%r, %r)
++      ROOT %out = bf16[256,256]{1,0} convert(%sq)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kGemmReluSqHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    EXPECT_EQ(mod->entry_computation()->root_instruction()->opcode(),
++              HloOpcode::kCustomCall);
++  }
++
++  // 3. F32 rime.grouped_gmm + F32 residual(bf16) -> final BF16 cast fuses into
++  // ONE CustomKernelThunk.
++  constexpr absl::string_view kGroupedGmmResidualHlo = R"(
++    HloModule rime_grouped_gmm_residual
++
++    %rime.grouped_gmm.decomp {
++      %a = bf16[128,128]{1,0} parameter(0)
++      %w = bf16[4,128,128]{2,1,0} parameter(1)
++      %off = s32[5]{0} parameter(2)
++      ROOT %out = f32[128,128]{1,0} broadcast(f32[] constant(0)), dimensions={}
++    }
++
++    ENTRY %main {
++      %a = bf16[128,128]{1,0} parameter(0)
++      %w = bf16[4,128,128]{2,1,0} parameter(1)
++      %off = s32[5]{0} parameter(2)
++      %res = bf16[128,128]{1,0} parameter(3)
++      %gmm = f32[128,128]{1,0} call(%a, %w, %off),
++        to_apply=%rime.grouped_gmm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.grouped_gmm",
++          composite.version="1"
++        }
++      %res_f32 = f32[128,128]{1,0} convert(%res)
++      %sum = f32[128,128]{1,0} add(%gmm, %res_f32)
++      ROOT %y = bf16[128,128]{1,0} convert(%sum)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kGroupedGmmResidualHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    EXPECT_EQ(mod->entry_computation()->root_instruction()->opcode(),
++              HloOpcode::kCustomCall);
++    EXPECT_EQ(mod->entry_computation()->root_instruction()->operand_count(), 4);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, LowersStage4RecurrenceStepAndConv1dComposites) {
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++  RimeCompositeRewriter rewriter(b300_desc);
++
++  // 1. Single-step GDN/KDA recurrent decode with per-key-dim decay, skip, state carry, and PDL.
++  constexpr absl::string_view kRecStepHlo = R"(
++    HloModule rime_stage4_rec_step
++
++    %rime.recurrence_step.decomp {
++      %q = bf16[2,4,64]{2,1,0} parameter(0)
++      %k = bf16[2,4,64]{2,1,0} parameter(1)
++      %v = bf16[2,4,128]{2,1,0} parameter(2)
++      %sin = f32[2,4,64,128]{3,2,1,0} parameter(3)
++      %g = f32[2,4,64]{2,1,0} parameter(4)
++      %beta = f32[2,4]{1,0} parameter(5)
++      %skip = f32[4]{0} parameter(6)
++      %o = bf16[2,4,128]{2,1,0} broadcast(bf16[] constant(0)), dimensions={}
++      ROOT %out = (bf16[2,4,128]{2,1,0}, f32[2,4,64,128]{3,2,1,0}) tuple(%o, %sin)
++    }
++
++    ENTRY %main {
++      %q = bf16[2,4,64]{2,1,0} parameter(0)
++      %k = bf16[2,4,64]{2,1,0} parameter(1)
++      %v = bf16[2,4,128]{2,1,0} parameter(2)
++      %sin = f32[2,4,64,128]{3,2,1,0} parameter(3)
++      %g = f32[2,4,64]{2,1,0} parameter(4)
++      %beta = f32[2,4]{1,0} parameter(5)
++      %skip = f32[4]{0} parameter(6)
++      ROOT %y = (bf16[2,4,128]{2,1,0}, f32[2,4,64,128]{3,2,1,0})
++        call(%q, %k, %v, %sin, %g, %beta, %skip),
++        to_apply=%rime.recurrence_step.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{decay = \"per_key_dim\", delta_rule = true, has_skip = true, has_state_in = true, has_state_out = true, uses_pdl = true}",
++          composite.name="rime.recurrence_step",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kRecStepHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    EXPECT_TRUE(proto.custom_kernel_thunk().use_pdl());
++  }
++
++  // 2. Causal depthwise conv1d forward (W=4, bias, SiLU, streaming state in/out).
++  constexpr absl::string_view kConv1dFwdHlo = R"(
++    HloModule rime_stage4_conv1d_fwd
++
++    %rime.depthwise_conv1d_fwd.decomp {
++      %x = bf16[2,64,256]{2,1,0} parameter(0)
++      %w = f32[256,4]{1,0} parameter(1)
++      %b = f32[256]{0} parameter(2)
++      %sin = bf16[2,3,256]{2,1,0} parameter(3)
++      ROOT %out = (bf16[2,64,256]{2,1,0}, bf16[2,3,256]{2,1,0}) tuple(%x, %sin)
++    }
++
++    ENTRY %main {
++      %x = bf16[2,64,256]{2,1,0} parameter(0)
++      %w = f32[256,4]{1,0} parameter(1)
++      %b = f32[256]{0} parameter(2)
++      %sin = bf16[2,3,256]{2,1,0} parameter(3)
++      ROOT %y = (bf16[2,64,256]{2,1,0}, bf16[2,3,256]{2,1,0})
++        call(%x, %w, %b, %sin),
++        to_apply=%rime.depthwise_conv1d_fwd.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{has_bias = true, has_silu = true, has_state_in = true, has_state_out = true}",
++          composite.name="rime.depthwise_conv1d_fwd",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kConv1dFwdHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    EXPECT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  }
++
++  // 3. Causal depthwise conv1d backward (W=24 streaming loop + dstate_out).
++  constexpr absl::string_view kConv1dBwdHlo = R"(
++    HloModule rime_stage4_conv1d_bwd
++
++    %rime.depthwise_conv1d_bwd.decomp {
++      %x = bf16[2,64,256]{2,1,0} parameter(0)
++      %w = f32[256,24]{1,0} parameter(1)
++      %dy = bf16[2,64,256]{2,1,0} parameter(2)
++      %b = f32[256]{0} parameter(3)
++      %sin = bf16[2,23,256]{2,1,0} parameter(4)
++      %dsout = bf16[2,23,256]{2,1,0} parameter(5)
++      %dx = f32[2,64,256]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      %dw = f32[256,24]{1,0} broadcast(f32[] constant(0)), dimensions={}
++      %db = f32[256]{0} broadcast(f32[] constant(0)), dimensions={}
++      %dsin = f32[2,23,256]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (f32[2,64,256]{2,1,0}, f32[256,24]{1,0}, f32[256]{0}, f32[2,23,256]{2,1,0}) tuple(%dx, %dw, %db, %dsin)
++    }
++
++    ENTRY %main {
++      %x = bf16[2,64,256]{2,1,0} parameter(0)
++      %w = f32[256,24]{1,0} parameter(1)
++      %dy = bf16[2,64,256]{2,1,0} parameter(2)
++      %b = f32[256]{0} parameter(3)
++      %sin = bf16[2,23,256]{2,1,0} parameter(4)
++      %dsout = bf16[2,23,256]{2,1,0} parameter(5)
++      ROOT %y = (f32[2,64,256]{2,1,0}, f32[256,24]{1,0}, f32[256]{0}, f32[2,23,256]{2,1,0})
++        call(%x, %w, %dy, %b, %sin, %dsout),
++        to_apply=%rime.depthwise_conv1d_bwd.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{has_bias = true, has_silu = true, has_state_in = true, has_state_out = true}",
++          composite.name="rime.depthwise_conv1d_bwd",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kConv1dBwdHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    EXPECT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, LowersStage4SplitKGemvAndLinearCeComposites) {
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++  RimeCompositeRewriter rewriter(b300_desc);
++
++  // 1. Routed Split-K GEMV (splits=4, swiglu_packed) chained into
++  //    rime.splitk_gemv_merge (round_pre_act + PDL) on B300.
++  constexpr absl::string_view kSplitKGemvChainHlo = R"(
++    HloModule rime_stage4_splitk_gemv_chain
++
++    %rime.splitk_gemv.decomp {
++      %x = bf16[4,1024]{1,0} parameter(0)
++      %w = bf16[8,512,1024]{2,1,0} parameter(1)
++      %routes = s32[8]{0} parameter(2)
++      ROOT %out = f32[8,4,2,256]{3,2,1,0} broadcast(f32[] constant(0)), dimensions={}
++    }
++
++    %rime.splitk_gemv_merge.decomp {
++      %p = f32[8,4,2,256]{3,2,1,0} parameter(0)
++      ROOT %out = bf16[8,256]{1,0} broadcast(bf16[] constant(0)), dimensions={}
++    }
++
++    ENTRY %main {
++      %x = bf16[4,1024]{1,0} parameter(0)
++      %w = bf16[8,512,1024]{2,1,0} parameter(1)
++      %routes = s32[8]{0} parameter(2)
++      %part = f32[8,4,2,256]{3,2,1,0} call(%x, %w, %routes),
++        to_apply=%rime.splitk_gemv.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{epilogue = \"swiglu_packed\"}",
++          composite.name="rime.splitk_gemv",
++          composite.version="1"
++        }
++      ROOT %y = bf16[8,256]{1,0} call(%part),
++        to_apply=%rime.splitk_gemv_merge.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{epilogue = \"swiglu_packed\", routed = true, round_pre_act = true, uses_pdl = true}",
++          composite.name="rime.splitk_gemv_merge",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kSplitKGemvChainHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 2);
++    const auto* merge_cc = Cast<HloCustomCallInstruction>(
++        mod->entry_computation()->root_instruction());
++    const auto* gemv_cc = Cast<HloCustomCallInstruction>(merge_cc->operand(0));
++    std::string hlo_str = mod->ToString();
++    {
++      NativeCustomCallHandlerTester::Options opt;
++      opt.gpu_model = GpuModel::B300;
++      opt.instruction_name = std::string(gemv_cc->name());
++      ASSERT_OK_AND_ASSIGN(
++          auto tester, NativeCustomCallHandlerTester::Create(hlo_str, opt));
++      ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++      ASSERT_EQ(thunks.size(), 1);
++      EXPECT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    }
++    {
++      NativeCustomCallHandlerTester::Options opt;
++      opt.gpu_model = GpuModel::B300;
++      opt.instruction_name = std::string(merge_cc->name());
++      ASSERT_OK_AND_ASSIGN(
++          auto tester, NativeCustomCallHandlerTester::Create(hlo_str, opt));
++      ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++      ASSERT_EQ(thunks.size(), 1);
++      ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++      ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++      EXPECT_TRUE(proto.custom_kernel_thunk().use_pdl());
++    }
++  }
++
++  // 2. Vocab-tiled fused Linear-CE forward (2D TMA + bias + round_logits +
++  //    emit_best) chained into deterministic Linear-CE merge (`vocab_size=4096`,
++  //    PDL) on B300.
++  constexpr absl::string_view kLinearCeChainHlo = R"(
++    HloModule rime_stage4_linear_ce_chain
++
++    %rime.linear_ce.decomp {
++      %x = bf16[128,256]{1,0} parameter(0)
++      %w = bf16[4096,256]{1,0} parameter(1)
++      %t = s32[128]{0} parameter(2)
++      %b = f32[4096]{0} parameter(3)
++      %z = f32[32,128]{1,0} broadcast(f32[] constant(0)), dimensions={}
++      %bi = s32[32,128]{1,0} broadcast(s32[] constant(0)), dimensions={}
++      ROOT %out = (f32[32,128]{1,0}, f32[32,128]{1,0}, f32[32,128]{1,0}, f32[32,128]{1,0}, s32[32,128]{1,0}) tuple(%z, %z, %z, %z, %bi)
++    }
++
++    %rime.linear_ce_merge.decomp {
++      %m = f32[32,128]{1,0} parameter(0)
++      %l = f32[32,128]{1,0} parameter(1)
++      %t = f32[32,128]{1,0} parameter(2)
++      %r = f32[32,128]{1,0} parameter(3)
++      %b = s32[32,128]{1,0} parameter(4)
++      %tgt = s32[128]{0} parameter(5)
++      %z = f32[128]{0} broadcast(f32[] constant(0)), dimensions={}
++      %bi = s32[128]{0} broadcast(s32[] constant(0)), dimensions={}
++      ROOT %out = (f32[128]{0}, f32[128]{0}, f32[128]{0}, f32[128]{0}, s32[128]{0}) tuple(%z, %z, %z, %z, %bi)
++    }
++
++    ENTRY %main {
++      %x = bf16[128,256]{1,0} parameter(0)
++      %w = bf16[4096,256]{1,0} parameter(1)
++      %tgt = s32[128]{0} parameter(2)
++      %bias = f32[4096]{0} parameter(3)
++      %fwd = (f32[32,128]{1,0}, f32[32,128]{1,0}, f32[32,128]{1,0}, f32[32,128]{1,0}, s32[32,128]{1,0})
++        call(%x, %w, %tgt, %bias),
++        to_apply=%rime.linear_ce.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{has_bias = true, round_logits = true, emit_best = true}",
++          composite.name="rime.linear_ce",
++          composite.version="1"
++        }
++      %m = f32[32,128]{1,0} get-tuple-element(%fwd), index=0
++      %l = f32[32,128]{1,0} get-tuple-element(%fwd), index=1
++      %t = f32[32,128]{1,0} get-tuple-element(%fwd), index=2
++      %r = f32[32,128]{1,0} get-tuple-element(%fwd), index=3
++      %b = s32[32,128]{1,0} get-tuple-element(%fwd), index=4
++      ROOT %merged = (f32[128]{0}, f32[128]{0}, f32[128]{0}, f32[128]{0}, s32[128]{0})
++        call(%m, %l, %t, %r, %b, %tgt),
++        to_apply=%rime.linear_ce_merge.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{vocab_size = 4096, emit_best = true, uses_pdl = true}",
++          composite.name="rime.linear_ce_merge",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kLinearCeChainHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 2);
++    const auto* merge_cc = Cast<HloCustomCallInstruction>(
++        mod->entry_computation()->root_instruction());
++    const auto* fwd_cc =
++        Cast<HloCustomCallInstruction>(merge_cc->operand(0)->operand(0));
++    std::string hlo_str = mod->ToString();
++    {
++      NativeCustomCallHandlerTester::Options opt;
++      opt.gpu_model = GpuModel::B300;
++      opt.instruction_name = std::string(fwd_cc->name());
++      ASSERT_OK_AND_ASSIGN(
++          auto tester, NativeCustomCallHandlerTester::Create(hlo_str, opt));
++      ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++      ASSERT_EQ(thunks.size(), 1);
++      ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++      ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++      EXPECT_EQ(proto.custom_kernel_thunk()
++                    .tma_metadata()
++                    .arg_index_to_tma_info_size(),
++                2);
++    }
++    {
++      NativeCustomCallHandlerTester::Options opt;
++      opt.gpu_model = GpuModel::B300;
++      opt.instruction_name = std::string(merge_cc->name());
++      ASSERT_OK_AND_ASSIGN(
++          auto tester, NativeCustomCallHandlerTester::Create(hlo_str, opt));
++      ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++      ASSERT_EQ(thunks.size(), 1);
++      ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++      ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++      EXPECT_TRUE(proto.custom_kernel_thunk().use_pdl());
++    }
++  }
++
++  // 3. Ungathered MoE grouped GMM with GeGLU packed epilogue emits 2 TMA
++  //    descriptors (2D A + 3D W) on B300.
++  constexpr absl::string_view kGroupedGeglu2TmaHlo = R"(
++    HloModule rime_stage4_grouped_gmm_geglu_2tma
++
++    %rime.grouped_gmm.decomp {
++      %a = bf16[512,256]{1,0} parameter(0)
++      %w = bf16[8,512,256]{2,1,0} parameter(1)
++      %off = s32[9]{0} parameter(2)
++      ROOT %out = bf16[512,256]{1,0} broadcast(bf16[] constant(0)), dimensions={}
++    }
++
++    ENTRY %main {
++      %a = bf16[512,256]{1,0} parameter(0)
++      %w = bf16[8,512,256]{2,1,0} parameter(1)
++      %off = s32[9]{0} parameter(2)
++      ROOT %y = bf16[512,256]{1,0} call(%a, %w, %off),
++        to_apply=%rime.grouped_gmm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{epilogue = \"geglu_packed\"}",
++          composite.name="rime.grouped_gmm",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kGroupedGeglu2TmaHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    EXPECT_EQ(
++        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
++        2);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, LowersStage4DirectDecodeAndComposableRowsComposites) {
++  ASSERT_OK_AND_ASSIGN(auto b300_desc, B300Description());
++  RimeCompositeRewriter rewriter(b300_desc);
++
++  // 1. Single-launch tensor-core GQA-8 direct FlashDecode with PDL on B300.
++  constexpr absl::string_view kDirectDecodeHlo = R"(
++    HloModule rime_stage4_direct_decode_tc
++
++    %rime.attention_decode_direct.decomp {
++      %q = bf16[2,1,16,128]{3,2,1,0} parameter(0)
++      %k = bf16[2,1024,2,128]{3,2,1,0} parameter(1)
++      %v = bf16[2,1024,2,128]{3,2,1,0} parameter(2)
++      %kv = s32[2]{0} parameter(3)
++      %o = bf16[2,1,16,128]{3,2,1,0} broadcast(bf16[] constant(0)), dimensions={}
++      %l = f32[2,16,1]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (bf16[2,1,16,128]{3,2,1,0}, f32[2,16,1]{2,1,0}) tuple(%o, %l)
++    }
++
++    ENTRY %main {
++      %q = bf16[2,1,16,128]{3,2,1,0} parameter(0)
++      %k = bf16[2,1024,2,128]{3,2,1,0} parameter(1)
++      %v = bf16[2,1024,2,128]{3,2,1,0} parameter(2)
++      %kv = s32[2]{0} parameter(3)
++      ROOT %y = (bf16[2,1,16,128]{3,2,1,0}, f32[2,16,1]{2,1,0})
++        call(%q, %k, %v, %kv),
++        to_apply=%rime.attention_decode_direct.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{mask = \"causal\", scale = 0.125, uses_pdl = true}",
++          composite.name="rime.attention_decode_direct",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kDirectDecodeHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    EXPECT_TRUE(proto.custom_kernel_thunk().use_pdl());
++  }
++
++  // 2. Composable row_chain (`add_side:0;tee_aux_out:0` -> `rmsnorm` -> `silu`)
++  //    + streaming `top_k_mask` + hierarchical affine `chunked_prefix_scan`.
++  constexpr absl::string_view kRowChainHlo = R"(
++    HloModule rime_stage4_row_chain
++
++    %rime.row_chain.decomp {
++      %x = bf16[64,1024]{1,0} parameter(0)
++      %s = bf16[64,1024]{1,0} parameter(1)
++      %w = bf16[1024]{0} parameter(2)
++      ROOT %out = (bf16[64,1024]{1,0}, bf16[64,1024]{1,0}) tuple(%x, %s)
++    }
++
++    ENTRY %main {
++      %x = bf16[64,1024]{1,0} parameter(0)
++      %s = bf16[64,1024]{1,0} parameter(1)
++      %w = bf16[1024]{0} parameter(2)
++      ROOT %y = (bf16[64,1024]{1,0}, bf16[64,1024]{1,0}) call(%x, %s, %w),
++        to_apply=%rime.row_chain.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{reduce = \"rmsnorm\", has_weight = true, eps = 1.0e-6, pre_ops = \"add_side:0;tee_aux_out:0\", post_ops = \"silu;scale_const:0.5;clamp:-2.0,2.0\", uses_pdl = true}",
++          composite.name="rime.row_chain",
++          composite.version="1"
++        }
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kRowChainHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::B300;
++    ASSERT_OK_AND_ASSIGN(
++        auto tester,
++        NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++    ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
++    ASSERT_EQ(thunks.size(), 1);
++    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    EXPECT_TRUE(proto.custom_kernel_thunk().use_pdl());
++  }
++
++  constexpr absl::string_view kTopKAndScanHlo = R"(
++    HloModule rime_stage4_topk_and_scan
++
++    %rime.top_k_mask.decomp {
++      %l = bf16[32,4096]{1,0} parameter(0)
++      %idx = s32[32,16]{1,0} broadcast(s32[] constant(0)), dimensions={}
++      %val = bf16[32,16]{1,0} broadcast(bf16[] constant(0)), dimensions={}
++      ROOT %out = (bf16[32,4096]{1,0}, s32[32,16]{1,0}, bf16[32,16]{1,0}) tuple(%l, %idx, %val)
++    }
++
++    %rime.chunked_prefix_scan.decomp {
++      %a = f32[8,4096]{1,0} parameter(0)
++      %b = f32[8,4096]{1,0} parameter(1)
++      ROOT %out = (f32[8,4096]{1,0}, f32[8,4096]{1,0}) tuple(%a, %b)
++    }
++
++    ENTRY %main {
++      %l = bf16[32,4096]{1,0} parameter(0)
++      %a = f32[8,4096]{1,0} parameter(1)
++      %b = f32[8,4096]{1,0} parameter(2)
++      %tk = (bf16[32,4096]{1,0}, s32[32,16]{1,0}, bf16[32,16]{1,0}) call(%l),
++        to_apply=%rime.top_k_mask.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{top_k = 16, emit_indices = true, emit_values = true, uses_pdl = true}",
++          composite.name="rime.top_k_mask",
++          composite.version="1"
++        }
++      %sc = (f32[8,4096]{1,0}, f32[8,4096]{1,0}) call(%a, %b),
++        to_apply=%rime.chunked_prefix_scan.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{op = \"affine\", uses_pdl = true}",
++          composite.name="rime.chunked_prefix_scan",
++          composite.version="1"
++        }
++      ROOT %both = ((bf16[32,4096]{1,0}, s32[32,16]{1,0}, bf16[32,16]{1,0}), (f32[8,4096]{1,0}, f32[8,4096]{1,0})) tuple(%tk, %sc)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(auto mod,
++                         ParseAndReturnVerifiedModule(kTopKAndScanHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 2);
++  }
++
++  // 3. State-pool decode (`rime.recurrence_step_pool`) + chunked GDN backward
++  //    (`rime.recurrence_chunk_bwd_dq_dh` + `rime.recurrence_chunk_bwd_wy_key`).
++  constexpr absl::string_view kStepPoolAndChunkBwdHlo = R"(
++    HloModule rime_stage4_step_pool_and_chunk_bwd
++
++    %rime.recurrence_step_pool.decomp {
++      %q = bf16[2,4,64]{2,1,0} parameter(0)
++      %k = bf16[2,4,64]{2,1,0} parameter(1)
++      %v = bf16[2,4,128]{2,1,0} parameter(2)
++      %pool = f32[16,4,64,128]{3,2,1,0} parameter(3)
++      %src = s32[2]{0} parameter(4)
++      %dst = s32[2]{0} parameter(5)
++      %g = f32[2,4,64]{2,1,0} parameter(6)
++      %beta = f32[2,4]{1,0} parameter(7)
++      %skip = f32[4]{0} parameter(8)
++      %o = bf16[2,4,128]{2,1,0} broadcast(bf16[] constant(0)), dimensions={}
++      ROOT %out = (bf16[2,4,128]{2,1,0}, f32[16,4,64,128]{3,2,1,0}) tuple(%o, %pool)
++    }
++
++    %rime.recurrence_chunk_bwd_dq_dh.decomp {
++      %q = bf16[4,256,64]{2,1,0} parameter(0)
++      %k = bf16[4,256,64]{2,1,0} parameter(1)
++      %do = bf16[4,256,128]{2,1,0} parameter(2)
++      %w = bf16[4,256,64]{2,1,0} parameter(3)
++      %g = f32[4,256]{1,0} parameter(4)
++      %dhc = f32[4,4,64,128]{3,2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      %dh0 = f32[4,64,128]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      %dvn = bf16[4,256,128]{2,1,0} broadcast(bf16[] constant(0)), dimensions={}
++      ROOT %out = (f32[4,4,64,128]{3,2,1,0}, f32[4,64,128]{2,1,0}, bf16[4,256,128]{2,1,0}) tuple(%dhc, %dh0, %dvn)
++    }
++
++    %rime.recurrence_chunk_bwd_wy_key.decomp {
++      %q = bf16[4,256,64]{2,1,0} parameter(0)
++      %k = bf16[4,256,64]{2,1,0} parameter(1)
++      %vn = bf16[4,256,128]{2,1,0} parameter(2)
++      %do = bf16[4,256,128]{2,1,0} parameter(3)
++      %hc = f32[4,4,64,128]{3,2,1,0} parameter(4)
++      %dhc = f32[4,4,64,128]{3,2,1,0} parameter(5)
++      %dvn = bf16[4,256,128]{2,1,0} parameter(6)
++      %g = f32[4,256]{1,0} parameter(7)
++      ROOT %out = (bf16[4,256,64]{2,1,0}, bf16[4,256,64]{2,1,0}, bf16[4,256,64]{2,1,0}, f32[4,256]{1,0}) tuple(%q, %k, %q, %g)
++    }
++
++    ENTRY %main {
++      %q = bf16[2,4,64]{2,1,0} parameter(0)
++      %k = bf16[2,4,64]{2,1,0} parameter(1)
++      %v = bf16[2,4,128]{2,1,0} parameter(2)
++      %pool = f32[16,4,64,128]{3,2,1,0} parameter(3)
++      %src = s32[2]{0} parameter(4)
++      %dst = s32[2]{0} parameter(5)
++      %gp = f32[2,4,64]{2,1,0} parameter(6)
++      %beta = f32[2,4]{1,0} parameter(7)
++      %skip = f32[4]{0} parameter(8)
++      %qc = bf16[4,256,64]{2,1,0} parameter(9)
++      %kc = bf16[4,256,64]{2,1,0} parameter(10)
++      %vc = bf16[4,256,128]{2,1,0} parameter(11)
++      %do = bf16[4,256,128]{2,1,0} parameter(12)
++      %wc = bf16[4,256,64]{2,1,0} parameter(13)
++      %gc = f32[4,256]{1,0} parameter(14)
++      %hc = f32[4,4,64,128]{3,2,1,0} parameter(15)
++      %sp = (bf16[2,4,128]{2,1,0}, f32[16,4,64,128]{3,2,1,0})
++        call(%q, %k, %v, %pool, %src, %dst, %gp, %beta, %skip),
++        to_apply=%rime.recurrence_step_pool.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{decay = \"per_key_dim\", delta_rule = true, has_skip = true, uses_pdl = true}",
++          composite.name="rime.recurrence_step_pool",
++          composite.version="1"
++        }
++      %b1 = (f32[4,4,64,128]{3,2,1,0}, f32[4,64,128]{2,1,0}, bf16[4,256,128]{2,1,0})
++        call(%qc, %kc, %do, %wc, %gc),
++        to_apply=%rime.recurrence_chunk_bwd_dq_dh.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{decay = \"per_head\", delta_rule = true, uses_pdl = true}",
++          composite.name="rime.recurrence_chunk_bwd_dq_dh",
++          composite.version="1"
++        }
++      %dhc = f32[4,4,64,128]{3,2,1,0} get-tuple-element(%b1), index=0
++      %dvn = bf16[4,256,128]{2,1,0} get-tuple-element(%b1), index=2
++      %b2 = (bf16[4,256,64]{2,1,0}, bf16[4,256,64]{2,1,0}, bf16[4,256,64]{2,1,0}, f32[4,256]{1,0})
++        call(%qc, %kc, %vc, %do, %hc, %dhc, %dvn, %gc),
++        to_apply=%rime.recurrence_chunk_bwd_wy_key.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{decay = \"per_head\", delta_rule = true, uses_pdl = true}",
++          composite.name="rime.recurrence_chunk_bwd_wy_key",
++          composite.version="1"
++        }
++      ROOT %all = ((bf16[2,4,128]{2,1,0}, f32[16,4,64,128]{3,2,1,0}), (bf16[4,256,64]{2,1,0}, bf16[4,256,64]{2,1,0}, bf16[4,256,64]{2,1,0}, f32[4,256]{1,0})) tuple(%sp, %b2)
++    }
++  )";
++  {
++    ASSERT_OK_AND_ASSIGN(
++        auto mod, ParseAndReturnVerifiedModule(kStepPoolAndChunkBwdHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 3);
++  }
++}
++#endif
++
++}  // namespace
++}  // namespace xla::gpu
+diff --git a/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
+new file mode 100644
+index 0000000..6ff6932
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
+@@ -0,0 +1,221 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
++
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <utility>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/str_cat.h"
++#include "absl/strings/string_view.h"
++#include "xla/layout.h"
++#include "xla/shape.h"
++#include "xla/stream_executor/cuda/compilation_provider.h"
++#include "xla/stream_executor/cuda/cuda_compute_capability.h"
++#include "xla/stream_executor/device_description.h"
++#include "xla/xla_data.pb.h"
++
++namespace xla::gpu::rime_bridge {
++
++namespace se = ::stream_executor;
++
++absl::Status CheckRimeAbiVersion() {
++  const uint32_t linked = rime_xla_abi_version();
++  if (linked != RIME_XLA_ABI_VERSION) {
++    return absl::FailedPreconditionError(absl::StrCat(
++        "librime_xla.a ABI version mismatch: linked ", linked, ", expected ",
++        RIME_XLA_ABI_VERSION));
++  }
++  return absl::OkStatus();
++}
++
++absl::StatusOr<std::pair<uint16_t, uint16_t>> QueryPtxIsaCeiling(
++    const se::cuda::CompilationProvider& provider) {
++  ABSL_ASSIGN_OR_RETURN(int latest_ptx, provider.GetLatestPtxIsaVersion());
++  if (latest_ptx <= 0 ||
++      latest_ptx / 10 > std::numeric_limits<uint16_t>::max()) {
++    return absl::InternalError(absl::StrCat(
++        "CUDA CompilationProvider '", provider.name(),
++        "' reported invalid PTX ISA version ", latest_ptx));
++  }
++  return std::make_pair(static_cast<uint16_t>(latest_ptx / 10),
++                        static_cast<uint16_t>(latest_ptx % 10));
++}
++
++absl::StatusOr<rime::xla_wire::DeviceTarget> DeviceTargetFromDescription(
++    const se::DeviceDescription& desc, uint16_t driver_ptx_major,
++    uint16_t driver_ptx_minor) {
++  if (!desc.gpu_compute_capability().IsCuda()) {
++    return absl::FailedPreconditionError(
++        absl::StrCat("Rime requires a CUDA target device, got '", desc.name(),
++                     "'"));
++  }
++  const se::CudaComputeCapability cc = desc.cuda_compute_capability();
++  if (cc.major < 0 || cc.minor < 0 ||
++      cc.major > std::numeric_limits<uint16_t>::max() ||
++      cc.minor > std::numeric_limits<uint16_t>::max()) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Invalid CUDA compute capability: ", cc.ToString()));
++  }
++
++  rime::xla_wire::DeviceTarget out;
++  out.sm_major = static_cast<uint16_t>(cc.major);
++  out.sm_minor = static_cast<uint16_t>(cc.minor);
++  // Map kFamilyCompatibleFeatures (e.g. sm_100f) to portable kBase (sm_100),
++  // which is a strict ISA subset valid across the entire family.
++  out.arch_suffix =
++      cc.feature_extension ==
++              se::CudaComputeCapability::FeatureExtension::kAcceleratedFeatures
++          ? rime::xla_wire::ArchSuffix::kAccelerated
++          : rime::xla_wire::ArchSuffix::kBase;
++  if (desc.core_count() > 0) {
++    out.sm_count = static_cast<uint32_t>(desc.core_count());
++  }
++  const float ghz = desc.clock_rate_ghz();
++  if (std::isfinite(ghz) && ghz > 0.0f) {
++    const double mhz = static_cast<double>(ghz) * 1000.0;
++    if (mhz <= static_cast<double>(std::numeric_limits<uint32_t>::max())) {
++      out.clock_mhz = static_cast<uint32_t>(std::llround(mhz));
++    }
++  }
++  int64_t smem = desc.shared_memory_per_block_optin();
++  if (smem <= 0) {
++    smem = desc.shared_memory_per_block();
++  }
++  if (smem > 0 && smem <= std::numeric_limits<uint32_t>::max()) {
++    out.smem_per_block_optin = static_cast<uint32_t>(smem);
++  }
++  if (desc.l2_cache_size() > 0) {
++    out.l2_bytes = static_cast<uint64_t>(desc.l2_cache_size());
++  }
++  out.driver_ptx_major = driver_ptx_major;
++  out.driver_ptx_minor = driver_ptx_minor;
++  return out;
++}
++
++absl::StatusOr<rime::xla_wire::Dtype> RimeDtypeFromPrimitiveType(
++    PrimitiveType type) {
++  switch (type) {
++    case BF16:
++      return rime::xla_wire::Dtype::kBf16;
++    case F16:
++      return rime::xla_wire::Dtype::kF16;
++    case F32:
++      return rime::xla_wire::Dtype::kF32;
++    case F64:
++      return rime::xla_wire::Dtype::kF64;
++    case F8E4M3FN:
++      return rime::xla_wire::Dtype::kF8E4M3Fn;
++    case F8E5M2:
++      return rime::xla_wire::Dtype::kF8E5M2;
++    case S32:
++      return rime::xla_wire::Dtype::kS32;
++    case U32:
++      return rime::xla_wire::Dtype::kU32;
++    case S64:
++      return rime::xla_wire::Dtype::kS64;
++    case U64:
++      return rime::xla_wire::Dtype::kU64;
++    case PRED:
++      return rime::xla_wire::Dtype::kPred;
++#if RIME_XLA_ABI_VERSION >= 2
++    case U8:
++      return rime::xla_wire::Dtype::kU8;
++#endif
++    default:
++      return absl::UnimplementedError(
++          absl::StrCat("Unsupported Rime element type: ",
++                       PrimitiveType_Name(type)));
++  }
++}
++
++absl::StatusOr<std::vector<uint32_t>> LayoutMinorToMajor(const Shape& shape) {
++  if (!shape.IsArray()) {
++    return absl::InvalidArgumentError(
++        absl::StrCat("Expected array shape, got ", shape.ToString(true)));
++  }
++  std::vector<uint32_t> layout;
++  if (!shape.has_layout()) {
++    return layout;
++  }
++  const auto& m2m = shape.layout().minor_to_major();
++  layout.reserve(m2m.size());
++  for (int64_t dim : m2m) {
++    if (dim < 0 || dim >= shape.dimensions().size()) {
++      return absl::InvalidArgumentError(
++          absl::StrCat("Out-of-range minor_to_major dim ", dim, " for shape ",
++                       shape.ToString(true)));
++    }
++    layout.push_back(static_cast<uint32_t>(dim));
++  }
++  return layout;
++}
++
++absl::StatusOr<rime::xla_wire::TensorDesc> TensorDescFromShape(
++    const Shape& shape) {
++  if (!shape.IsArray() || !shape.is_static()) {
++    return absl::UnimplementedError(absl::StrCat(
++        "Rime expects static array shapes, got ", shape.ToString(true)));
++  }
++  if (shape.has_layout()) {
++    const Layout& layout = shape.layout();
++    if (layout.memory_space() != Layout::kDefaultMemorySpace ||
++        !layout.tiles().empty() || layout.element_size_in_bits() != 0 ||
++        layout.tail_padding_alignment_in_elements() != 1) {
++      return absl::UnimplementedError(absl::StrCat(
++          "Rime requires default unpadded device memory layout, got ",
++          shape.ToString(true)));
++    }
++  }
++  ABSL_ASSIGN_OR_RETURN(rime::xla_wire::Dtype dtype,
++                        RimeDtypeFromPrimitiveType(shape.element_type()));
++  rime::xla_wire::TensorDesc desc;
++  desc.dtype = dtype;
++  desc.dims.reserve(shape.dimensions().size());
++  for (int64_t dim : shape.dimensions()) {
++    if (dim < 0) {
++      return absl::InvalidArgumentError(absl::StrCat(
++          "Negative tensor dimension ", dim, " in ", shape.ToString(true)));
++    }
++    desc.dims.push_back(static_cast<uint64_t>(dim));
++  }
++  ABSL_ASSIGN_OR_RETURN(desc.minor_to_major, LayoutMinorToMajor(shape));
++  return desc;
++}
++
++absl::Status RimeStatusToAbslStatus(RimeXlaStatus status,
++                                    absl::string_view context,
++                                    absl::string_view detail) {
++  switch (status) {
++    case RIME_XLA_STATUS_OK:
++      return absl::OkStatus();
++    case RIME_XLA_STATUS_DECLINED:
++      return absl::FailedPreconditionError(
++          absl::StrCat(context, " declined: ", detail));
++    case RIME_XLA_STATUS_INVALID_INPUT:
++      return absl::InvalidArgumentError(
++          absl::StrCat(context, " invalid input: ", detail));
++    case RIME_XLA_STATUS_COMPILE_FAILED:
++      return absl::InternalError(
++          absl::StrCat(context, " compile failed: ", detail));
++    case RIME_XLA_STATUS_INTERNAL_PANIC:
++    default:
++      return absl::InternalError(
++          absl::StrCat(context, " internal error (",
++                       static_cast<int32_t>(status), "): ", detail));
++  }
++}
++
++}  // namespace xla::gpu::rime_bridge
+diff --git a/xla/backends/gpu/libraries/rime/rime_xla_bridge.h b/xla/backends/gpu/libraries/rime/rime_xla_bridge.h
+new file mode 100644
+index 0000000..3c80604
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.h
+@@ -0,0 +1,64 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++#ifndef XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_XLA_BRIDGE_H_
++#define XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_XLA_BRIDGE_H_
++
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "absl/status/status.h"
++#include "absl/status/statusor.h"
++#include "absl/strings/string_view.h"
++#include "rime_xla_wire.hpp"
++#include "xla/shape.h"
++#include "xla/stream_executor/cuda/compilation_provider.h"
++#include "xla/stream_executor/device_description.h"
++#include "xla/xla_data.pb.h"
++
++namespace xla::gpu::rime_bridge {
++
++// Verifies that the linked librime_xla.a matches RIME_XLA_ABI_VERSION from rime_xla.h.
++absl::Status CheckRimeAbiVersion();
++
++// Queries the latest PTX ISA `(major, minor)` supported by XLA's selected CUDA
++// CompilationProvider so planning never accepts kernels above the active
++// assembler/driver ceiling.
++absl::StatusOr<std::pair<uint16_t, uint16_t>> QueryPtxIsaCeiling(
++    const stream_executor::cuda::CompilationProvider& provider);
++
++// Converts an XLA StreamExecutor DeviceDescription (and active PTX ISA ceiling)
++// to Rime's wire DeviceTarget. Returns FailedPrecondition if not a CUDA device.
++absl::StatusOr<rime::xla_wire::DeviceTarget> DeviceTargetFromDescription(
++    const stream_executor::DeviceDescription& desc,
++    uint16_t driver_ptx_major = 0, uint16_t driver_ptx_minor = 0);
++
++// Maps XLA PrimitiveType to Rime's wire Dtype, or UnimplementedError when
++// unsupported by the Rime wire schema.
++absl::StatusOr<rime::xla_wire::Dtype> RimeDtypeFromPrimitiveType(
++    PrimitiveType type);
++
++// Converts a static array Shape to Rime's wire TensorDesc (including minor-to-
++// major layout when present).
++absl::StatusOr<rime::xla_wire::TensorDesc> TensorDescFromShape(
++    const Shape& shape);
++
++// Extracts minor-to-major layout dimensions from an array Shape.
++absl::StatusOr<std::vector<uint32_t>> LayoutMinorToMajor(const Shape& shape);
++
++// Converts a non-OK RimeXlaStatus + UTF-8 diagnostic string to absl::Status.
++absl::Status RimeStatusToAbslStatus(RimeXlaStatus status,
++                                    absl::string_view context,
++                                    absl::string_view detail);
++
++}  // namespace xla::gpu::rime_bridge
++
++#endif  // XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_XLA_BRIDGE_H_
+diff --git a/xla/backends/gpu/thunk_emitter/BUILD b/xla/backends/gpu/thunk_emitter/BUILD
+index bc1add0..19a2f89 100644
+--- a/xla/backends/gpu/thunk_emitter/BUILD
++++ b/xla/backends/gpu/thunk_emitter/BUILD
+@@ -138,6 +138,7 @@ cc_library(
+         "//xla/stream_executor:device_description",
+         "@com_google_absl//absl/container:flat_hash_map",
+         "@com_google_absl//absl/log:check",
++        "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
+         "@com_google_absl//absl/strings:string_view",
+diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
+index 7cf88ec..a9867b7 100644
+--- a/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
++++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.cc
+@@ -1412,6 +1412,11 @@ class NativeCustomCallEmitterContextImpl
+         instr_, *emitter_.thunk_emitter_context_->mlir_context());
+   }
+ 
++  absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++  GetCudaCompilationProvider() const override {
++    return emitter_.thunk_emitter_context_->cuda_compilation_provider();
++  }
++
+  private:
+   absl::StatusOr<const HloInstruction*> GetOperand(
+       int64_t operand_index) const {
+@@ -3360,7 +3365,9 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
+     KernelCompiler* compiler,
+     xla::cpu::TargetMachineOptions cpu_target_machine_options,
+-    MlirContextPool* mlir_context_pool) {
++    MlirContextPool* mlir_context_pool,
++    absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++        cuda_compilation_provider) {
+   tsl::profiler::TraceMe traceme("CompileModuleToThunks");
+   const se::DeviceDescription& device_desc =
+       gpu_topology.gpu_target_config().device_description;
+@@ -3424,7 +3431,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+       results.execution_stream_assignment.get(), platform_id->ToName(),
+       gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
+       data_layout, compiler, std::move(cpu_target_machine_options),
+-      mlir_context_pool, rng_state_slice);
++      mlir_context_pool, rng_state_slice,
++      std::move(cuda_compilation_provider));
+   ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
+ 
+   const DebugOptions& options = hlo_module->config().debug_options();
+diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter.h b/xla/backends/gpu/thunk_emitter/thunk_emitter.h
+index 8060d40..71ae352 100644
+--- a/xla/backends/gpu/thunk_emitter/thunk_emitter.h
++++ b/xla/backends/gpu/thunk_emitter/thunk_emitter.h
+@@ -443,7 +443,10 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
+     KernelCompiler* compiler,
+     xla::cpu::TargetMachineOptions cpu_target_machine_options,
+-    MlirContextPool* mlir_context_pool);
++    MlirContextPool* mlir_context_pool,
++    absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++        cuda_compilation_provider = absl::UnimplementedError(
++            "CUDA CompilationProvider is not available in this context"));
+ 
+ }  // namespace xla::gpu
+ 
+diff --git a/xla/backends/gpu/thunk_emitter/thunk_emitter_context.h b/xla/backends/gpu/thunk_emitter/thunk_emitter_context.h
+index 9cad47f..8fc107a 100644
+--- a/xla/backends/gpu/thunk_emitter/thunk_emitter_context.h
++++ b/xla/backends/gpu/thunk_emitter/thunk_emitter_context.h
+@@ -24,6 +24,7 @@ limitations under the License.
+ 
+ #include "absl/container/flat_hash_map.h"
+ #include "absl/log/check.h"
++#include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
+ #include "absl/strings/string_view.h"
+@@ -48,6 +49,10 @@ limitations under the License.
+ #include "xla/service/name_uniquer.h"
+ #include "xla/stream_executor/device_description.h"
+ 
++namespace stream_executor::cuda {
++class CompilationProvider;
++}  // namespace stream_executor::cuda
++
+ namespace xla::gpu {
+ // Maps host offloading start ops to their async events so we can emit done
+ // thunk sharing events with corresponding start thunk.
+@@ -68,7 +73,10 @@ class ThunkEmitterContext {
+       std::string data_layout, KernelCompiler* compiler,
+       xla::cpu::TargetMachineOptions cpu_target_machine_options,
+       MlirContextPool* pool,
+-      std::optional<BufferAllocation::Slice> rng_state_slice = std::nullopt)
++      std::optional<BufferAllocation::Slice> rng_state_slice = std::nullopt,
++      absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++          cuda_compilation_provider = absl::UnimplementedError(
++              "CUDA CompilationProvider is not available in this context"))
+       : hlo_module_(hlo_module),
+         buffer_assignment_(buffer_assignment),
+         execution_stream_assignment_(execution_stream_assignment),
+@@ -80,7 +88,8 @@ class ThunkEmitterContext {
+         compiler_(compiler),
+         cpu_target_machine_options_(std::move(cpu_target_machine_options)),
+         mlir_context_pool_(pool),
+-        rng_state_slice_(rng_state_slice) {
++        rng_state_slice_(rng_state_slice),
++        cuda_compilation_provider_(std::move(cuda_compilation_provider)) {
+     CHECK(gpu_topology_.has_gpu_target_config())
+         << "GpuTopology must have a valid GpuTargetConfig when used for IR "
+            "emission.";
+@@ -164,6 +173,11 @@ class ThunkEmitterContext {
+     return rng_state_slice_;
+   }
+ 
++  absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++  cuda_compilation_provider() const {
++    return cuda_compilation_provider_;
++  }
++
+   BorrowedMlirContext BorrowMlirContext() {
+     auto context = mlir_context_pool_->GetOrCreate();
+     // Due to generator, always ok.
+@@ -194,6 +208,8 @@ class ThunkEmitterContext {
+   const xla::cpu::TargetMachineOptions cpu_target_machine_options_;
+   MlirContextPool* mlir_context_pool_;
+   std::optional<BufferAllocation::Slice> rng_state_slice_;
++  absl::StatusOr<const stream_executor::cuda::CompilationProvider*>
++      cuda_compilation_provider_;
+ };
+ 
+ }  // namespace xla::gpu
