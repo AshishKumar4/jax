@@ -14,6 +14,7 @@
 
 import math
 import re
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -2102,6 +2103,68 @@ class LayoutInTypesTest(jtu.JaxTestCase):
         compiled.output_formats.layout.major_to_minor,
         custom_layout.major_to_minor,
     )
+
+  def test_pjit_caches_input_xla_layouts_on_fastpath(self):
+    dev = jax.devices()[0]
+    s = make_single_device_sharding(dev)
+    custom_layout = Layout((1, 0))
+    default_layout = Layout((0, 1))
+    fmt = Format(custom_layout, s)
+    alt_fmt = Format(default_layout, s)
+
+    arr_np = np.arange(32 * 32, dtype=np.float32).reshape(32, 32)
+    w_const = jax.device_put(arr_np, fmt)
+    x_match = jax.device_put(arr_np, fmt)
+    x_alt = jax.device_put(arr_np, alt_fmt)
+    x_uncommitted = jnp.asarray(arr_np)
+
+    def fn(x):
+      return x @ with_layout_constraint(w_const, custom_layout)
+
+    compiled = jax.jit(fn, in_shardings=fmt).lower(x_match).compile()
+    dispatch_layouts = compiled._executable._dispatch_in_layouts
+    self.assertLen(dispatch_layouts, 2)
+    self.assertTrue(
+        all(l is not None for l in dispatch_layouts),
+        f'Expected non-default dispatch layouts, got {dispatch_layouts}',
+    )
+    expected = arr_np @ arr_np
+
+    # Warm up the C++ fastpath cache entry.
+    self.assertArraysAllClose(compiled(x_match), expected)
+
+    orig_to_xla_layout = Layout._to_xla_layout
+    calls = 0
+
+    def counted_to_xla_layout(layout_self, dtype):
+      nonlocal calls
+      calls += 1
+      return orig_to_xla_layout(layout_self, dtype)
+
+    with mock.patch.object(Layout, '_to_xla_layout', counted_to_xla_layout):
+      for _ in range(5):
+        self.assertArraysAllClose(compiled(x_match), expected)
+      self.assertEqual(calls, 0)
+
+      # Committed dynamic input with mismatched layout still raises.
+      with self.assertRaisesRegex(ValueError, 'input layouts that disagree'):
+        compiled(x_alt)
+
+      # Uncommitted dynamic input with mismatched layout relayouts without
+      # repeated Python _to_xla_layout calls on subsequent hits.
+      self.assertArraysAllClose(compiled(x_uncommitted), expected)
+      calls_after_miss = calls
+      self.assertArraysAllClose(compiled(x_uncommitted), expected)
+      self.assertEqual(calls, calls_after_miss)
+
+    x_deleted = jax.device_put(arr_np, fmt)
+    x_deleted.delete()
+    with self.assertRaisesRegex(RuntimeError, 'Array has been deleted.'):
+      compiled(x_deleted)
+
+    w_const.delete()
+    with self.assertRaisesRegex(RuntimeError, 'Array has been deleted.'):
+      compiled(x_match)
 
 
 if __name__ == '__main__':
