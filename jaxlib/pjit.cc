@@ -121,6 +121,12 @@ struct PjitCacheEntry {
   // in PjitFunction::Call before calling into compiled computation.
   std::vector<bool> kept_var_bitvec;
   std::vector<nb::object> in_device_local_layouts;
+  // Precomputed XLA layouts for kept inputs whose `in_device_local_layouts`
+  // entry is non-None and whose dtype is fixed by the cache entry.
+  std::vector<std::optional<xla::Layout>> in_xla_layouts;
+  // Kept const_args verified once in PopulateCacheEntry to be live PyArrays
+  // already matching their target sharding, device, and XLA layout.
+  std::vector<bool> const_arg_prevalidated;
   std::vector<nb::object> const_args;
 
   // Ensures a single thread performs the compilation for a given executable.
@@ -417,7 +423,8 @@ class PjitFunction {
       CallSignature& call_signature);
 
   void PopulateCacheEntry(PjitCacheEntry& cache_entry,
-                          const nb::tuple& out_and_fastpath_data);
+                          const nb::tuple& out_and_fastpath_data,
+                          absl::Span<nb::object const> flat_dynamic_args);
 
   std::string function_name_;
   std::optional<nb::callable> fun_;
@@ -484,6 +491,29 @@ void CallShardArgFallback(nb::handle arg, nb::handle sharding,
   keep_alive_objects.push_back(std::move(py_array_or_bufs));
 }
 
+absl::StatusOr<std::shared_ptr<const xla::PjRtLayout>> GetIfrtArrayLayout(
+    const PyLoadedExecutable& executable,
+    const xla::ifrt::ArrayRef& ifrt_array) {
+#if JAX_XLA_VERSION_NUMBER >= 95
+  std::shared_ptr<const xla::PjRtLayout> arr_layout =
+      ifrt_array->pjrt_layout();
+#else
+  ABSL_ASSIGN_OR_RETURN(auto arr_layout, ifrt_array->pjrt_layout());
+#endif
+  if (arr_layout == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        xla::ifrt::Shape shard_shape,
+        ifrt_array->sharding().GetShardShape(ifrt_array->shape()));
+    ABSL_ASSIGN_OR_RETURN(
+        arr_layout,
+        executable.ifrt_loaded_executable()->client()->GetDefaultPjRtLayout(
+            ifrt_array->dtype(), shard_shape.dims(),
+            ifrt_array->sharding().devices()->devices().front(),
+            ifrt_array->sharding().memory_kind()));
+  }
+  return arr_layout;
+}
+
 // Prepares the input PjRtBuffers from the python arguments. This is equivalent
 // to shard_args() in pxla.py but for only a few supported cases.
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
@@ -493,6 +523,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
     const std::vector<bool>& kept_args,
     const std::vector<nb::object>& in_shardings,
     const std::vector<nb::object>& in_device_local_layouts,
+    const std::vector<std::optional<xla::Layout>>& in_xla_layouts,
+    const std::vector<bool>& const_arg_prevalidated,
     const nb::callable& shard_arg_fallback,
     std::vector<nb::object>& keep_alive_objects) {
   std::optional<xla::ifrt::DeviceListRef> devices =
@@ -535,6 +567,20 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
     const nb::object& arg = i < num_const_args
                                 ? const_args[i]
                                 : flat_dynamic_args[i - num_const_args];
+    if (i < num_const_args &&
+        dce_index < static_cast<int>(const_arg_prevalidated.size()) &&
+        const_arg_prevalidated[dce_index]) {
+      PyArray py_array = nb::borrow<PyArray>(arg);
+      ABSL_ASSIGN_OR_RETURN(xla::ifrt::ArrayRef ifrt_array,
+                            py_array.GetIfrtArray());
+      if (ifrt_array->IsDeleted()) {
+        return xla::InvalidArgument("Array has been deleted.");
+      }
+      num_args_arrays.push_back(std::move(ifrt_array));
+      keep_alive_objects.push_back(arg);
+      continue;
+    }
+
     const nb::object& in_device_local_layout =
         in_device_local_layouts[dce_index];
 
@@ -570,28 +616,27 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
     DCHECK(py_array.committed() ||
            (!py_array.committed() && sharding_num_devices == 1));
 
+    ABSL_ASSIGN_OR_RETURN(xla::ifrt::ArrayRef ifrt_array,
+                          py_array.GetIfrtArray());
+    if (ifrt_array->IsDeleted()) {
+      return xla::InvalidArgument("Array has been deleted.");
+    }
+
     if (!in_device_local_layout.is_none()) {
-      xla::ifrt::ArrayRef ifrt_array = py_array.ifrt_array_ref();
-#if JAX_XLA_VERSION_NUMBER >= 95
-      std::shared_ptr<const xla::PjRtLayout> arr_layout =
-          ifrt_array->pjrt_layout();
-#else
-      ABSL_ASSIGN_OR_RETURN(auto arr_layout, ifrt_array->pjrt_layout());
-#endif
-      if (arr_layout == nullptr) {
-        ABSL_ASSIGN_OR_RETURN(
-            xla::ifrt::Shape shard_shape,
-            ifrt_array->sharding().GetShardShape(ifrt_array->shape()));
-        ABSL_ASSIGN_OR_RETURN(
-            arr_layout,
-            executable.ifrt_loaded_executable()->client()->GetDefaultPjRtLayout(
-                ifrt_array->dtype(), shard_shape.dims(),
-                ifrt_array->sharding().devices()->devices().front(),
-                ifrt_array->sharding().memory_kind()));
+      ABSL_ASSIGN_OR_RETURN(auto arr_layout,
+                            GetIfrtArrayLayout(executable, ifrt_array));
+      const xla::Layout* cached_xla_layout =
+          (dce_index < static_cast<int>(in_xla_layouts.size()) &&
+           in_xla_layouts[dce_index].has_value())
+              ? &(*in_xla_layouts[dce_index])
+              : nullptr;
+      std::optional<xla::Layout> dynamic_xla_layout;
+      if (cached_xla_layout == nullptr) {
+        dynamic_xla_layout = nb::cast<xla::Layout>(
+            in_device_local_layout.attr("_to_xla_layout")(py_array.dtype()));
+        cached_xla_layout = &(*dynamic_xla_layout);
       }
-      xla::Layout in_xc_layout = nb::cast<xla::Layout>(
-          in_device_local_layout.attr("_to_xla_layout")(py_array.dtype()));
-      if (in_xc_layout != arr_layout->xla_layout()) {
+      if (*cached_xla_layout != arr_layout->xla_layout()) {
         CallShardArgFallback(arg, in_shardings[dce_index],
                              in_device_local_layout, shard_arg_fallback,
                              num_args_arrays, keep_alive_objects);
@@ -606,12 +651,6 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
       continue;
     }
 
-    xla::ifrt::ArrayRef ifrt_array = py_array.ifrt_array_ref();
-    // PyArray inputs should have already been checked in
-    // `PyArgSignatureOfValue()` called by
-    // `PjitFunction::ComputeCallSignature()`.
-    DCHECK(ifrt_array != nullptr) << "PyArray has been unexpectedly deleted.";
-
     const auto& ifrt_sharding = ifrt_array->sharding();
     if (sharding_num_devices == 1 && !addressable_devices.empty() &&
         ifrt_sharding.devices()->devices().front() != addressable_devices[0]) {
@@ -619,10 +658,10 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PrepareIfrtInputs(
           ifrt_sharding.devices()->devices().front(),
           ifrt_sharding.memory_kind(), GetMemoryKind(in_shardings[dce_index]))];
       copy_group.indices.push_back(num_args_arrays.size());
-      copy_group.arrays.push_back(ifrt_array);
+      copy_group.arrays.push_back(std::move(ifrt_array));
       num_args_arrays.push_back({});
     } else {
-      num_args_arrays.push_back(ifrt_array);
+      num_args_arrays.push_back(std::move(ifrt_array));
     }
 
     keep_alive_objects.push_back(arg);
@@ -806,7 +845,7 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
         }
         out_tuple = nb::cast<nb::tuple>(out_and_fastpath_data);
 
-        PopulateCacheEntry(*cache_entry, out_tuple);
+        PopulateCacheEntry(*cache_entry, out_tuple, flat_dynamic_args);
 
         if (out_tuple.size() > 2 && out_tuple[2].is_valid()) {
           remove_cache = nb::cast<bool>(out_tuple[2]);
@@ -863,7 +902,8 @@ absl::StatusOr<nb::object> PjitFunction::Call(nb::handle callable,
   auto num_args_arrays = PrepareIfrtInputs(
       *cache_entry->executable, cache_entry->const_args, flat_dynamic_args,
       enable_x64, cache_entry->kept_var_bitvec, cache_entry->in_shardings,
-      cache_entry->in_device_local_layouts, shard_arg_fallback_,
+      cache_entry->in_device_local_layouts, cache_entry->in_xla_layouts,
+      cache_entry->const_arg_prevalidated, shard_arg_fallback_,
       keep_alive_objects);
 
   if (!num_args_arrays.ok()) {
@@ -1005,8 +1045,9 @@ absl::Status PjitFunction::ComputeCallSignature(
   return absl::OkStatus();
 }
 
-void PjitFunction::PopulateCacheEntry(PjitCacheEntry& cache_entry,
-                                      const nb::tuple& out_and_fastpath_data) {
+void PjitFunction::PopulateCacheEntry(
+    PjitCacheEntry& cache_entry, const nb::tuple& out_and_fastpath_data,
+    absl::Span<nb::object const> flat_dynamic_args) {
   DCHECK_GE(out_and_fastpath_data.size(), 2);
 
   if (out_and_fastpath_data[1].is_none()) {
@@ -1072,6 +1113,75 @@ void PjitFunction::PopulateCacheEntry(PjitCacheEntry& cache_entry,
   cache_entry.const_args.reserve(nb::len(const_args));
   for (nb::handle ca : const_args) {
     cache_entry.const_args.push_back(nb::borrow(ca));
+  }
+
+  const int num_const_args = cache_entry.const_args.size();
+  const int num_args = num_const_args + flat_dynamic_args.size();
+  const int num_kept_args = cache_entry.in_shardings.size();
+  if (cache_entry.executable != nullptr &&
+      static_cast<int>(cache_entry.in_device_local_layouts.size()) ==
+          num_kept_args &&
+      static_cast<int>(cache_entry.kept_var_bitvec.size()) >= num_args) {
+    cache_entry.in_xla_layouts.resize(num_kept_args);
+    cache_entry.const_arg_prevalidated.assign(num_kept_args, false);
+    std::optional<xla::ifrt::DeviceListRef> devices =
+        cache_entry.executable->ifrt_loaded_executable()->devices();
+    const absl::Span<xla::ifrt::Device* const> addressable_devices =
+        devices.has_value() ? (*devices)->AddressableDeviceList()->devices()
+                            : absl::Span<xla::ifrt::Device* const>();
+    const int num_global_devices = devices.has_value() ? (*devices)->size() : 1;
+
+    int dce_i = 0;
+    for (int i = 0; i < num_args && dce_i < num_kept_args; ++i) {
+      if (!cache_entry.kept_var_bitvec[i]) {
+        continue;
+      }
+      int dce_index = dce_i++;
+      const nb::object& arg = i < num_const_args
+                                  ? cache_entry.const_args[i]
+                                  : flat_dynamic_args[i - num_const_args];
+      if (arg.type().ptr() != PyArray::type().ptr()) {
+        continue;
+      }
+      PyArray py_array = nb::borrow<PyArray>(arg);
+      const nb::object& dll = cache_entry.in_device_local_layouts[dce_index];
+      if (!dll.is_none()) {
+        cache_entry.in_xla_layouts[dce_index] = nb::cast<xla::Layout>(
+            dll.attr("_to_xla_layout")(py_array.dtype()));
+      }
+      if (i >= num_const_args) {
+        continue;
+      }
+      absl::StatusOr<xla::ifrt::ArrayRef> ifrt_array_or =
+          py_array.GetIfrtArray();
+      if (!ifrt_array_or.ok() || (*ifrt_array_or)->IsDeleted()) {
+        continue;
+      }
+      const xla::ifrt::ArrayRef& ifrt_array = *ifrt_array_or;
+      const auto& sharding = py_array.sharding();
+      int sharding_num_devices =
+          nb::cast<const Sharding*>(sharding)->num_devices();
+      if ((!py_array.committed() && sharding_num_devices > 1) ||
+          sharding_num_devices != num_global_devices) {
+        continue;
+      }
+      if (cache_entry.in_xla_layouts[dce_index].has_value()) {
+        auto arr_layout =
+            GetIfrtArrayLayout(*cache_entry.executable, ifrt_array);
+        if (!arr_layout.ok() ||
+            *cache_entry.in_xla_layouts[dce_index] !=
+                (*arr_layout)->xla_layout()) {
+          continue;
+        }
+      }
+      const auto& ifrt_sharding = ifrt_array->sharding();
+      if (sharding_num_devices == 1 && !addressable_devices.empty() &&
+          ifrt_sharding.devices()->devices().front() !=
+              addressable_devices[0]) {
+        continue;
+      }
+      cache_entry.const_arg_prevalidated[dce_index] = true;
+    }
   }
 }
 
