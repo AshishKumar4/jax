@@ -4043,3 +4043,16 @@ index 9cad47f4..8fc107a5 100644
  };
  
  }  // namespace xla::gpu
+
+diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc
+--- a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc
++++ b/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.cc
+@@ -214,7 +214,7 @@
+           tester->module_.get(),
+           std::make_unique<DependencyHloOrdering>(tester->module_.get()),
+           &BufferSizeBytes, &tester->alias_info_,
+-          [](LogicalBuffer::Color) { return 0; },
++          [](LogicalBuffer::Color) { return 64; },
+           BufferAssigner::Options{/*allocate_buffers_for_constants=*/true}));
+ 
+   ABSL_ASSIGN_OR_RETURN(
