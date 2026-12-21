@@ -169,7 +169,7 @@ new file mode 100644
 index 00000000..013dac08
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,1227 @@
+@@ -0,0 +1,1237 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1077,8 +1077,18 @@ index 00000000..013dac08
 +  }
 +
 +  // Always keep the unfused composite as final fallback candidate.
++  // Preserve explicit in-place accumulation (`rime.gemm_bf16_leaf` with 3
++  // operands or `accumulate=true` composites) so `PlanRegion` emits its
++  // required output-to-operand aliasing metadata.
++  const bool base_inplace_acc =
++      (composite_name == "rime.gemm_bf16_leaf" && call->operand_count() == 3) ||
++      GetBoolAttr(base_attrs, "accumulate", false);
 +  candidates.push_back({/*fused_chain=*/{}, /*extra_operands=*/{}, base_attrs,
-+                        /*inplace_acc=*/false});
++                        /*inplace_acc=*/base_inplace_acc});
++  if (base_inplace_acc && composite_name != "rime.gemm_bf16_leaf") {
++    candidates.push_back({/*fused_chain=*/{}, /*extra_operands=*/{}, base_attrs,
++                          /*inplace_acc=*/false});
++  }
 +
 +  auto build_plan_request = [&](const std::vector<HloInstruction*>& ops,
 +                                const Shape& res_shape,
