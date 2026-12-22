@@ -12,27 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Declares target-platform prebuilt @rime_xla static archive repos from AshishKumar4/rime."""
+"""Declares target-platform prebuilt @rime_xla header and shared library repos from AshishKumar4/rime."""
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-_RIME_VERSION = "0.1.4"
+_RIME_VERSION = "0.1.6"
 
 _RIME_XLA_ARCHIVES = (
     (
         "rime_xla_linux_x86_64",
         "x86_64-unknown-linux-gnu",
-        "sha256-2IBoZ+Sc/gwB21pDfgPzQXEjD0YgL1GNxTbfHU9tfgM=",
+        "sha256-ThX63H0hZIX9E3N9TJxR9gHBM7UyZRi7jaz8IbzKp7c=",
     ),
     (
         "rime_xla_linux_aarch64",
         "aarch64-unknown-linux-gnu",
-        "sha256-+FAkGEFBWDNZa8zaFQvD70jrjToX5oCMvFlQIMIHVJA=",
+        "sha256-6qQm/MVjkYLW8W/09pMvvW3uFP5U3DdUzr4tVn+0rLQ=",
     ),
     (
         "rime_xla_macos_aarch64",
         "aarch64-apple-darwin",
-        "sha256-z/lF+OklAzgq4YcBari7ShUIKnAyZdVGMm5GI+6Quck=",
+        "sha256-ZinD4TZi6awDmDq/JKYqXkr+rTbRDYAT6qam5aRg92A=",
     ),
 )
 

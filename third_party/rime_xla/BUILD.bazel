@@ -37,11 +37,27 @@ config_setting(
 )
 
 alias(
-    name = "rime_xla",
+    name = "rime_xla_headers",
     actual = select({
-        ":linux_x86_64": "@rime_xla_linux_x86_64//:rime_xla",
-        ":linux_aarch64": "@rime_xla_linux_aarch64//:rime_xla",
-        ":macos_aarch64": "@rime_xla_macos_aarch64//:rime_xla",
+        ":linux_x86_64": "@rime_xla_linux_x86_64//:rime_xla_headers",
+        ":linux_aarch64": "@rime_xla_linux_aarch64//:rime_xla_headers",
+        ":macos_aarch64": "@rime_xla_macos_aarch64//:rime_xla_headers",
     }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "rime_xla_cdylib",
+    actual = select({
+        ":linux_x86_64": "@rime_xla_linux_x86_64//:rime_xla_cdylib",
+        ":linux_aarch64": "@rime_xla_linux_aarch64//:rime_xla_cdylib",
+        ":macos_aarch64": "@rime_xla_macos_aarch64//:rime_xla_cdylib",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "rime_xla",
+    actual = ":rime_xla_headers",
     visibility = ["//visibility:public"],
 )
