@@ -347,6 +347,10 @@ archive_override(
         # warn_stuck_timeout so launchers need not parse rendezvous.cc log prose (Dew row 19440).
         # Delete when upstream XLA exposes a structured rendezvous stall notification hook.
         "//third_party:xla/rendezvous_stall_fd.patch",
+        # Surface typed _profiler.ProfilerBusyError (RuntimeError subclass) when starting a
+        # profiling session while another holds ProfilerLock (Dew row 19469).
+        # Delete when upstream JAX/XLA exposes a typed profiler-busy exception.
+        "//third_party:xla/profiler_busy_error.patch",
         # Flatten tuple operands and results of `stablehlo.composite` calls during HLO-to-MHLO import
         # (upstream b/354721812), propagate manual axes into composite decompositions in Shardy
         # `shard_map_export`, and preserve composite sharding/frontend attributes/metadata when

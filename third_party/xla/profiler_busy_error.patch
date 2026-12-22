@@ -1,0 +1,68 @@
+diff --git a/xla/python/BUILD b/xla/python/BUILD
+--- a/xla/python/BUILD
++++ b/xla/python/BUILD
+@@ -591,6 +591,7 @@
+         "//xla/tsl/profiler/rpc/client:capture_profile",
+         "//xla/tsl/profiler/rpc/client:profiler_client_impl",
+         "@com_google_absl//absl/log",
++        "@com_google_absl//absl/status",
+         "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/types:span",
+         "@nanobind",
+diff --git a/xla/python/profiler.cc b/xla/python/profiler.cc
+--- a/xla/python/profiler.cc
++++ b/xla/python/profiler.cc
+@@ -15,12 +15,14 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <stdexcept>
+ #include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "absl/log/log.h"
++#include "absl/status/status.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/types/span.h"
+@@ -122,13 +124,28 @@
+ // nanobind requires in-place construction of types, but tsl::ProfilerSession
+ // can only be created by its factory function. No matter, we just box it
+ // ourselves.
++struct ProfilerBusyError : public std::runtime_error {
++  using std::runtime_error::runtime_error;
++};
++
++void CheckProfilerSessionBusy(tsl::ProfilerSession* session) {
++  absl::Status status = session->Status();
++  if (absl::IsAlreadyExists(status)) {
++    throw ProfilerBusyError(std::string(status.message()));
++  }
++}
++
+ struct ProfilerSessionWrapper {
+   explicit ProfilerSessionWrapper(std::unique_ptr<tsl::ProfilerSession> session)
+-      : session(std::move(session)) {}
++      : session(std::move(session)) {
++    CheckProfilerSessionBusy(this->session.get());
++  }
+ 
+   ProfilerSessionWrapper(std::unique_ptr<tsl::ProfilerSession> session,
+                          std::string session_id)
+-      : session(std::move(session)), session_id(std::move(session_id)) {}
++      : session(std::move(session)), session_id(std::move(session_id)) {
++    CheckProfilerSessionBusy(this->session.get());
++  }
+ 
+   std::unique_ptr<tsl::ProfilerSession> session;
+   std::string session_id;
+@@ -152,6 +169,7 @@
+ }
+ 
+ NB_MODULE(_profiler, m) {
++  nb::exception<ProfilerBusyError>(m, "ProfilerBusyError", PyExc_RuntimeError);
+   nb::class_<tsl::profiler::ProfilerServer> profiler_server_class(
+       m, "ProfilerServer");
+   m.def(

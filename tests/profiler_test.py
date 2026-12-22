@@ -292,7 +292,7 @@ class ProfilerTest(unittest.TestCase):
       with tempfile.TemporaryDirectory() as tmpdir:
         jax.profiler.start_trace(tmpdir)
         with self.assertRaisesRegex(
-          RuntimeError,
+          jax.profiler.ProfilerBusyError,
           "Profile has already been started. Only one profile may be run at a "
           "time."):
           jax.profiler.start_trace(tmpdir)
