@@ -42,6 +42,15 @@ ProfileEvent = _profile_data.ProfileEvent
 ProfileLine = _profile_data.ProfileLine
 ProfilePlane = _profile_data.ProfilePlane
 
+
+class _FallbackProfilerBusyError(RuntimeError):
+  """Raised when starting a profiling session while another is active."""
+
+
+ProfilerBusyError: type[RuntimeError] = getattr(
+    _profiler, "ProfilerBusyError", _FallbackProfilerBusyError
+)
+
 _profiler_server: _profiler.ProfilerServer | None = None
 
 logger = logging.getLogger(__name__)
@@ -177,7 +186,7 @@ class ProfileSession:
     """Starts the profiling session."""
     with _profile_state.lock:
       if _profile_state.session is not None or self._is_running:
-        raise RuntimeError(
+        raise ProfilerBusyError(
             "Profile has already been started. Only one profile may be run at"
             " a time."
         )

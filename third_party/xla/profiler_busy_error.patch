@@ -1,0 +1,156 @@
+diff --git a/third_party/tsl/tsl/profiler/lib/BUILD b/third_party/tsl/tsl/profiler/lib/BUILD
+index 4c3e00b..4c1cb54 100644
+--- a/third_party/tsl/tsl/profiler/lib/BUILD
++++ b/third_party/tsl/tsl/profiler/lib/BUILD
+@@ -167,12 +167,14 @@ cc_library(
+     hdrs = ["profiler_lock.h"],
+     copts = tf_profiler_copts(),
+     visibility = internal_visibility([
++        "@xla//xla/python:__pkg__",
+         "@xla//xla/tsl/profiler:internal",
+         "@xla//xla/tsl/profiler:xla_internal",
+     ]),
+     deps = [
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings:cord",
+         "@com_google_absl//absl/strings:string_view",
+         "@xla//xla/tsl/platform:errors",
+         "@xla//xla/tsl/platform:macros",
+diff --git a/third_party/tsl/tsl/profiler/lib/profiler_lock.cc b/third_party/tsl/tsl/profiler/lib/profiler_lock.cc
+index 8dc04af..ef4b730 100644
+--- a/third_party/tsl/tsl/profiler/lib/profiler_lock.cc
++++ b/third_party/tsl/tsl/profiler/lib/profiler_lock.cc
+@@ -18,6 +18,7 @@ limitations under the License.
+ 
+ #include "absl/status/status.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/cord.h"
+ #include "xla/tsl/platform/errors.h"
+ #include "xla/tsl/platform/macros.h"
+ #include "xla/tsl/util/env_var.h"
+@@ -56,7 +57,9 @@ static_assert(ATOMIC_INT_LOCK_FREE == 2, "Assumed atomic<int> was lock free");
+   }
+   int already_active = g_session_active.exchange(1, std::memory_order_acq_rel);
+   if (already_active) {
+-    return absl::AlreadyExistsError(kProfilerLockContention);
++    absl::Status status = absl::AlreadyExistsError(kProfilerLockContention);
++    status.SetPayload(kProfilerLockContentionPayloadUrl, absl::Cord("1"));
++    return status;
+   }
+   return ProfilerLock(/*active=*/true);
+ }
+diff --git a/third_party/tsl/tsl/profiler/lib/profiler_lock.h b/third_party/tsl/tsl/profiler/lib/profiler_lock.h
+index 719ed8f..bc39dcf 100644
+--- a/third_party/tsl/tsl/profiler/lib/profiler_lock.h
++++ b/third_party/tsl/tsl/profiler/lib/profiler_lock.h
+@@ -27,6 +27,11 @@ namespace profiler {
+ constexpr absl::string_view kProfilerLockContention =
+     "Another profiling session active.";
+ 
++// Status payload URL attached only when ProfilerLock::Acquire() fails due to
++// active session contention (never when TF_DISABLE_PROFILING disables it).
++constexpr absl::string_view kProfilerLockContentionPayloadUrl =
++    "type.googleapis.com/tsl.profiler.LockContention";
++
+ // Handle for the profiler lock. At most one instance of this class, the
+ // "active" instance, owns the profiler lock.
+ class ProfilerLock {
+diff --git a/third_party/tsl/tsl/profiler/lib/profiler_lock_test.cc b/third_party/tsl/tsl/profiler/lib/profiler_lock_test.cc
+index 132a5f2..cced69d 100644
+--- a/third_party/tsl/tsl/profiler/lib/profiler_lock_test.cc
++++ b/third_party/tsl/tsl/profiler/lib/profiler_lock_test.cc
+@@ -48,6 +48,10 @@ TEST(ProfilerLockTest, ReacquireWithoutReleaseFails) {
+   ASSERT_TRUE(profiler_lock_1.ok());
+   EXPECT_TRUE(profiler_lock_1->Active());
+   EXPECT_FALSE(profiler_lock_2.ok());
++  EXPECT_TRUE(
++      profiler_lock_2.status()
++          .GetPayload(kProfilerLockContentionPayloadUrl)
++          .has_value());
+ }
+ 
+ TEST(ProfilerLockTest, ReacquireAfterReleaseSucceeds) {
+diff --git a/xla/python/BUILD b/xla/python/BUILD
+index 17d5dab..9778616 100644
+--- a/xla/python/BUILD
++++ b/xla/python/BUILD
+@@ -591,10 +591,12 @@ nanobind_pywrap_extension(
+         "//xla/tsl/profiler/rpc/client:capture_profile",
+         "//xla/tsl/profiler/rpc/client:profiler_client_impl",
+         "@com_google_absl//absl/log",
++        "@com_google_absl//absl/status",
+         "@com_google_absl//absl/strings",
+         "@com_google_absl//absl/types:span",
+         "@nanobind",
+         "@tsl//tsl/platform:protobuf",
++        "@tsl//tsl/profiler/lib:profiler_lock",
+         "@tsl//tsl/profiler/lib:profiler_session",
+         "@tsl//tsl/profiler/lib:traceme",
+         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
+diff --git a/xla/python/profiler.cc b/xla/python/profiler.cc
+index c0240d9..96f8af4 100644
+--- a/xla/python/profiler.cc
++++ b/xla/python/profiler.cc
+@@ -16,11 +16,13 @@ limitations under the License.
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "absl/log/log.h"
++#include "absl/status/status.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/types/span.h"
+@@ -31,6 +33,7 @@ limitations under the License.
+ #include "nanobind/stl/unique_ptr.h"   // IWYU pragma: keep
+ #include "nanobind/stl/vector.h"       // IWYU pragma: keep
+ #include "tsl/platform/protobuf.h"
++#include "tsl/profiler/lib/profiler_lock.h"
+ #include "tsl/profiler/lib/profiler_session.h"
+ #include "tsl/profiler/lib/traceme.h"
+ #include "tsl/profiler/protobuf/profiled_instructions.pb.h"
+@@ -122,13 +125,29 @@ tensorflow::ProfileOptions DefaultPythonProfileOptions() {
+ // nanobind requires in-place construction of types, but tsl::ProfilerSession
+ // can only be created by its factory function. No matter, we just box it
+ // ourselves.
++struct ProfilerBusyError : public std::runtime_error {
++  using std::runtime_error::runtime_error;
++};
++
++void CheckProfilerSessionBusy(tsl::ProfilerSession* session) {
++  absl::Status status = session->Status();
++  if (status.GetPayload(tsl::profiler::kProfilerLockContentionPayloadUrl)
++          .has_value()) {
++    throw ProfilerBusyError(std::string(status.message()));
++  }
++}
++
+ struct ProfilerSessionWrapper {
+   explicit ProfilerSessionWrapper(std::unique_ptr<tsl::ProfilerSession> session)
+-      : session(std::move(session)) {}
++      : session(std::move(session)) {
++    CheckProfilerSessionBusy(this->session.get());
++  }
+ 
+   ProfilerSessionWrapper(std::unique_ptr<tsl::ProfilerSession> session,
+                          std::string session_id)
+-      : session(std::move(session)), session_id(std::move(session_id)) {}
++      : session(std::move(session)), session_id(std::move(session_id)) {
++    CheckProfilerSessionBusy(this->session.get());
++  }
+ 
+   std::unique_ptr<tsl::ProfilerSession> session;
+   std::string session_id;
+@@ -152,6 +171,7 @@ static std::string GetFdoProfile(const std::string& xspace, bool as_textproto,
+ }
+ 
+ NB_MODULE(_profiler, m) {
++  nb::exception<ProfilerBusyError>(m, "ProfilerBusyError", PyExc_RuntimeError);
+   nb::class_<tsl::profiler::ProfilerServer> profiler_server_class(
+       m, "ProfilerServer");
+   m.def(
