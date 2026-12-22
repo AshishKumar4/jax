@@ -1853,6 +1853,48 @@ class AssertPrimitiveTests(jtu.JaxTestCase):
       err, _ = checked_f(jnp.full((), 20.0, dtype=jnp.float64))
       self.assertStartsWith(err.get(), "must be < 10")
 
+  def test_composite_checkify_preserves_clean_composite_and_checks_errors(self):
+    def decomp(x):
+      return x * 2.0, x + 1.0
+
+    def f_clean(x):
+      checkify.check(jnp.all(x > -100.0), "prior check")
+      return jax.lax.composite(decomp, name="test.pair", version=1)(x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    checked_clean = jax.jit(checkify.checkify(f_clean, errors=checkify.user_checks))
+    lowered_text = checked_clean.lower(x).as_text()
+    self.assertIn('stablehlo.composite "test.pair"', lowered_text)
+    err, (y0, y1) = checked_clean(x)
+    self.assertIsNone(err.get())
+    self.assertArraysEqual(y0, x * 2.0)
+    self.assertArraysEqual(y1, x + 1.0)
+    _, shape_out = jax.eval_shape(checkify.checkify(f_clean, errors=checkify.user_checks), x)
+    self.assertEqual(shape_out[0].shape, x.shape)
+
+    def decomp_checked(x):
+      checkify.check(jnp.all(x > 0.0), "inside composite")
+      return x * 2.0
+
+    def f_inner_user(x):
+      return jax.lax.composite(decomp_checked, name="test.checked", version=1)(x)
+
+    err, _ = jax.jit(checkify.checkify(f_inner_user, errors=checkify.user_checks))(
+        jnp.array([-1.0, 2.0], dtype=jnp.float32))
+    self.assertIsNotNone(err.get())
+    self.assertStartsWith(err.get(), "inside composite")
+
+    def decomp_div(x):
+      return 1.0 / x
+
+    def f_inner_div(x):
+      return jax.lax.composite(decomp_div, name="test.div", version=1)(x)
+
+    err, _ = jax.jit(checkify.checkify(f_inner_div, errors=checkify.float_checks))(
+        jnp.array([0.0, 1.0], dtype=jnp.float32))
+    self.assertIsNotNone(err.get())
+    self.assertIn("division by zero", err.get())
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

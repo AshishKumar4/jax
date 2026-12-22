@@ -31,6 +31,7 @@ from jax._src import dtypes
 from jax._src import effects
 from jax._src import lax
 from jax._src.lax import eval_jaxpr as eval_jaxpr_lib
+from jax._src.lax import lax as lax_internal
 from jax._src import linear_util as lu
 from jax._src import mesh as mesh_lib
 from jax._src import numpy as jnp
@@ -732,6 +733,25 @@ def eval_jaxpr_error_check(ctx: CheckifyContext, error, enabled_errors,
                            *invals, call_jaxpr, **_):
   return checkify_jaxpr(ctx, call_jaxpr, enabled_errors, error, *invals)
 error_checks[pe.eval_jaxpr_p] = eval_jaxpr_error_check
+
+
+def composite_error_check(ctx: CheckifyContext, error: Error, enabled_errors,
+                          *invals, call_jaxpr: core.Jaxpr, **params):
+  err_vals, err_tree = jtu.tree_flatten(error)
+  in_avals = tuple(map(core.typeof, [*err_vals, *invals]))
+  sub_ctx = CheckifyContext(ctx.current_code)
+  checked_jaxpr, _, error_effects = jaxpr_to_checkify_jaxpr(
+      sub_ctx, call_jaxpr, enabled_errors, err_tree, *in_avals)
+  num_err = len(err_vals)
+  if (sub_ctx.current_code == ctx.current_code
+      and error_effects == set(error._pred.keys())
+      and list(checked_jaxpr.outvars[:num_err]) == list(checked_jaxpr.invars[:num_err])):
+    # Preserve check-free composite calls with their exact signature so
+    # downstream composite rewriters keep matching them intact.
+    return error, lax_internal.composite_p.bind(
+        *invals, call_jaxpr=call_jaxpr, **params)
+  return checkify_jaxpr(ctx, call_jaxpr, enabled_errors, error, *invals)
+error_checks[lax_internal.composite_p] = composite_error_check
 
 def oob_payload(oob_mask, indices, dims_map, operand_shape):
   # Get first OOB index, axis and axis size so it can be added to the error msg.
