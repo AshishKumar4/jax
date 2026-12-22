@@ -157,7 +157,7 @@ index a9a616f8..ba335e6d 100644
 +        "@llvm-project//mlir:AsmParser",
 +        "@llvm-project//mlir:IR",
 +        "@llvm-project//mlir:Support",
-+        "@rime_xla//:rime_xla",
++        "@rime_xla//:rime_xla_headers",
 +    ],
 +)
 +
@@ -166,10 +166,9 @@ index a9a616f8..ba335e6d 100644
      srcs = ["rename_fusions_test.cc"],
 diff --git a/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
 new file mode 100644
-index 00000000..013dac08
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,1237 @@
+@@ -0,0 +1,1280 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -557,6 +556,7 @@ index 00000000..013dac08
 +struct FusableBlockQuantizeInfo {
 +  std::string format;  // "mxfp8" or "nvfp4"
 +  std::optional<double> tensor_scale;
++  HloInstruction* tensor_scale_buf = nullptr;
 +  bool tiled_scales = false;
 +  bool fused_gated_swiglu = false;
 +  bool accurate = false;
@@ -565,12 +565,14 @@ index 00000000..013dac08
 +
 +// Matches `rime.block_quantize` directly consuming an F32 producer (no
 +// intermediate BF16/F16 rounding lost relative to Rime's F32 quantizing
-+// epilogue).
++// epilogue). Supports both static NVFP4 `tensor_scale` attribute and traced
++// `dynamic_tensor_scale = true` scalar/1-elem F32 buffer operand.
 +std::optional<FusableBlockQuantizeInfo> TryMatchFusableBlockQuantize(
-+    const HloInstruction* producer, const HloInstruction* cand,
-+    bool allow_fused_swiglu) {
++    const HloInstruction* producer, HloInstruction* cand,
++    bool allow_fused_swiglu, bool allow_dynamic_tensor_scale) {
 +  if (!IsRimeCompositeCall(cand) || cand->HasSideEffect() ||
-+      cand->operand_count() != 1 || cand->operand(0) != producer ||
++      (cand->operand_count() != 1 && cand->operand_count() != 2) ||
++      cand->operand(0) != producer ||
 +      producer->shape().element_type() != F32 ||
 +      !cand->control_predecessors().empty() ||
 +      !cand->control_successors().empty() ||
@@ -589,6 +591,7 @@ index 00000000..013dac08
 +    return std::nullopt;
 +  }
 +  FusableBlockQuantizeInfo info;
++  bool dynamic_tensor_scale = false;
 +  for (const rime::xla_wire::NamedAttr& a : meta.attrs) {
 +    if (a.key == "format") {
 +      const auto* s = std::get_if<std::string>(&a.value);
@@ -602,6 +605,10 @@ index 00000000..013dac08
 +        return std::nullopt;
 +      }
 +      info.tensor_scale = *d;
++    } else if (a.key == "dynamic_tensor_scale") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b == nullptr) return std::nullopt;
++      dynamic_tensor_scale = *b;
 +    } else if (a.key == "transpose") {
 +      const auto* b = std::get_if<bool>(&a.value);
 +      if (b == nullptr || *b) return std::nullopt;
@@ -634,11 +641,30 @@ index 00000000..013dac08
 +  if (info.format.empty()) {
 +    return std::nullopt;
 +  }
-+  if (info.format == "nvfp4" && !info.tensor_scale.has_value()) {
-+    return std::nullopt;
-+  }
-+  if (info.format == "mxfp8" && info.tensor_scale.has_value()) {
-+    return std::nullopt;
++  if (dynamic_tensor_scale) {
++    if (!allow_dynamic_tensor_scale || info.format != "nvfp4" ||
++        info.tensor_scale.has_value() || cand->operand_count() != 2) {
++      return std::nullopt;
++    }
++    HloInstruction* tscale_op = cand->mutable_operand(1);
++    if (tscale_op == producer || !tscale_op->shape().IsArray() ||
++        tscale_op->shape().element_type() != F32 ||
++        ShapeUtil::ElementsIn(tscale_op->shape()) != 1 ||
++        !SameSharding(producer, tscale_op) ||
++        !rime_bridge::TensorDescFromShape(tscale_op->shape()).ok()) {
++      return std::nullopt;
++    }
++    info.tensor_scale_buf = tscale_op;
++  } else {
++    if (cand->operand_count() != 1) {
++      return std::nullopt;
++    }
++    if (info.format == "nvfp4" && !info.tensor_scale.has_value()) {
++      return std::nullopt;
++    }
++    if (info.format == "mxfp8" && info.tensor_scale.has_value()) {
++      return std::nullopt;
++    }
 +  }
 +  if (info.fused_gated_swiglu && !allow_fused_swiglu) {
 +    return std::nullopt;
@@ -792,6 +818,7 @@ index 00000000..013dac08
 +
 +absl::StatusOr<bool> TryRewriteRimeComposite(
 +    HloComputation* computation, HloCallInstruction* call,
++    const rime::xla_wire::RimeXlaApi& api,
 +    const rime::xla_wire::DeviceTarget& target,
 +    absl::flat_hash_set<const HloInstruction*>& removed) {
 +  if (!IsRimeCompositeCall(call)) {
@@ -861,6 +888,7 @@ index 00000000..013dac08
 +    const bool base_pdl = GetBoolAttr(base_attrs, "uses_pdl", false);
 +    const bool base_tiled = GetBoolAttr(base_attrs, "tiled_scales", false);
 +
++    const bool allow_dyn_tscale = (composite_name == "rime.gemm");
 +    auto append_f32_epilogue_candidates =
 +        [&](const std::vector<HloInstruction*>& f32_chain,
 +            const std::vector<HloInstruction*>& extra_ops,
@@ -870,10 +898,12 @@ index 00000000..013dac08
 +          if (!f32_tail->IsRoot() && f32_tail->user_count() == 1) {
 +            HloInstruction* next = f32_tail->users().front();
 +            if (auto bq = TryMatchFusableBlockQuantize(
-+                    f32_tail, next, /*allow_fused_swiglu=*/false);
++                    f32_tail, next, /*allow_fused_swiglu=*/false,
++                    allow_dyn_tscale);
 +                bq.has_value()) {
 +              std::vector<HloInstruction*> q_chain = f32_chain;
 +              q_chain.push_back(next);
++              std::vector<HloInstruction*> q_ops = extra_ops;
 +              std::vector<rime::xla_wire::NamedAttr> q_attrs = ep_attrs;
 +              UpsertAttr(q_attrs, "output_dtype", bq->format);
 +              if (base_tiled || bq->tiled_scales) {
@@ -881,6 +911,9 @@ index 00000000..013dac08
 +              }
 +              if (bq->tensor_scale.has_value()) {
 +                UpsertAttr(q_attrs, "out_tensor_scale", *bq->tensor_scale);
++              } else if (bq->tensor_scale_buf != nullptr) {
++                q_ops.push_back(bq->tensor_scale_buf);
++                UpsertAttr(q_attrs, "has_out_tensor_scale_buf", true);
 +              }
 +              if (prefix_accurate || bq->accurate) {
 +                UpsertAttr(q_attrs, "accurate", true);
@@ -888,7 +921,7 @@ index 00000000..013dac08
 +              if (prefix_pdl || bq->uses_pdl) {
 +                UpsertAttr(q_attrs, "uses_pdl", true);
 +              }
-+              candidates.push_back({std::move(q_chain), extra_ops,
++              candidates.push_back({std::move(q_chain), std::move(q_ops),
 +                                    std::move(q_attrs), /*inplace_acc=*/false});
 +            }
 +          }
@@ -943,8 +976,10 @@ index 00000000..013dac08
 +                                         relu_sq_chain->back(), base_accurate,
 +                                         base_pdl);
 +        } else if (auto bq = TryMatchFusableBlockQuantize(
-+                       call, user1, /*allow_fused_swiglu=*/true);
++                       call, user1, /*allow_fused_swiglu=*/true,
++                       allow_dyn_tscale);
 +                   bq.has_value()) {
++          std::vector<HloInstruction*> q_ops;
 +          std::vector<rime::xla_wire::NamedAttr> q_attrs = base_attrs;
 +          if (bq->fused_gated_swiglu) {
 +            UpsertAttr(q_attrs, "epilogue", std::string("swiglu_packed"));
@@ -955,6 +990,9 @@ index 00000000..013dac08
 +          }
 +          if (bq->tensor_scale.has_value()) {
 +            UpsertAttr(q_attrs, "out_tensor_scale", *bq->tensor_scale);
++          } else if (bq->tensor_scale_buf != nullptr) {
++            q_ops.push_back(bq->tensor_scale_buf);
++            UpsertAttr(q_attrs, "has_out_tensor_scale_buf", true);
 +          }
 +          if (base_accurate || bq->accurate) {
 +            UpsertAttr(q_attrs, "accurate", true);
@@ -963,7 +1001,7 @@ index 00000000..013dac08
 +            UpsertAttr(q_attrs, "uses_pdl", true);
 +          }
 +          candidates.push_back({/*fused_chain=*/{user1},
-+                                /*extra_operands=*/{},
++                                /*extra_operands=*/std::move(q_ops),
 +                                /*attrs=*/std::move(q_attrs),
 +                                /*inplace_acc=*/false});
 +        } else if (user1->opcode() == HloOpcode::kAdd &&
@@ -1077,15 +1115,12 @@ index 00000000..013dac08
 +  }
 +
 +  // Always keep the unfused composite as final fallback candidate.
-+  // Preserve explicit in-place accumulation (`rime.gemm_bf16_leaf` with 3
-+  // operands or `accumulate=true` composites) so `PlanRegion` emits its
-+  // required output-to-operand aliasing metadata.
-+  const bool base_inplace_acc =
-+      (composite_name == "rime.gemm_bf16_leaf" && call->operand_count() == 3) ||
-+      GetBoolAttr(base_attrs, "accumulate", false);
++  // Preserve explicit in-place accumulation (`accumulate=true`) so `PlanRegion`
++  // emits its required output-to-operand aliasing metadata.
++  const bool base_inplace_acc = GetBoolAttr(base_attrs, "accumulate", false);
 +  candidates.push_back({/*fused_chain=*/{}, /*extra_operands=*/{}, base_attrs,
 +                        /*inplace_acc=*/base_inplace_acc});
-+  if (base_inplace_acc && composite_name != "rime.gemm_bf16_leaf") {
++  if (base_inplace_acc) {
 +    candidates.push_back({/*fused_chain=*/{}, /*extra_operands=*/{}, base_attrs,
 +                          /*inplace_acc=*/false});
 +  }
@@ -1184,7 +1219,8 @@ index 00000000..013dac08
 +
 +    rime::xla_wire::RegionPlanResponse cand_resp;
 +    std::string err;
-+    RimeXlaStatus status = rime::xla_wire::PlanRegion(*maybe_req, cand_resp, err);
++    RimeXlaStatus status =
++        rime::xla_wire::PlanRegion(api, *maybe_req, cand_resp, err);
 +    if (status == RIME_XLA_STATUS_OK) {
 +      fused_chain = std::move(cand.fused_chain);
 +      operands = std::move(cand_operands);
@@ -1372,7 +1408,12 @@ index 00000000..013dac08
 +  if (!has_composite) {
 +    return false;
 +  }
-+  ABSL_RETURN_IF_ERROR(rime_bridge::CheckRimeAbiVersion());
++  const rime_bridge::RimeXlaApiLoadResult loaded =
++      rime_bridge::LoadRimeXlaApi();
++  ABSL_RETURN_IF_ERROR(loaded.status);
++  if (loaded.api == nullptr) {
++    return false;
++  }
 +  ABSL_ASSIGN_OR_RETURN(rime::xla_wire::DeviceTarget target,
 +                        rime_bridge::DeviceTargetFromDescription(
 +                            device_description_, driver_ptx_major_,
@@ -1387,7 +1428,8 @@ index 00000000..013dac08
 +      auto* call = Cast<HloCallInstruction>(instruction);
 +      ABSL_ASSIGN_OR_RETURN(
 +          bool rewrote,
-+          TryRewriteRimeComposite(computation, call, target, removed));
++          TryRewriteRimeComposite(computation, call, *loaded.api, target,
++                                  removed));
 +      changed |= rewrote;
 +    }
 +  }
@@ -1409,7 +1451,6 @@ index 00000000..013dac08
 +}  // namespace xla::gpu
 diff --git a/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h
 new file mode 100644
-index 00000000..c147636a
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h
 @@ -0,0 +1,56 @@

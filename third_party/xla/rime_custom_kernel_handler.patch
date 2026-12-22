@@ -6,7 +6,7 @@ index e7fda5c0..66688a34 100644
  # TODO: publish an official version of rules_ml_toolchain to BCR
  bazel_dep(name = "rules_ml_toolchain")
  
-+bazel_dep(name = "rime_xla", version = "0.1.4")
++bazel_dep(name = "rime_xla", version = "0.1.6")
 +
  # To calculate integrity:
  # wget -O temp_module_archive.tar.gz <archive URL>
@@ -238,10 +238,9 @@ index e8ff8198..21954024 100644
  // Builds a single-thunk `ThunkSequence` that launches `spec` over
 diff --git a/xla/backends/gpu/libraries/rime/BUILD b/xla/backends/gpu/libraries/rime/BUILD
 new file mode 100644
-index 00000000..6c003a84
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/BUILD
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,169 @@
 +# Copyright 2026 The Dew Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -251,7 +250,7 @@ index 00000000..6c003a84
 +#     http://www.apache.org/licenses/LICENSE-2.0
 +
 +load("//xla:xla.default.bzl", "xla_cc_test")
-+load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
++load("//xla/tsl/platform:rules_cc.bzl", "cc_binary", "cc_library")
 +
 +package(
 +    default_visibility = ["//xla:internal"],
@@ -272,11 +271,14 @@ index 00000000..6c003a84
 +        "//xla/stream_executor:device_description",
 +        "//xla/stream_executor/cuda:compilation_provider",
 +        "//xla/stream_executor/cuda:cuda_compute_capability",
++        "@com_google_absl//absl/base",
++        "@com_google_absl//absl/log",
 +        "@com_google_absl//absl/status",
 +        "@com_google_absl//absl/status:status_macros",
 +        "@com_google_absl//absl/status:statusor",
 +        "@com_google_absl//absl/strings",
-+        "@rime_xla//:rime_xla",
++        "@com_google_absl//absl/synchronization",
++        "@rime_xla//:rime_xla_headers",
 +    ],
 +)
 +
@@ -310,7 +312,7 @@ index 00000000..6c003a84
 +        "@com_google_absl//absl/status:status_macros",
 +        "@com_google_absl//absl/status:statusor",
 +        "@com_google_absl//absl/strings",
-+        "@rime_xla//:rime_xla",
++        "@rime_xla//:rime_xla_headers",
 +    ],
 +)
 +
@@ -324,14 +326,32 @@ index 00000000..6c003a84
 +    deps = [
 +        ":rime_thunk_emitter",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registration",
-+        "@rime_xla//:rime_xla",
++        "@rime_xla//:rime_xla_headers",
 +    ],
 +    alwayslink = True,
++)
++
++cc_binary(
++    name = "wrong_abi_rime_xla_stub.so",
++    testonly = True,
++    srcs = ["wrong_abi_rime_xla_stub.cc"],
++    linkshared = True,
++    deps = [
++        "@rime_xla//:rime_xla_headers",
++    ],
 +)
 +
 +xla_cc_test(
 +    name = "rime_thunk_emitter_test",
 +    srcs = ["rime_thunk_emitter_test.cc"],
++    data = [
++        ":wrong_abi_rime_xla_stub.so",
++        "@rime_xla//:rime_xla_cdylib",
++    ],
++    env = {
++        "RIME_XLA_LIB_PATH": "$(rootpath @rime_xla//:rime_xla_cdylib)",
++        "RIME_WRONG_ABI_STUB_PATH": "$(rootpath :wrong_abi_rime_xla_stub.so)",
++    },
 +    tags = [
 +        "cuda-only",
 +        "gpu",
@@ -339,14 +359,19 @@ index 00000000..6c003a84
 +    deps = [
 +        ":rime_thunk_emitter",
 +        ":rime_thunk_emitter_registration",
++        ":rime_xla_bridge",
 +        "//xla:shape_util",
 +        "//xla:xla_proto_cc",
 +        "//xla/backends/gpu/hlo/transforms:explicit_stream_annotation_async_wrapper",
 +        "//xla/backends/gpu/hlo/transforms:rime_composite_rewriter",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_testlib",
++        "//xla/backends/gpu/runtime:command_buffer_conversion_pass",
++        "//xla/backends/gpu/runtime:command_buffer_thunk",
 +        "//xla/backends/gpu/runtime:custom_kernel_thunk",
++        "//xla/backends/gpu/runtime:sequential_thunk",
 +        "//xla/backends/gpu/runtime:thunk",
++        "//xla/backends/gpu/runtime:thunk_pass_pipeline",
 +        "//xla/backends/gpu/runtime:thunk_payloads",
 +        "//xla/backends/gpu/target_config",
 +        "//xla/codegen/emitters:kernel_arguments",
@@ -382,15 +407,14 @@ index 00000000..6c003a84
 +        "@com_google_absl//absl/strings:string_view",
 +        "@com_google_absl//absl/types:span",
 +        "@com_google_googletest//:gtest_main",
-+        "@rime_xla//:rime_xla",
++        "@rime_xla//:rime_xla_headers",
 +    ],
 +)
 diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
 new file mode 100644
-index 00000000..35656007
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,482 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -563,7 +587,14 @@ index 00000000..35656007
 +    const se::cuda::CompilationProvider& compilation_provider) {
 +  ABSL_ASSIGN_OR_RETURN(const se::CudaComputeCapability cc,
 +                        GetCudaComputeCapability(ctx));
-+  ABSL_RETURN_IF_ERROR(rime_bridge::CheckRimeAbiVersion());
++  const rime_bridge::RimeXlaApiLoadResult loaded =
++      rime_bridge::LoadRimeXlaApi();
++  ABSL_RETURN_IF_ERROR(loaded.status);
++  if (loaded.api == nullptr) {
++    return absl::FailedPreconditionError(
++        "Cannot compile already-planned __rime$kernel custom call: "
++        "librime_xla.so is not loaded");
++  }
 +
 +  ABSL_ASSIGN_OR_RETURN(xla::ffi::Attributes attrs, ctx.GetFfiAttributes());
 +  ABSL_ASSIGN_OR_RETURN(absl::string_view plan_b64,
@@ -642,7 +673,7 @@ index 00000000..35656007
 +    result_slices.push_back(slice);
 +  }
 +
-+  // Always emit verified PTX from librime_xla.a under the active provider's
++  // Always emit verified PTX from librime_xla.so under the active provider's
 +  // PTX ISA ceiling, then compile to CUBIN through XLA's selected CUDA
 +  // CompilationProvider (already keyed in JAX's compilation cache).
 +  req.ptxas_path = std::nullopt;
@@ -650,7 +681,8 @@ index 00000000..35656007
 +
 +  rime::xla_wire::CompileKernelResponse compiled;
 +  std::string err;
-+  RimeXlaStatus status = rime::xla_wire::CompileKernel(req, compiled, err);
++  RimeXlaStatus status =
++      rime::xla_wire::CompileKernel(*loaded.api, req, compiled, err);
 +  if (status != RIME_XLA_STATUS_OK) {
 +    return rime_bridge::RimeStatusToAbslStatus(
 +        status, "rime_xla_compile_kernel", err);
@@ -867,7 +899,6 @@ index 00000000..35656007
 +}  // namespace xla::gpu
 diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter.h b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.h
 new file mode 100644
-index 00000000..ae523c46
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.h
 @@ -0,0 +1,38 @@
@@ -892,7 +923,7 @@ index 00000000..ae523c46
 +namespace xla::gpu {
 +
 +// Compile-time native custom-call handler for `"__rime$kernel"` emitted by
-+// `RimeCompositeRewriter`. Compiles the planned kernel via `librime_xla.a`
++// `RimeCompositeRewriter`. Compiles the planned kernel via `librime_xla.so`
 +// using finalized HLO subshapes and XLA's selected CUDA CompilationProvider,
 +// emitting a native `CustomKernelThunk`.
 +absl::StatusOr<ThunkSequence> EmitRimeNativeCustomCall(
@@ -911,7 +942,6 @@ index 00000000..ae523c46
 +#endif  // XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_THUNK_EMITTER_H_
 diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter_registration.cc b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_registration.cc
 new file mode 100644
-index 00000000..82d11cac
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_registration.cc
 @@ -0,0 +1,21 @@
@@ -938,10 +968,9 @@ index 00000000..82d11cac
 +}  // namespace xla::gpu
 diff --git a/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
 new file mode 100644
-index 00000000..12fd12e4
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,2673 @@
+@@ -0,0 +1,2858 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -952,6 +981,7 @@ index 00000000..12fd12e4
 + */
 +
 +#include <cstdint>
++#include <cstdlib>
 +#include <memory>
 +#include <string>
 +#include <vector>
@@ -972,8 +1002,12 @@ index 00000000..12fd12e4
 +#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 +#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_testlib.h"
 +#include "xla/backends/gpu/libraries/rime/rime_thunk_emitter.h"
++#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
++#include "xla/backends/gpu/runtime/command_buffer_conversion_pass.h"
++#include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 +#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 +#include "xla/backends/gpu/runtime/thunk.h"
++#include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
 +#include "xla/backends/gpu/runtime/thunk_payloads.h"
 +#include "xla/backends/gpu/target_config/target_config.h"
 +#include "xla/codegen/emitters/kernel_arguments.h"
@@ -1132,15 +1166,15 @@ index 00000000..12fd12e4
 +      %c0 = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +      %c1 = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +      ROOT %out = (bf16[32,32]{1,0}, bf16[32,32]{1,0}) tuple(%c0, %c1)
@@ -1212,8 +1246,8 @@ index 00000000..12fd12e4
 +      ROOT %gemm = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1589,8 +1623,8 @@ index 00000000..12fd12e4
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        sharding={replicated},
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1626,8 +1660,8 @@ index 00000000..12fd12e4
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        sharding={maximal device=0},
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1664,8 +1698,8 @@ index 00000000..12fd12e4
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        sharding={manual},
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1741,8 +1775,8 @@ index 00000000..12fd12e4
 +      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1798,8 +1832,8 @@ index 00000000..12fd12e4
 +      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1832,8 +1866,8 @@ index 00000000..12fd12e4
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        control-predecessors={%pre},
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +      %post = bf16[64,32]{1,0} custom-call(%p1), custom_call_target="post_op",
@@ -1877,8 +1911,8 @@ index 00000000..12fd12e4
 +      %gemm = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +      ROOT %sum = bf16[32,32]{1,0:S(5)} add(%gemm, %p2)
@@ -1915,8 +1949,8 @@ index 00000000..12fd12e4
 +      %gemm = bf16[32,32]{1,0:S(5)} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +      ROOT %sum = bf16[32,32]{1,0} add(%gemm, %p2)
@@ -1955,8 +1989,8 @@ index 00000000..12fd12e4
 +      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -1993,7 +2027,7 @@ index 00000000..12fd12e4
 +          frontend_attributes={
 +            composite.attributes=")",
 +                                   attrs, R"(",
-+            composite.name="rime.gemm_bf16_leaf",
++            composite.name="rime.gemm",
 +            composite.version="1"
 +          }
 +      }
@@ -2099,8 +2133,8 @@ index 00000000..12fd12e4
 +      ROOT %gemm = bf16[32,32]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -2144,8 +2178,8 @@ index 00000000..12fd12e4
 +      ROOT %gemm = bf16[32,32]{1,0} call(%p0, %p1, %p2),
 +        to_apply=%rime.gemm_bf16_leaf.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{transpose_a = false, transpose_b = false}",
-+          composite.name="rime.gemm_bf16_leaf",
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\", accumulate = true}",
++          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
 +    }
@@ -3611,16 +3645,195 @@ index 00000000..12fd12e4
 +    EXPECT_EQ(CountRimeCustomCalls(*mod), 3);
 +  }
 +}
++
++TEST_F(RimeXlaPipelineTest,
++       DlopenMissingLibraryDeclinesRewriterAndFailsPlannedEmit) {
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_dlopen_missing
++
++    %rime.gemm.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  RimeCompositeRewriter rewriter(desc);
++
++  // 1. Absent librime_xla.so -> rewriter declines cleanly so CallInliner runs.
++  {
++    rime_bridge::ScopedRimeXlaApiOverrideForTest absent(
++        {nullptr, absl::OkStatus()});
++    TF_ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kHlo));
++    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(false));
++    EXPECT_EQ(CountRimeCustomCalls(*mod), 0);
++  }
++
++  // 2. Plan with the real library, then drop the library before thunk emission:
++  // an already-planned __rime$kernel MUST fail hard (no fallback decomposition).
++  TF_ASSERT_OK_AND_ASSIGN(auto planned_mod, ParseAndReturnVerifiedModule(kHlo));
++  EXPECT_THAT(rewriter.Run(planned_mod.get()), IsOkAndHolds(true));
++  EXPECT_EQ(CountRimeCustomCalls(*planned_mod), 1);
++
++  NativeCustomCallHandlerTester::Options opt;
++  opt.gpu_model = GpuModel::H100_SXM;
++  TF_ASSERT_OK_AND_ASSIGN(
++      auto tester,
++      NativeCustomCallHandlerTester::Create(planned_mod->ToString(), opt));
++  {
++    rime_bridge::ScopedRimeXlaApiOverrideForTest absent(
++        {nullptr, absl::OkStatus()});
++    FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/88);
++    EXPECT_THAT(EmitRimeNativeCustomCallWithProvider(
++                    tester->instruction(), tester->context(), provider),
++                StatusIs(absl::StatusCode::kFailedPrecondition,
++                         HasSubstr("librime_xla.so is not loaded")));
++  }
++}
++
++TEST_F(RimeXlaPipelineTest, DlopenWrongAbiStubRejectedWithHardError) {
++  const char* stub_path = std::getenv("RIME_WRONG_ABI_STUB_PATH");
++  ASSERT_NE(stub_path, nullptr);
++  ASSERT_NE(stub_path[0], '\0');
++
++  rime_bridge::RimeXlaApiLoadResult bad =
++      rime_bridge::LoadRimeXlaApiFromPathForTest(stub_path);
++  EXPECT_EQ(bad.api, nullptr);
++  EXPECT_THAT(bad.status, StatusIs(absl::StatusCode::kFailedPrecondition,
++                                   HasSubstr("ABI version mismatch")));
++
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_wrong_abi
++
++    %rime.gemm.decomp {
++      %a = bf16[32,64]{1,0} parameter(0)
++      %b = bf16[64,32]{1,0} parameter(1)
++      %dot = f32[32,32]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[32,32]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[32,64]{1,0} parameter(0)
++      %p1 = bf16[64,32]{1,0} parameter(1)
++      ROOT %c = bf16[32,32]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  rime_bridge::ScopedRimeXlaApiOverrideForTest scoped_err(bad);
++  TF_ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(mod.get()),
++              StatusIs(absl::StatusCode::kFailedPrecondition,
++                       HasSubstr("ABI version mismatch")));
++}
++
++TEST_F(RimeXlaPipelineTest, F8E8M0FNUScalesMapToWireU8) {
++  EXPECT_THAT(rime_bridge::RimeDtypeFromPrimitiveType(F8E8M0FNU),
++              IsOkAndHolds(rime::xla_wire::Dtype::kU8));
++}
++
++TEST_F(RimeXlaPipelineTest,
++       ZeroedOutputSplitKConvertsToCommandBufferWithoutGraphBreak) {
++  constexpr absl::string_view kSplitKHlo = R"(
++    HloModule rime_splitk_cmdbuf
++
++    %rime.gemm.decomp {
++      %a = bf16[128,4096]{1,0} parameter(0)
++      %b = bf16[128,4096]{1,0} parameter(1)
++      ROOT %dot = f32[128,128]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++    }
++
++    ENTRY %main {
++      %p0 = bf16[128,4096]{1,0} parameter(0)
++      %p1 = bf16[128,4096]{1,0} parameter(1)
++      ROOT %c = f32[128,128]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"f32\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, B300Description());
++  TF_ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kSplitKHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++  EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++
++  NativeCustomCallHandlerTester::Options opt;
++  opt.gpu_model = GpuModel::B300;
++  TF_ASSERT_OK_AND_ASSIGN(
++      auto tester, NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++  FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/90);
++  TF_ASSERT_OK_AND_ASSIGN(
++      ThunkSequence thunks,
++      EmitRimeNativeCustomCallWithProvider(tester->instruction(),
++                                           tester->context(), provider));
++  ASSERT_EQ(thunks.size(), 1);
++  ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++  const auto* ck = static_cast<const CustomKernelThunk*>(thunks[0].get());
++  TF_ASSERT_OK_AND_ASSIGN(ThunkProto ck_proto, ck->ToProto());
++  EXPECT_FALSE(
++      ck_proto.custom_kernel_thunk().zeroed_output_buffer_indices().empty());
++
++  class NoOpAllocator final : public ThunkPassBufferAllocator {
++   public:
++    absl::StatusOr<BufferAllocation*> NewEmptyAllocation(int64_t) override {
++      return absl::InternalError("unexpected allocation");
++    }
++  };
++  DebugOptions debug_options;
++  debug_options.set_xla_gpu_graph_min_graph_size(1);
++  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
++  NoOpAllocator allocator;
++  CommandBufferConversionPass pass("test", /*devices_in_process=*/1,
++                                   /*slice_size=*/0);
++  EXPECT_THAT(
++      pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr, desc, allocator),
++      IsOkAndHolds(true));
++  ASSERT_EQ(thunks.size(), 1);
++  EXPECT_EQ(thunks[0]->kind(), Thunk::kCommandBuffer);
++  const auto& inner_thunks =
++      static_cast<const CommandBufferThunk*>(thunks[0].get())
++          ->thunks()
++          ->thunks();
++  ASSERT_EQ(inner_thunks.size(), 1);
++  EXPECT_EQ(inner_thunks[0]->kind(), Thunk::kCustomKernel);
++}
 +#endif
 +
 +}  // namespace
 +}  // namespace xla::gpu
 diff --git a/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
 new file mode 100644
-index 00000000..6ff69321
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,343 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -3634,15 +3847,25 @@ index 00000000..6ff69321
 +
 +#include <cmath>
 +#include <cstdint>
++#include <cstdlib>
 +#include <limits>
++#include <optional>
++#include <string>
 +#include <utility>
 +#include <vector>
 +
++#if defined(__unix__) || defined(__APPLE__)
++#include <dlfcn.h>
++#endif
++
++#include "absl/base/call_once.h"
++#include "absl/log/log.h"
 +#include "absl/status/status.h"
 +#include "absl/status/status_macros.h"
 +#include "absl/status/statusor.h"
 +#include "absl/strings/str_cat.h"
 +#include "absl/strings/string_view.h"
++#include "absl/synchronization/mutex.h"
 +#include "xla/layout.h"
 +#include "xla/shape.h"
 +#include "xla/stream_executor/cuda/compilation_provider.h"
@@ -3654,14 +3877,125 @@ index 00000000..6ff69321
 +
 +namespace se = ::stream_executor;
 +
-+absl::Status CheckRimeAbiVersion() {
-+  const uint32_t linked = rime_xla_abi_version();
-+  if (linked != RIME_XLA_ABI_VERSION) {
-+    return absl::FailedPreconditionError(absl::StrCat(
-+        "librime_xla.a ABI version mismatch: linked ", linked, ", expected ",
-+        RIME_XLA_ABI_VERSION));
++namespace {
++
++absl::Mutex& OverrideMutex() {
++  static auto* mu = new absl::Mutex();
++  return *mu;
++}
++
++std::optional<RimeXlaApiLoadResult>& TestOverrideSlot() {
++  static auto* slot = new std::optional<RimeXlaApiLoadResult>();
++  return *slot;
++}
++
++#if defined(__unix__) || defined(__APPLE__)
++RimeXlaApiLoadResult ResolveSymbolsFromHandle(void* handle,
++                                              absl::string_view origin) {
++  auto* api = new rime::xla_wire::RimeXlaApi();
++  api->abi_version = reinterpret_cast<uint32_t (*)(void)>(
++      dlsym(handle, "rime_xla_abi_version"));
++  api->plan_region = reinterpret_cast<int32_t (*)(
++      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
++      dlsym(handle, "rime_xla_plan_region"));
++  api->compile_kernel = reinterpret_cast<int32_t (*)(
++      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
++      dlsym(handle, "rime_xla_compile_kernel"));
++  api->free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(
++      dlsym(handle, "rime_xla_free_buf"));
++  if (!api->valid()) {
++    delete api;
++    return {nullptr,
++            absl::FailedPreconditionError(absl::StrCat(
++                "librime_xla.so (", origin,
++                ") is missing one or more required C ABI symbols"))};
 +  }
-+  return absl::OkStatus();
++  const uint32_t loaded_abi = api->abi_version();
++  if (loaded_abi != RIME_XLA_ABI_VERSION) {
++    delete api;
++    return {nullptr,
++            absl::FailedPreconditionError(absl::StrCat(
++                "librime_xla.so (", origin, ") ABI version mismatch: loaded ",
++                loaded_abi, ", expected ", RIME_XLA_ABI_VERSION))};
++  }
++  return {api, absl::OkStatus()};
++}
++
++RimeXlaApiLoadResult LoadRimeXlaApiOnce() {
++  const char* env_path = std::getenv("RIME_XLA_LIB_PATH");
++  if (env_path != nullptr && env_path[0] != '\0') {
++    void* handle = dlopen(env_path, RTLD_NOW | RTLD_LOCAL);
++    if (handle == nullptr) {
++      const char* err = dlerror();
++      return {nullptr,
++              absl::FailedPreconditionError(absl::StrCat(
++                  "Failed to dlopen RIME_XLA_LIB_PATH='", env_path,
++                  "': ", err != nullptr ? err : "unknown dlopen error"))};
++    }
++    return ResolveSymbolsFromHandle(handle, env_path);
++  }
++
++  // Bind strictly to the exact librime_xla.so already loaded and SHA-256 hashed
++  // by jax_plugins/cuda/__init__.py (never pick up a stray copy on LD_LIBRARY_PATH).
++  void* handle = dlopen("librime_xla.so", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
++  if (handle == nullptr) {
++    LOG(WARNING)
++        << "Rime native library librime_xla.so is not loaded; falling back to "
++           "portable XLA decompositions for rime.* composites.";
++    return {nullptr, absl::OkStatus()};
++  }
++  return ResolveSymbolsFromHandle(handle, "RTLD_NOLOAD:librime_xla.so");
++}
++#else
++RimeXlaApiLoadResult LoadRimeXlaApiOnce() {
++  return {nullptr, absl::OkStatus()};
++}
++#endif
++
++}  // namespace
++
++RimeXlaApiLoadResult LoadRimeXlaApi() {
++  {
++    absl::MutexLock lock(OverrideMutex());
++    if (TestOverrideSlot().has_value()) {
++      return *TestOverrideSlot();
++    }
++  }
++  static absl::once_flag load_once;
++  static RimeXlaApiLoadResult* cached = nullptr;
++  absl::call_once(load_once, [] {
++    cached = new RimeXlaApiLoadResult(LoadRimeXlaApiOnce());
++  });
++  return *cached;
++}
++
++RimeXlaApiLoadResult LoadRimeXlaApiFromPathForTest(absl::string_view path) {
++#if defined(__unix__) || defined(__APPLE__)
++  std::string path_str(path);
++  void* handle = dlopen(path_str.c_str(), RTLD_NOW | RTLD_LOCAL);
++  if (handle == nullptr) {
++    const char* err = dlerror();
++    return {nullptr,
++            absl::FailedPreconditionError(absl::StrCat(
++                "Failed to dlopen test library '", path,
++                "': ", err != nullptr ? err : "unknown dlopen error"))};
++  }
++  return ResolveSymbolsFromHandle(handle, path);
++#else
++  return {nullptr, absl::UnimplementedError("dlopen unsupported on platform")};
++#endif
++}
++
++ScopedRimeXlaApiOverrideForTest::ScopedRimeXlaApiOverrideForTest(
++    RimeXlaApiLoadResult override_result) {
++  absl::MutexLock lock(OverrideMutex());
++  prev_ = TestOverrideSlot();
++  TestOverrideSlot() = std::move(override_result);
++}
++
++ScopedRimeXlaApiOverrideForTest::~ScopedRimeXlaApiOverrideForTest() {
++  absl::MutexLock lock(OverrideMutex());
++  TestOverrideSlot() = std::move(prev_);
 +}
 +
 +absl::StatusOr<std::pair<uint16_t, uint16_t>> QueryPtxIsaCeiling(
@@ -3755,6 +4089,7 @@ index 00000000..6ff69321
 +      return rime::xla_wire::Dtype::kPred;
 +#if RIME_XLA_ABI_VERSION >= 2
 +    case U8:
++    case F8E8M0FNU:
 +      return rime::xla_wire::Dtype::kU8;
 +#endif
 +    default:
@@ -3844,10 +4179,9 @@ index 00000000..6ff69321
 +}  // namespace xla::gpu::rime_bridge
 diff --git a/xla/backends/gpu/libraries/rime/rime_xla_bridge.h b/xla/backends/gpu/libraries/rime/rime_xla_bridge.h
 new file mode 100644
-index 00000000..3c806046
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,94 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -3861,6 +4195,7 @@ index 00000000..3c806046
 +#define XLA_BACKENDS_GPU_LIBRARIES_RIME_RIME_XLA_BRIDGE_H_
 +
 +#include <cstdint>
++#include <optional>
 +#include <string>
 +#include <utility>
 +#include <vector>
@@ -3876,8 +4211,37 @@ index 00000000..3c806046
 +
 +namespace xla::gpu::rime_bridge {
 +
-+// Verifies that the linked librime_xla.a matches RIME_XLA_ABI_VERSION from rime_xla.h.
-+absl::Status CheckRimeAbiVersion();
++// Result of dynamically loading `librime_xla.so`.
++// - Loaded & ABI-verified: `api != nullptr && status.ok()`.
++// - Absent (not loaded and `RIME_XLA_LIB_PATH` unset): `api == nullptr && status.ok()`.
++// - Broken or ABI mismatch: `api == nullptr && !status.ok()`.
++struct RimeXlaApiLoadResult {
++  const rime::xla_wire::RimeXlaApi* api = nullptr;
++  absl::Status status;
++};
++
++// Dynamically resolves `librime_xla.so` once per process (via `RIME_XLA_LIB_PATH`
++// if set, else `dlopen("librime_xla.so", RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD)`)
++// and validates `rime_xla_abi_version() == RIME_XLA_ABI_VERSION`. Never calls
++// `dlclose`.
++RimeXlaApiLoadResult LoadRimeXlaApi();
++
++// Direct path loader for unit tests verifying wrong-ABI / broken shared objects.
++RimeXlaApiLoadResult LoadRimeXlaApiFromPathForTest(absl::string_view path);
++
++// RAII override replacing the cached `LoadRimeXlaApi()` verdict during a test.
++class ScopedRimeXlaApiOverrideForTest {
++ public:
++  explicit ScopedRimeXlaApiOverrideForTest(RimeXlaApiLoadResult override_result);
++  ~ScopedRimeXlaApiOverrideForTest();
++
++  ScopedRimeXlaApiOverrideForTest(const ScopedRimeXlaApiOverrideForTest&) = delete;
++  ScopedRimeXlaApiOverrideForTest& operator=(
++      const ScopedRimeXlaApiOverrideForTest&) = delete;
++
++ private:
++  std::optional<RimeXlaApiLoadResult> prev_;
++};
 +
 +// Queries the latest PTX ISA `(major, minor)` supported by XLA's selected CUDA
 +// CompilationProvider so planning never accepts kernels above the active
@@ -4056,3 +4420,46 @@ diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_
            BufferAssigner::Options{/*allocate_buffers_for_constants=*/true}));
  
    ABSL_ASSIGN_OR_RETURN(
+diff --git a/xla/backends/gpu/libraries/rime/wrong_abi_rime_xla_stub.cc b/xla/backends/gpu/libraries/rime/wrong_abi_rime_xla_stub.cc
+new file mode 100644
+--- /dev/null
++++ b/xla/backends/gpu/libraries/rime/wrong_abi_rime_xla_stub.cc
+@@ -0,0 +1,38 @@
++/* Copyright 2026 The Dew Authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ */
++
++// Test-only shared object exporting an intentionally mismatched ABI version
++// so `rime_thunk_emitter_test` verifies hard-error rejection on ABI skew.
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "rime_xla.h"
++
++extern "C" {
++
++uint32_t rime_xla_abi_version(void) { return RIME_XLA_ABI_VERSION + 99u; }
++
++int32_t rime_xla_plan_region(const uint8_t*, size_t, RimeXlaBuf* out_plan,
++                             RimeXlaBuf* out_err) {
++  if (out_plan != nullptr) *out_plan = RimeXlaBuf{nullptr, 0, 0};
++  if (out_err != nullptr) *out_err = RimeXlaBuf{nullptr, 0, 0};
++  return RIME_XLA_STATUS_DECLINED;
++}
++
++int32_t rime_xla_compile_kernel(const uint8_t*, size_t, RimeXlaBuf* out_kernel,
++                                RimeXlaBuf* out_err) {
++  if (out_kernel != nullptr) *out_kernel = RimeXlaBuf{nullptr, 0, 0};
++  if (out_err != nullptr) *out_err = RimeXlaBuf{nullptr, 0, 0};
++  return RIME_XLA_STATUS_COMPILE_FAILED;
++}
++
++void rime_xla_free_buf(RimeXlaBuf) {}
++
++}  // extern "C"

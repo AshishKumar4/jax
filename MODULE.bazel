@@ -45,7 +45,7 @@ archive_override(
     patches = ["//third_party:rules_ml_toolchain/dependency_file.patch"],
 )
 
-bazel_dep(name = "rime_xla", version = "0.1.4")
+bazel_dep(name = "rime_xla", version = "0.1.6")
 local_path_override(
     module_name = "rime_xla",
     path = "third_party/rime_xla",
@@ -336,10 +336,12 @@ archive_override(
         "//third_party:xla/cpu_host_callback_caller_runner.patch",
         # Preserve `rime.*` composites across pre-SPMD CallInliner, Shardy/ShardingPropagation,
         # and SpmdPartitioner, then plan and lower CUDA-local composites post-SPMD into
-        # layout-constrained `__rime$kernel` custom calls via librime_xla.a.
+        # layout-constrained `__rime$kernel` custom calls via dynamically loaded librime_xla.so.
+        # Delete when Rime's GPU compiler replaces the XLA GPU backend.
         "//third_party:xla/rime_hlo_pass.patch",
         # Register the CUDA-only `__rime$kernel` native custom-call handler compiling planned Rime
         # kernels through XLA's CUDA CompilationProvider into native CustomKernelThunks.
+        # Delete when Rime's GPU compiler replaces the XLA GPU backend.
         "//third_party:xla/rime_custom_kernel_handler.patch",
         # Flatten tuple operands and results of `stablehlo.composite` calls during HLO-to-MHLO import
         # (upstream b/354721812), propagate manual axes into composite decompositions in Shardy
