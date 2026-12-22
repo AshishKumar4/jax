@@ -1,0 +1,314 @@
+diff --git a/xla/service/rendezvous.cc b/xla/service/rendezvous.cc
+index 65f8ac1..f398578 100644
+--- a/xla/service/rendezvous.cc
++++ b/xla/service/rendezvous.cc
+@@ -15,12 +15,24 @@ limitations under the License.
+ 
+ #include "xla/service/rendezvous.h"
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cerrno>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <cstring>
+ #include <limits>
+ #include <string>
+ 
++#if defined(__unix__) || defined(__APPLE__)
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ #include "absl/log/check.h"
+ #include "absl/log/log.h"
+ #include "absl/strings/str_format.h"
+@@ -35,6 +47,140 @@ limitations under the License.
+ namespace xla {
+ namespace internal {
+ 
++static void NotifyRendezvousStallFd(int32_t id, absl::string_view name,
++                                    int64_t wait_seconds, int32_t num_threads,
++                                    bool all_arrived) {
++#if defined(__unix__) || defined(__APPLE__)
++  const char* raw_fd = std::getenv("XLA_RENDEZVOUS_STALL_FD");
++  if (raw_fd == nullptr || raw_fd[0] == '\0') {
++    return;
++  }
++  char* end = nullptr;
++  long parsed_fd = std::strtol(raw_fd, &end, 10);
++  if (end == raw_fd || *end != '\0' || parsed_fd < 3 ||
++      parsed_fd > std::numeric_limits<int>::max()) {
++    LOG(WARNING) << "Ignoring invalid XLA_RENDEZVOUS_STALL_FD value: "
++                 << raw_fd;
++    return;
++  }
++  // Cap escaped name length so the JSON line always fits inside PIPE_BUF
++  // (4096 bytes on POSIX) for atomic non-interleaved FIFO writes.
++  constexpr size_t kMaxEscapedNameBytes = 1024;
++  std::string escaped;
++  escaped.reserve(std::min(name.size(), kMaxEscapedNameBytes));
++  for (unsigned char ch : name) {
++    if (escaped.size() + 6 > kMaxEscapedNameBytes) {
++      break;
++    }
++    if (ch == '"' || ch == '\\') {
++      escaped.push_back('\\');
++      escaped.push_back(static_cast<char>(ch));
++    } else if (ch < 0x20) {
++      absl::StrAppendFormat(&escaped, "\\u%04x", ch);
++    } else {
++      escaped.push_back(static_cast<char>(ch));
++    }
++  }
++  std::string line = absl::StrFormat(
++      "{\"id\":%d,\"name\":\"%s\",\"wait_seconds\":%d,"
++      "\"num_threads\":%d,\"all_arrived\":%s}\n",
++      id, escaped, wait_seconds, num_threads, all_arrived ? "true" : "false");
++  const int fd = static_cast<int>(parsed_fd);
++
++#if defined(MSG_NOSIGNAL)
++  // Fast path for UNIX domain sockets: non-blocking and SIGPIPE-free without
++  // mutating fd flags or signal masks.
++  ssize_t sent = ::send(fd, line.data(), line.size(),
++                        MSG_DONTWAIT | MSG_NOSIGNAL);
++  if (sent >= 0) {
++    if (static_cast<size_t>(sent) < line.size()) {
++      LOG(WARNING) << "Rendezvous stall notification truncated on fd " << fd
++                   << " (" << sent << "/" << line.size() << " bytes)";
++    }
++    return;
++  }
++  if (errno != ENOTSOCK) {
++    const int err = errno;
++    if (err == EAGAIN || err == EWOULDBLOCK) {
++      LOG(WARNING) << "Rendezvous stall notification dropped on fd " << fd
++                   << ": socket buffer full";
++    } else {
++      LOG(WARNING) << "Rendezvous stall notification failed on fd " << fd
++                   << ": " << std::strerror(err);
++    }
++    return;
++  }
++#endif
++
++  // Non-socket path (pipe/FIFO/file): require O_NONBLOCK on FIFOs and sockets
++  // so a stalled reader can never suspend XLA's termination timeout.
++  const int flags = ::fcntl(fd, F_GETFL);
++  if (flags < 0) {
++    LOG(WARNING) << "Rendezvous stall notification failed fcntl(F_GETFL) on fd "
++                 << fd << ": " << std::strerror(errno);
++    return;
++  }
++  struct stat st;
++  if (::fstat(fd, &st) != 0) {
++    LOG(WARNING) << "Rendezvous stall notification failed fstat on fd " << fd
++                 << ": " << std::strerror(errno);
++    return;
++  }
++  if ((S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) &&
++      (flags & O_NONBLOCK) == 0) {
++    LOG(WARNING) << "Rendezvous stall notification skipped on fd " << fd
++                 << ": pipe/socket must be opened with O_NONBLOCK";
++    return;
++  }
++
++  // Block SIGPIPE strictly on the calling thread during write() so a closed
++  // reader returns EPIPE instead of killing the process before terminate_timeout.
++  sigset_t pipe_set;
++  sigset_t old_set;
++  sigemptyset(&pipe_set);
++  sigaddset(&pipe_set, SIGPIPE);
++  const bool masked = (::pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) == 0);
++  const bool already_blocked = masked && (sigismember(&old_set, SIGPIPE) == 1);
++
++  const ssize_t written = ::write(fd, line.data(), line.size());
++  const int saved_errno = errno;
++
++  if (masked) {
++#if defined(__linux__)
++    if (written < 0 && saved_errno == EPIPE && !already_blocked) {
++      struct timespec zero = {0, 0};
++      while (::sigtimedwait(&pipe_set, nullptr, &zero) == -1 &&
++             errno == EINTR) {
++      }
++    }
++#endif
++    ::pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
++  }
++
++  if (written < 0) {
++    if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
++      LOG(WARNING) << "Rendezvous stall notification dropped on fd " << fd
++                   << ": pipe buffer full";
++    } else if (saved_errno == EPIPE) {
++      LOG(WARNING) << "Rendezvous stall notification dropped on fd " << fd
++                   << ": reader closed";
++    } else {
++      LOG(WARNING) << "Rendezvous stall notification failed on fd " << fd
++                   << ": " << std::strerror(saved_errno);
++    }
++  } else if (static_cast<size_t>(written) < line.size()) {
++    LOG(WARNING) << "Rendezvous stall notification truncated on fd " << fd
++                 << " (" << written << "/" << line.size() << " bytes)";
++  }
++#else
++  (void)id;
++  (void)name;
++  (void)wait_seconds;
++  (void)num_threads;
++  (void)all_arrived;
++#endif
++}
++
+ // Logs the stack traces of all threads to help debugging deadlocks.
+ static void DumpAllThreadStacksToLog() {
+   std::string stack_traces = tsl::GetAllThreadStacks();
+@@ -104,6 +250,9 @@ void AwaitAndLogIfStuck(RendezvousStateSynchronization& state, int32_t id,
+   // with participants not arriving to the rendezvous point.
+   bool is_all_participants_arrived = state.ack.load() == state.num_threads;
+ 
++  NotifyRendezvousStallFd(id, name, absl::ToInt64Seconds(warn_stuck_timeout),
++                          state.num_threads, is_all_participants_arrived);
++
+   if (is_all_participants_arrived) {
+     LOG(ERROR) << absl::StreamFormat(
+         "[id=%d] This thread has been waiting for `%s` for %d "
+diff --git a/xla/service/rendezvous_test.cc b/xla/service/rendezvous_test.cc
+index 4568e3b..8cbc9e8 100644
+--- a/xla/service/rendezvous_test.cc
++++ b/xla/service/rendezvous_test.cc
+@@ -17,11 +17,20 @@ limitations under the License.
+ 
+ #include <gmock/gmock.h>
+ 
++#include <atomic>
++#include <cerrno>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
++#if defined(__unix__) || defined(__APPLE__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ #include "absl/log/check.h"
+ #include "absl/status/status.h"
+ #include "absl/status/statusor.h"
+@@ -319,6 +328,108 @@ static void BM_RendezvousWithValues(benchmark::State& state) {
+   }
+ }
+ 
++#if defined(__unix__) || defined(__APPLE__)
++static void TriggerStuckRendezvous(absl::string_view name, int32_t key) {
++  auto thread_pool = CreateThreadPool(2);
++  absl::Notification first_started;
++  absl::BlockingCounter done(2);
++  thread_pool.Schedule([&] {
++    first_started.Notify();
++    CHECK_OK(Rendezvous(name, key, /*num_threads=*/2, absl::Milliseconds(50),
++                        absl::Seconds(10)));
++    done.DecrementCount();
++  });
++  thread_pool.Schedule([&] {
++    first_started.WaitForNotification();
++    absl::SleepFor(absl::Milliseconds(200));
++    CHECK_OK(Rendezvous(name, key, /*num_threads=*/2, absl::Milliseconds(50),
++                        absl::Seconds(10)));
++    done.DecrementCount();
++  });
++  done.Wait();
++}
++
++TEST(RendezvousTest, StallNotifiesStructuredFd) {
++  int pipe_fds[2] = {-1, -1};
++  ASSERT_EQ(::pipe(pipe_fds), 0);
++  ASSERT_EQ(::fcntl(pipe_fds[1], F_SETFL, O_NONBLOCK), 0);
++  std::string fd_str = std::to_string(pipe_fds[1]);
++  ASSERT_EQ(::setenv("XLA_RENDEZVOUS_STALL_FD", fd_str.c_str(), 1), 0);
++
++  TriggerStuckRendezvous("stall_fd_test", /*key=*/9001);
++
++  ::unsetenv("XLA_RENDEZVOUS_STALL_FD");
++  ::close(pipe_fds[1]);
++
++  char buf[512] = {};
++  ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf) - 1);
++  ::close(pipe_fds[0]);
++  ASSERT_GT(n, 0);
++  std::string record(buf, static_cast<size_t>(n));
++  EXPECT_THAT(record, ::testing::HasSubstr("\"name\":\"stall_fd_test\""));
++  EXPECT_THAT(record, ::testing::HasSubstr("\"num_threads\":2"));
++  EXPECT_THAT(record, ::testing::HasSubstr("\"all_arrived\":false"));
++}
++
++TEST(RendezvousTest, StallNotificationDoesNotBlockWhenPipeFull) {
++  int pipe_fds[2] = {-1, -1};
++  ASSERT_EQ(::pipe(pipe_fds), 0);
++  int orig_flags = ::fcntl(pipe_fds[1], F_GETFL);
++  ASSERT_NE(orig_flags, -1);
++  ASSERT_EQ(::fcntl(pipe_fds[1], F_SETFL, orig_flags | O_NONBLOCK), 0);
++  char filler[4096] = {};
++  while (::write(pipe_fds[1], filler, sizeof(filler)) > 0) {
++  }
++  ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
++  // Restore blocking mode on the write end so a regression to blocking write()
++  // would stall here rather than returning EAGAIN.
++  ASSERT_EQ(::fcntl(pipe_fds[1], F_SETFL, orig_flags & ~O_NONBLOCK), 0);
++
++  std::string fd_str = std::to_string(pipe_fds[1]);
++  ASSERT_EQ(::setenv("XLA_RENDEZVOUS_STALL_FD", fd_str.c_str(), 1), 0);
++
++  // Bounded watchdog: if a regression blocks on the full pipe, drain the read
++  // end after 3 s so the test fails promptly instead of hanging the runner.
++  std::atomic<bool> finished{false};
++  std::atomic<bool> watchdog_drained{false};
++  std::thread watchdog([&] {
++    for (int i = 0; i < 60 && !finished.load(std::memory_order_acquire); ++i) {
++      absl::SleepFor(absl::Milliseconds(50));
++    }
++    if (!finished.load(std::memory_order_acquire)) {
++      watchdog_drained.store(true, std::memory_order_release);
++      char drain[4096];
++      (void)::read(pipe_fds[0], drain, sizeof(drain));
++    }
++  });
++
++  TriggerStuckRendezvous("stall_fd_full_test", /*key=*/9002);
++  finished.store(true, std::memory_order_release);
++  watchdog.join();
++
++  ::unsetenv("XLA_RENDEZVOUS_STALL_FD");
++  ::close(pipe_fds[1]);
++  ::close(pipe_fds[0]);
++  EXPECT_FALSE(watchdog_drained.load())
++      << "NotifyRendezvousStallFd blocked on a full blocking pipe";
++}
++
++TEST(RendezvousTest, StallNotificationSurvivesClosedReader) {
++  int pipe_fds[2] = {-1, -1};
++  ASSERT_EQ(::pipe(pipe_fds), 0);
++  ASSERT_EQ(::fcntl(pipe_fds[1], F_SETFL, O_NONBLOCK), 0);
++  ::close(pipe_fds[0]);
++
++  std::string fd_str = std::to_string(pipe_fds[1]);
++  ASSERT_EQ(::setenv("XLA_RENDEZVOUS_STALL_FD", fd_str.c_str(), 1), 0);
++
++  TriggerStuckRendezvous("stall_fd_closed_test", /*key=*/9003);
++
++  ::unsetenv("XLA_RENDEZVOUS_STALL_FD");
++  ::close(pipe_fds[1]);
++}
++#endif
++
+ static void BM_GroupedRendezvous(benchmark::State& state) {
+   int64_t num_groups = state.range(0);
+   int64_t group_size = state.range(1);
