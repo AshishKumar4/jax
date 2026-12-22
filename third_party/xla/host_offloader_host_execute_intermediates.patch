@@ -1,0 +1,562 @@
+diff --git a/xla/hlo/transforms/host_offloader.cc b/xla/hlo/transforms/host_offloader.cc
+index e866e5b..e167a29 100644
+--- a/xla/hlo/transforms/host_offloader.cc
++++ b/xla/hlo/transforms/host_offloader.cc
+@@ -15,6 +15,8 @@ limitations under the License.
+ 
+ #include "xla/hlo/transforms/host_offloader.h"
+ 
++#include <algorithm>
++#include <cstddef>
+ #include <cstdint>
+ #include <iomanip>
+ #include <memory>
+@@ -1265,6 +1267,49 @@ absl::Status ValidateAsyncComputationStructure(HloComputation* computation) {
+   return absl::OkStatus();
+ }
+ 
++bool ShapeIndexOverlaps(const ShapeIndex& a, const ShapeIndex& b) {
++  const size_t min_size = std::min(a.size(), b.size());
++  for (size_t i = 0; i < min_size; ++i) {
++    if (a[i] != b[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool HostAsyncStartConsumesHostOperand(
++    const HloInstruction* async_start, int64_t operand_number,
++    const ShapeIndex& operand_shape_index, const CallGraph& call_graph) {
++  if (!host_offload_utils::IsHostAsyncStart(async_start)) {
++    return false;
++  }
++  HloComputation* wrapped_comp = async_start->async_wrapped_computation();
++  if (wrapped_comp == nullptr ||
++      call_graph.GetComputationCallers(wrapped_comp).size() != 1 ||
++      !ValidateAsyncComputationStructure(wrapped_comp).ok()) {
++    return false;
++  }
++  const HloInstruction* wrapped_root = wrapped_comp->root_instruction();
++  if (!wrapped_root->IsCustomCall("HostExecute")) {
++    return false;
++  }
++  for (const auto& alias : wrapped_root->output_operand_aliasing()) {
++    if (alias.second.first == operand_number &&
++        ShapeIndexOverlaps(alias.second.second, operand_shape_index)) {
++      return false;
++    }
++  }
++  for (const auto& alias :
++       Cast<HloAsyncStartInstruction>(async_start)
++           ->output_to_operand_aliasing()) {
++    if (alias.second.first == operand_number &&
++        ShapeIndexOverlaps(alias.second.second, operand_shape_index)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ // Updates memory space for all outputs of the host offloaded computation
+ // (associated with `call_start`) that are ONLY used on host. NOTE: We also
+ // remove redundant copies to host, if any.
+@@ -1273,12 +1318,14 @@ absl::StatusOr<bool> UpdateMemorySpaceForHostOffloadedOutputs(
+     ShapeTree<std::vector<InstructionAndShapeIndex>> host_instrs_tree) {
+   // Keep track of MoveToHost instructions that need to be removed.
+   std::vector<InstructionAndShapeIndex> to_replace;
++  absl::flat_hash_set<HloInstruction*> seen_to_replace;
+ 
+   HloComputation* called_computation = call_start->async_wrapped_computation();
+   ABSL_RETURN_IF_ERROR(ValidateAsyncComputationStructure(called_computation));
+   HloInstruction* root = called_computation->root_instruction();
+   Shape* root_shape = root->mutable_shape();
+ 
++  bool modified = false;
+   host_instrs_tree.ForEachMutableElement(
+       [&](ShapeIndex output_index,
+           std::vector<InstructionAndShapeIndex>* instruction_and_shape_indexes)
+@@ -1288,7 +1335,9 @@ absl::StatusOr<bool> UpdateMemorySpaceForHostOffloadedOutputs(
+           // If instruction is MoveToHost, we will replace usage.
+           if (instr_and_shape.instruction->IsCustomCall(
+                   memory_annotations::kMoveToHostCustomCallTarget)) {
+-            to_replace.push_back(instr_and_shape);
++            if (seen_to_replace.insert(instr_and_shape.instruction).second) {
++              to_replace.push_back(instr_and_shape);
++            }
+             continue;
+           }
+ 
+@@ -1304,9 +1353,9 @@ absl::StatusOr<bool> UpdateMemorySpaceForHostOffloadedOutputs(
+           SetMemorySpace(
+               ShapeUtil::GetMutableSubshape(root_shape, output_index),
+               Layout::kHostMemorySpace);
++          modified = true;
+         }
+       });
+-  bool modified = false;
+   // Remove MoveToHost usage.
+   for (InstructionAndShapeIndex& instr_and_shape : to_replace) {
+     modified = true;
+@@ -1397,7 +1446,10 @@ absl::StatusOr<bool> HostOffloader::HandleRedundantCopiesBackToHost(
+           return absl::OkStatus();
+         }
+         std::queue<InstructionAndShapeIndex> queue;
+-        queue.push(InstructionAndShapeIndex(call_done, output_shape_index));
++        absl::flat_hash_set<InstructionAndShapeIndex> visited;
++        InstructionAndShapeIndex start_node(call_done, output_shape_index);
++        queue.push(start_node);
++        visited.insert(start_node);
+ 
+         // async-start packs the (inputs, outputs, context) in a tuple.
+         constexpr int64_t kShapeTupleOutputIndexInAsyncStart = 1;
+@@ -1420,44 +1472,94 @@ absl::StatusOr<bool> HostOffloader::HandleRedundantCopiesBackToHost(
+                 InstructionAndShapeIndex(call_done, output_shape_index));
+ 
+         bool host_only = true;
+-        // Keep track if the output of the host offloading computation is also
+-        // an output of the entry computation. Temporaries are conservatively
+-        // kept on HBM.
+-        //
+-        // TODO(b/347101407): Better use AliasAnalysis here to trace host
+-        // compute outputs to entry compute outputs instead. NOTE: The current
+-        // algorithm only tracks accepted host offloading operations which
+-        // operate on the same tensor.
+         bool entry_compute_output = false;
++        bool reaches_host_consumer = false;
++        bool saw_move_to_host = false;
++        bool crosses_control_flow_merge = false;
+ 
+         while (!queue.empty() && host_only) {
+           InstructionAndShapeIndex instruction_and_shape_index = queue.front();
+           queue.pop();
+-
+-          // TODO(b/347101407): GetSuccessors only follows parameters that alias
+-          // in async computations. In the cases where it does not, the async
+-          // computation (start & done) are not returned as we stop before going
+-          // through the host computation. For now, since we bail if outputs of
+-          // host computations flow into another host computation, check outside
+-          // of GetSuccessors and if we do have async-starts successors, bail.
+-          for (HloInstruction* user :
+-               instruction_and_shape_index.instruction->users()) {
+-            if (user->opcode() == HloOpcode::kAsyncStart) {
++          HloInstruction* curr_instr = instruction_and_shape_index.instruction;
++
++          // Non-aliasing device custom-calls are omitted by GetSuccessors, and
++          // kConditional branch-index operand 0 must stay on device.
++          for (HloInstruction* user : curr_instr->users()) {
++            if (user->opcode() == HloOpcode::kCustomCall &&
++                user->custom_call_target() !=
++                    memory_annotations::kMoveToHostCustomCallTarget) {
++              host_only = false;
++              break;
++            }
++            if (user->opcode() == HloOpcode::kConditional &&
++                user->operand(0) == curr_instr) {
+               host_only = false;
+               break;
+             }
++            if (user->opcode() == HloOpcode::kWhile) {
++              crosses_control_flow_merge = true;
++            }
++          }
++          if (!host_only) {
++            break;
+           }
+ 
+           ABSL_ASSIGN_OR_RETURN(
+               std::vector<InstructionAndShapeIndex> successors,
+-              host_offload_utils::GetSuccessors(
+-                  InstructionAndShapeIndex(
+-                      instruction_and_shape_index.instruction,
+-                      instruction_and_shape_index.shape_index),
+-                  call_graph));
++              host_offload_utils::GetSuccessors(instruction_and_shape_index,
++                                                call_graph));
+ 
+           // Check if any of the successors needs to be on device.
+           for (InstructionAndShapeIndex& successor : successors) {
++            if (successor.instruction->opcode() == HloOpcode::kParameter) {
++              const std::vector<HloInstruction*> callers =
++                  call_graph.GetComputationCallers(
++                      successor.instruction->parent());
++              const bool has_async_caller =
++                  absl::c_any_of(callers, [](HloInstruction* caller) {
++                    return caller->opcode() == HloOpcode::kAsyncStart;
++                  });
++              if (has_async_caller) {
++                if (callers.size() != 1 ||
++                    !HostAsyncStartConsumesHostOperand(
++                        callers[0], successor.instruction->parameter_number(),
++                        successor.shape_index, call_graph)) {
++                  host_only = false;
++                  break;
++                }
++                HloInstruction* consumer_start = callers[0];
++                if (visited.insert(successor).second) {
++                  host_instrs_tree.mutable_element(output_shape_index)
++                      ->push_back(successor);
++                  ShapeIndex consumer_input_index = successor.shape_index;
++                  consumer_input_index.push_front(
++                      successor.instruction->parameter_number());
++                  consumer_input_index.push_front(0);
++                  host_instrs_tree.mutable_element(output_shape_index)
++                      ->emplace_back(consumer_start, consumer_input_index);
++                  if (consumer_start->users().size() == 1) {
++                    HloInstruction* async_user = consumer_start->users()[0];
++                    while (async_user->opcode() == HloOpcode::kAsyncUpdate) {
++                      host_instrs_tree.mutable_element(output_shape_index)
++                          ->emplace_back(async_user, consumer_input_index);
++                      if (async_user->users().size() != 1) {
++                        break;
++                      }
++                      async_user = async_user->users()[0];
++                    }
++                  }
++                }
++                reaches_host_consumer = true;
++                continue;
++              }
++              if (callers.size() > 1 &&
++                  absl::c_any_of(callers, [](HloInstruction* caller) {
++                    return caller->opcode() == HloOpcode::kCall;
++                  })) {
++                crosses_control_flow_merge = true;
++              }
++            }
++
+             if (!host_offload_utils::IsValidDuringPureMemoryOffload(
+                     successor.instruction) ||
+                 !ExtraCheckForValidUsageOnHostForHostOffloadedOutputs(
+@@ -1466,18 +1568,33 @@ absl::StatusOr<bool> HostOffloader::HandleRedundantCopiesBackToHost(
+               break;
+             }
+ 
++            if (successor.instruction->IsCustomCall(
++                    memory_annotations::kMoveToHostCustomCallTarget)) {
++              saw_move_to_host = true;
++            }
++            if (successor.instruction->opcode() == HloOpcode::kConditional ||
++                successor.instruction->opcode() == HloOpcode::kWhile) {
++              crosses_control_flow_merge = true;
++            }
+             if (successor.instruction->IsRoot() &&
+                 successor.instruction->parent()->IsEntryComputation()) {
+               entry_compute_output = true;
+             }
+ 
+-            queue.push(successor);
+-            host_instrs_tree.mutable_element(output_shape_index)
+-                ->push_back(successor);
++            if (visited.insert(successor).second) {
++              queue.push(successor);
++              host_instrs_tree.mutable_element(output_shape_index)
++                  ->push_back(successor);
++            }
+           }
+         }
+ 
+-        if (!host_only || !entry_compute_output) {
++        const bool keep_on_host =
++            host_only &&
++            (entry_compute_output ||
++             (reaches_host_consumer &&
++              (!crosses_control_flow_merge || saw_move_to_host)));
++        if (!keep_on_host) {
+           host_instrs_tree.mutable_element(output_shape_index)->clear();
+         }
+ 
+diff --git a/xla/hlo/transforms/host_offloader_test.cc b/xla/hlo/transforms/host_offloader_test.cc
+index 5715d8e..7ad9ea7 100644
+--- a/xla/hlo/transforms/host_offloader_test.cc
++++ b/xla/hlo/transforms/host_offloader_test.cc
+@@ -4195,7 +4195,7 @@ ENTRY %main {
+ }
+ 
+ TEST_F(HostOffloaderTest,
+-       AsyncHostOffloadedCall_passedToAsyncHostOffloadedCall_NoCopiesRemoved) {
++       AsyncHostOffloadedCall_passedToAsyncHostOffloadedCall_RemovesCopies) {
+   const std::string& hlo_string = R"(
+ HloModule m, entry_computation_layout={(f32[4096]{0:S(5)})->(f32[4096]{0:S(5)}, f32[4096]{0:S(5)}, f32[4096]{0:S(0)}, f32[4096]{0:S(0)})}
+ 
+@@ -4234,16 +4234,34 @@ ENTRY %main {
+ 
+   HloInstruction* async_start = FindInstruction(module.get(), "async-start");
+   ASSERT_NE(async_start, nullptr);
+-  HloInstruction* async_done = FindInstruction(module.get(), "async-done");
+-  ASSERT_NE(async_done, nullptr);
++  HloInstruction* extra_async_start =
++      FindInstruction(module.get(), "extra-async-start");
++  ASSERT_NE(extra_async_start, nullptr);
+ 
+-  // No changes are made since both outputs flow into an async call...
++  // Both outputs flow only to another HostExecute and host-memory entry roots,
++  // so they stay in host memory without redundant MoveToHost copies.
+   HloInstruction* gte_0 = FindInstruction(module.get(), "gte_0");
+   ASSERT_NE(gte_0, nullptr);
+-  TestShapeHasMemorySpace(gte_0->shape(), Layout::kDefaultMemorySpace);
++  TestShapeHasMemorySpace(gte_0->shape(), Layout::kHostMemorySpace);
+   HloInstruction* gte_1 = FindInstruction(module.get(), "gte_1");
+   ASSERT_NE(gte_1, nullptr);
+-  TestShapeHasMemorySpace(gte_1->shape(), Layout::kDefaultMemorySpace);
++  TestShapeHasMemorySpace(gte_1->shape(), Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(
++      ShapeUtil::GetSubshape(extra_async_start->shape(), {0, 0}),
++      Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(
++      ShapeUtil::GetSubshape(extra_async_start->shape(), {0, 1}),
++      Layout::kHostMemorySpace);
++  EXPECT_EQ(FindInstruction(module.get(), "gte_0_host"), nullptr);
++  EXPECT_EQ(FindInstruction(module.get(), "gte_1_host"), nullptr);
++
++  // Outputs of extra-async-start go to device entry roots and remain on device.
++  HloInstruction* call_0 = FindInstruction(module.get(), "call_0");
++  ASSERT_NE(call_0, nullptr);
++  TestShapeHasMemorySpace(call_0->shape(), Layout::kDefaultMemorySpace);
++  HloInstruction* call_1 = FindInstruction(module.get(), "call_1");
++  ASSERT_NE(call_1, nullptr);
++  TestShapeHasMemorySpace(call_1->shape(), Layout::kDefaultMemorySpace);
+ }
+ 
+ TEST_F(HostOffloaderTest, OffloadPassedToEntryComputationRoot) {
+@@ -5625,5 +5643,240 @@ ENTRY main {
+   }
+ }
+ 
++TEST_F(HostOffloaderTest,
++       HostExecuteIntermediateFeedsMultipleHostExecutesNoCopy) {
++  constexpr absl::string_view kHlo = R"hlo(
++HloModule m, entry_computation_layout={(f32[64,32]{1,0:S(5)}, f32[64,32]{1,0:S(5)})->(f32[64,32]{1,0:S(5)}, f32[64,32]{1,0:S(5)}, f32[])}
++
++%scatter_async {
++  %p0 = f32[64,32]{1,0} parameter(0)
++  ROOT %cc = f32[64,32]{1,0} custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%norm_async {
++  %p0 = f32[64,32]{1,0} parameter(0)
++  ROOT %cc = f32[] custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%opt_async {
++  %p0 = f32[64,32]{1,0} parameter(0)
++  %p1 = f32[64,32]{1,0} parameter(1)
++  ROOT %cc = (f32[64,32]{1,0}, f32[64,32]{1,0}) custom-call(%p0, %p1), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%apply_async {
++  %p0 = f32[64,32]{1,0} parameter(0)
++  %p1 = f32[64,32]{1,0} parameter(1)
++  ROOT %cc = f32[64,32]{1,0} custom-call(%p0, %p1), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++ENTRY %main {
++  %table = f32[64,32]{1,0} parameter(0)
++  %moment = f32[64,32]{1,0} parameter(1)
++  %scatter_start = ((f32[64,32]{1,0}), f32[64,32]{1,0}, u32[]) async-start(%table), async_execution_thread="host", calls=%scatter_async
++  %scatter_done = f32[64,32]{1,0} custom-call-done(%scatter_start)
++  %grad_host = f32[64,32]{1,0} custom-call(%scatter_done), custom_call_target="MoveToHost"
++  %norm_start = ((f32[64,32]{1,0}), f32[], u32[]) async-start(%grad_host), async_execution_thread="host", calls=%norm_async
++  %norm_done = f32[] custom-call-done(%norm_start)
++  %opt_start = ((f32[64,32]{1,0}, f32[64,32]{1,0}), (f32[64,32]{1,0}, f32[64,32]{1,0}), u32[]) async-start(%grad_host, %moment), async_execution_thread="host", calls=%opt_async
++  %opt_done = (f32[64,32]{1,0}, f32[64,32]{1,0}) custom-call-done(%opt_start)
++  %update = f32[64,32]{1,0} get-tuple-element(%opt_done), index=0
++  %new_moment = f32[64,32]{1,0} get-tuple-element(%opt_done), index=1
++  %update_host = f32[64,32]{1,0} custom-call(%update), custom_call_target="MoveToHost"
++  %new_moment_host = f32[64,32]{1,0} custom-call(%new_moment), custom_call_target="MoveToHost"
++  %apply_start = ((f32[64,32]{1,0}, f32[64,32]{1,0}), f32[64,32]{1,0}, u32[]) async-start(%table, %update_host), async_execution_thread="host", calls=%apply_async
++  %apply_done = f32[64,32]{1,0} custom-call-done(%apply_start)
++  %new_table_host = f32[64,32]{1,0} custom-call(%apply_done), custom_call_target="MoveToHost"
++  ROOT %out = (f32[64,32]{1,0}, f32[64,32]{1,0}, f32[]) tuple(%new_table_host, %new_moment_host, %norm_done)
++}
++)hlo";
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
++  EXPECT_TRUE(changed);
++  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
++
++  for (const HloComputation* comp : module->computations()) {
++    for (const HloInstruction* instr : comp->instructions()) {
++      EXPECT_NE(instr->opcode(), HloOpcode::kCopy) << instr->ToString();
++    }
++  }
++  TestShapeHasMemorySpace(
++      FindInstruction(module.get(), "scatter_done")->shape(),
++      Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "update")->shape(),
++                          Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "new_moment")->shape(),
++                          Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "apply_done")->shape(),
++                          Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "norm_done")->shape(),
++                          Layout::kDefaultMemorySpace);
++}
++
++TEST_F(HostOffloaderTest,
++       HostExecuteThroughConditionalAndOptBarrierToHostExecuteNoCopy) {
++  constexpr absl::string_view kHlo = R"hlo(
++HloModule m, entry_computation_layout={(pred[], f32[64,32]{1,0:S(5)})->f32[64,32]{1,0:S(5)}}
++
++%update_async {
++  %p0 = f32[64,32]{1,0} parameter(0)
++  ROOT %cc = f32[64,32]{1,0} custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%select_async {
++  %p0 = f32[64,32]{1,0} parameter(0)
++  %p1 = f32[64,32]{1,0} parameter(1)
++  ROOT %cc = f32[64,32]{1,0} custom-call(%p0, %p1), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%true_branch {
++  %tp = (f32[64,32]{1,0}) parameter(0)
++  %tg = f32[64,32]{1,0} get-tuple-element(%tp), index=0
++  %u_start = ((f32[64,32]{1,0}), f32[64,32]{1,0}, u32[]) async-start(%tg), async_execution_thread="host", calls=%update_async
++  %u_done = f32[64,32]{1,0} custom-call-done(%u_start)
++  %u_host = f32[64,32]{1,0} custom-call(%u_done), custom_call_target="MoveToHost"
++  %u_tup = (f32[64,32]{1,0}) tuple(%u_host)
++  ROOT %u_bar = (f32[64,32]{1,0}) opt-barrier(%u_tup)
++}
++
++%false_branch {
++  ROOT %fp = (f32[64,32]{1,0}) parameter(0)
++}
++
++ENTRY %main {
++  %due = pred[] parameter(0)
++  %table = f32[64,32]{1,0} parameter(1)
++  %in_tup = (f32[64,32]{1,0}) tuple(%table)
++  %cond = (f32[64,32]{1,0}) conditional(%due, %in_tup, %in_tup), true_computation=%true_branch, false_computation=%false_branch
++  %cond_out = f32[64,32]{1,0} get-tuple-element(%cond), index=0
++  %sel_start = ((f32[64,32]{1,0}, f32[64,32]{1,0}), f32[64,32]{1,0}, u32[]) async-start(%cond_out, %table), async_execution_thread="host", calls=%select_async
++  %sel_done = f32[64,32]{1,0} custom-call-done(%sel_start)
++  ROOT %sel_host = f32[64,32]{1,0} custom-call(%sel_done), custom_call_target="MoveToHost"
++}
++)hlo";
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
++  EXPECT_TRUE(changed);
++  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
++
++  for (const HloComputation* comp : module->computations()) {
++    for (const HloInstruction* instr : comp->instructions()) {
++      EXPECT_NE(instr->opcode(), HloOpcode::kCopy) << instr->ToString();
++    }
++  }
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "u_done")->shape(),
++                          Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "cond_out")->shape(),
++                          Layout::kHostMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "sel_done")->shape(),
++                          Layout::kHostMemorySpace);
++}
++
++TEST_F(HostOffloaderTest, HostExecuteWithDeviceCustomCallUserStaysOnDevice) {
++  constexpr absl::string_view kHlo = R"hlo(
++HloModule m, entry_computation_layout={(f32[64]{0:S(5)})->(f32[64]{0:S(5)}, f32[64]{0:S(0)})}
++
++%host_async {
++  %p0 = f32[64]{0} parameter(0)
++  ROOT %cc = f32[64]{0} custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++ENTRY %main {
++  %a = f32[64]{0} parameter(0)
++  %h_start = ((f32[64]{0}), f32[64]{0}, u32[]) async-start(%a), async_execution_thread="host", calls=%host_async
++  %h_done = f32[64]{0} custom-call-done(%h_start)
++  %dev_cc = f32[64]{0} custom-call(%h_done), custom_call_target="DeviceKernel"
++  %h_host = f32[64]{0} custom-call(%h_done), custom_call_target="MoveToHost"
++  ROOT %out = (f32[64]{0}, f32[64]{0}) tuple(%h_host, %dev_cc)
++}
++)hlo";
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  ASSERT_OK_AND_ASSIGN(bool changed, RunHostOffloader(module.get()));
++  EXPECT_TRUE(changed);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "h_done")->shape(),
++                          Layout::kDefaultMemorySpace);
++}
++
++TEST_F(HostOffloaderTest,
++       HostExecuteUnannotatedConditionalWithDeviceSiblingStaysOnDevice) {
++  constexpr absl::string_view kHlo = R"hlo(
++HloModule m, entry_computation_layout={(pred[], f32[64]{0:S(0)})->f32[64]{0:S(0)}}
++
++%host_async {
++  %p0 = f32[64]{0} parameter(0)
++  ROOT %cc = f32[64]{0} custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%consumer_async {
++  %p0 = f32[64]{0} parameter(0)
++  ROOT %cc = f32[64]{0} custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%true_branch {
++  %tp = f32[64]{0} parameter(0)
++  %h_start = ((f32[64]{0}), f32[64]{0}, u32[]) async-start(%tp), async_execution_thread="host", calls=%host_async
++  ROOT %h_done = f32[64]{0} custom-call-done(%h_start)
++}
++
++%false_branch {
++  %fp = f32[64]{0} parameter(0)
++  ROOT %dev_add = f32[64]{0} add(%fp, %fp)
++}
++
++ENTRY %main {
++  %p = pred[] parameter(0)
++  %x = f32[64]{0} parameter(1)
++  %cond = f32[64]{0} conditional(%p, %x, %x), true_computation=%true_branch, false_computation=%false_branch
++  %c_start = ((f32[64]{0}), f32[64]{0}, u32[]) async-start(%cond), async_execution_thread="host", calls=%consumer_async
++  ROOT %c_done = f32[64]{0} custom-call-done(%c_start)
++}
++)hlo";
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  ASSERT_OK(RunHostOffloader(module.get()));
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "h_done")->shape(),
++                          Layout::kDefaultMemorySpace);
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "cond")->shape(),
++                          Layout::kDefaultMemorySpace);
++}
++
++TEST_F(HostOffloaderTest,
++       HostExecuteFeedingDeviceAsyncStartStaysOnDevice) {
++  constexpr absl::string_view kHlo = R"hlo(
++HloModule m, entry_computation_layout={(f32[64]{0:S(5)})->f32[64]{0:S(0)}}
++
++%host_async {
++  %p0 = f32[64]{0} parameter(0)
++  ROOT %cc = f32[64]{0} custom-call(%p0), custom_call_target="HostExecute"
++}, execution_thread="host"
++
++%dev_async {
++  %p0 = f32[64]{0} parameter(0)
++  ROOT %cc = f32[64]{0} custom-call(%p0), custom_call_target="DeviceAsyncOp"
++}
++
++ENTRY %main {
++  %a = f32[64]{0} parameter(0)
++  %h_start = ((f32[64]{0}), f32[64]{0}, u32[]) async-start(%a), async_execution_thread="host", calls=%host_async
++  %h_done = f32[64]{0} custom-call-done(%h_start)
++  %d_start = ((f32[64]{0}), f32[64]{0}, u32[]) async-start(%h_done), calls=%dev_async
++  ROOT %d_done = f32[64]{0} custom-call-done(%d_start)
++}
++)hlo";
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  ASSERT_OK(RunHostOffloader(module.get()));
++  TestShapeHasMemorySpace(FindInstruction(module.get(), "h_done")->shape(),
++                          Layout::kDefaultMemorySpace);
++}
++
+ }  // namespace
+ }  // namespace xla
