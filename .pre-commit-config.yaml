@@ -57,7 +57,7 @@ repos:
         # moved with each native release, gone with the Triton revert.
         - --extra-index-url
         - https://pypi.dewml.dev/simple/
-        - jaxlib==0.12.2.post17
+        - jaxlib==0.12.2.post34
 
 - repo: https://github.com/mwouts/jupytext
   rev: 8ed836db64ad5d304f2315e6bfd9049c9142e190  # frozen: v1.16.4
