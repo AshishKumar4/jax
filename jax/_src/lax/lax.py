@@ -2206,6 +2206,15 @@ def composite_transpose(*args, **_):
   )
 
 
+def _composite_batch(axis_data, args, dims, *, call_jaxpr, **params):
+  if all(d is None for d in dims):
+    outs = composite_p.bind(*args, call_jaxpr=call_jaxpr, **params)
+    return outs, [None] * len(outs)
+  new_jaxpr, out_dims = batching.batch_jaxpr2(
+      call_jaxpr, axis_data, tuple(dims))
+  return core.jaxpr_as_fun(new_jaxpr)(*args), out_dims
+
+
 composite_p = core.Primitive("composite")
 composite_p.def_impl(_composite_impl)
 composite_p.def_abstract_eval(_composite_abstract_eval)
@@ -2213,6 +2222,7 @@ composite_p.multiple_results = True
 composite_p.to_lojax = partial(pe._eval_jaxpr_to_lojax, composite_p)
 ad.primitive_jvps[composite_p] = composite_jvp
 ad.primitive_transposes[composite_p] = composite_transpose
+batching.fancy_primitive_batchers[composite_p] = _composite_batch
 mlir.register_lowering(composite_p, _composite_lowering)
 
 
