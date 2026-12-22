@@ -1,0 +1,141 @@
+diff --git a/xla/service/rendezvous.cc b/xla/service/rendezvous.cc
+--- a/xla/service/rendezvous.cc
++++ b/xla/service/rendezvous.cc
+@@ -18,8 +18,13 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <limits>
+ #include <string>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <unistd.h>
++#endif
+ 
+ #include "absl/log/check.h"
+ #include "absl/log/log.h"
+@@ -35,6 +40,48 @@
+ namespace xla {
+ namespace internal {
+ 
++static void NotifyRendezvousStallFd(int32_t id, absl::string_view name,
++                                    int64_t wait_seconds, int32_t num_threads,
++                                    bool all_arrived) {
++#if defined(__unix__) || defined(__APPLE__)
++  const char* raw_fd = std::getenv("XLA_RENDEZVOUS_STALL_FD");
++  if (raw_fd == nullptr || raw_fd[0] == '\0') {
++    return;
++  }
++  char* end = nullptr;
++  long parsed_fd = std::strtol(raw_fd, &end, 10);
++  if (end == raw_fd || *end != '\0' || parsed_fd < 3 ||
++      parsed_fd > std::numeric_limits<int>::max()) {
++    return;
++  }
++  std::string escaped;
++  escaped.reserve(name.size());
++  for (unsigned char ch : name) {
++    if (ch == '"' || ch == '\\') {
++      escaped.push_back('\\');
++      escaped.push_back(static_cast<char>(ch));
++    } else if (ch < 0x20) {
++      absl::StrAppendFormat(&escaped, "\\u%04x", ch);
++    } else {
++      escaped.push_back(static_cast<char>(ch));
++    }
++  }
++  std::string line = absl::StrFormat(
++      "{\"id\":%d,\"name\":\"%s\",\"wait_seconds\":%d,"
++      "\"num_threads\":%d,\"all_arrived\":%s}\n",
++      id, escaped, wait_seconds, num_threads, all_arrived ? "true" : "false");
++  const int fd = static_cast<int>(parsed_fd);
++  const ssize_t ignored = ::write(fd, line.data(), line.size());
++  (void)ignored;
++#else
++  (void)id;
++  (void)name;
++  (void)wait_seconds;
++  (void)num_threads;
++  (void)all_arrived;
++#endif
++}
++
+ // Logs the stack traces of all threads to help debugging deadlocks.
+ static void DumpAllThreadStacksToLog() {
+   std::string stack_traces = tsl::GetAllThreadStacks();
+@@ -103,6 +150,9 @@
+   // waiting for completion of rendezvous callback, but it must not be confused
+   // with participants not arriving to the rendezvous point.
+   bool is_all_participants_arrived = state.ack.load() == state.num_threads;
++
++  NotifyRendezvousStallFd(id, name, absl::ToInt64Seconds(warn_stuck_timeout),
++                          state.num_threads, is_all_participants_arrived);
+ 
+   if (is_all_participants_arrived) {
+     LOG(ERROR) << absl::StreamFormat(
+diff --git a/xla/service/rendezvous_test.cc b/xla/service/rendezvous_test.cc
+--- a/xla/service/rendezvous_test.cc
++++ b/xla/service/rendezvous_test.cc
+@@ -18,9 +18,14 @@
+ #include <gmock/gmock.h>
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <vector>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <unistd.h>
++#endif
+ 
+ #include "absl/log/check.h"
+ #include "absl/status/status.h"
+@@ -319,6 +324,46 @@
+   }
+ }
+ 
++#if defined(__unix__) || defined(__APPLE__)
++TEST(RendezvousTest, StallNotifiesStructuredFd) {
++  int pipe_fds[2] = {-1, -1};
++  ASSERT_EQ(::pipe(pipe_fds), 0);
++  std::string fd_str = std::to_string(pipe_fds[1]);
++  ASSERT_EQ(::setenv("XLA_RENDEZVOUS_STALL_FD", fd_str.c_str(), 1), 0);
++
++  auto thread_pool = CreateThreadPool(2);
++  absl::Notification first_started;
++  absl::BlockingCounter done(2);
++  thread_pool.Schedule([&] {
++    first_started.Notify();
++    CHECK_OK(Rendezvous<int32_t>(
++        "stall_fd_test", /*key=*/9001, /*num_threads=*/2, [] { return 7; },
++        absl::Milliseconds(50), absl::Seconds(10)));
++    done.DecrementCount();
++  });
++  thread_pool.Schedule([&] {
++    first_started.WaitForNotification();
++    absl::SleepFor(absl::Milliseconds(200));
++    CHECK_OK(Rendezvous<int32_t>(
++        "stall_fd_test", /*key=*/9001, /*num_threads=*/2, [] { return 7; },
++        absl::Milliseconds(50), absl::Seconds(10)));
++    done.DecrementCount();
++  });
++  done.Wait();
++  ::unsetenv("XLA_RENDEZVOUS_STALL_FD");
++  ::close(pipe_fds[1]);
++
++  char buf[512] = {};
++  ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf) - 1);
++  ::close(pipe_fds[0]);
++  ASSERT_GT(n, 0);
++  std::string record(buf, static_cast<size_t>(n));
++  EXPECT_THAT(record, ::testing::HasSubstr("\"name\":\"stall_fd_test\""));
++  EXPECT_THAT(record, ::testing::HasSubstr("\"num_threads\":2"));
++  EXPECT_THAT(record, ::testing::HasSubstr("\"all_arrived\":false"));
++}
++#endif
++
+ static void BM_GroupedRendezvous(benchmark::State& state) {
+   int64_t num_groups = state.range(0);
+   int64_t group_size = state.range(1);
