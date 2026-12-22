@@ -2210,6 +2210,41 @@ def _composite_batch(axis_data, args, dims, *, call_jaxpr, **params):
   if all(d is None for d in dims):
     outs = composite_p.bind(*args, call_jaxpr=call_jaxpr, **params)
     return outs, [None] * len(outs)
+  axis_size = axis_data.size
+  ema = axis_data.explicit_mesh_axis
+  if ema:
+    abs_mesh = get_abstract_mesh()
+    mesh_size = math.prod(abs_mesh.shape[i] for i in ema)
+    axis_size, ragged = divmod(axis_size, mesh_size)
+    assert not ragged
+  if axis_size == 1:
+    def _unmapped_call(*xs):
+      squeezed = [
+          x if d is None else squeeze(x, (d,))
+          for x, d in zip(xs, dims)
+      ]
+      if ema:
+        in_avals = tuple(core.typeof(x) for x in squeezed)
+        inner_jaxpr, _ = pe.trace_to_jaxpr(
+            core.jaxpr_as_fun(call_jaxpr),
+            ft.flatten_args(*in_avals),
+            call_jaxpr.jaxpr.debug_info,
+        )
+        consts = inner_jaxpr.consts
+        inner_jaxpr = pe.convert_constvars_jaxpr(inner_jaxpr)
+        bind_args = core.auto_insert_reshard(*consts, *squeezed)
+      else:
+        inner_jaxpr = call_jaxpr
+        bind_args = squeezed
+      outs = composite_p.bind(*bind_args, call_jaxpr=inner_jaxpr, **params)
+      return [expand_dims(o, (0,)) for o in outs]
+    if ema:
+      from jax._src.shard_map import shard_map  # pylint: disable=g-import-not-at-top
+      with core.remove_explicit_mesh_axis_names(ema):
+        _unmapped_call = shard_map(
+            _unmapped_call, out_specs=P(ema), axis_names=set(ema))
+    outs = _unmapped_call(*args)
+    return outs, [0] * len(outs)
   new_jaxpr, out_dims = batching.batch_jaxpr2(
       call_jaxpr, axis_data, tuple(dims))
   return core.jaxpr_as_fun(new_jaxpr)(*args), out_dims
