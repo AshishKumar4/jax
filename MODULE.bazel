@@ -343,6 +343,10 @@ archive_override(
         # kernels through XLA's CUDA CompilationProvider into native CustomKernelThunks.
         # Delete when Rime's GPU compiler replaces the XLA GPU backend.
         "//third_party:xla/rime_custom_kernel_handler.patch",
+        # Emit a structured JSON record on XLA_RENDEZVOUS_STALL_FD when a rendezvous waits past
+        # warn_stuck_timeout so launchers need not parse rendezvous.cc log prose (Dew row 19440).
+        # Delete when upstream XLA exposes a structured rendezvous stall notification hook.
+        "//third_party:xla/rendezvous_stall_fd.patch",
         # Flatten tuple operands and results of `stablehlo.composite` calls during HLO-to-MHLO import
         # (upstream b/354721812), propagate manual axes into composite decompositions in Shardy
         # `shard_map_export`, and preserve composite sharding/frontend attributes/metadata when
