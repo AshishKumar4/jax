@@ -45,7 +45,7 @@ archive_override(
     patches = ["//third_party:rules_ml_toolchain/dependency_file.patch"],
 )
 
-bazel_dep(name = "rime_xla", version = "0.1.4")
+bazel_dep(name = "rime_xla", version = "0.1.5")
 local_path_override(
     module_name = "rime_xla",
     path = "third_party/rime_xla",
