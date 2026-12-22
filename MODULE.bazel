@@ -351,6 +351,12 @@ archive_override(
         # profiling session while another holds ProfilerLock (Dew row 19469).
         # Delete when upstream JAX/XLA exposes a typed profiler-busy exception.
         "//third_party:xla/profiler_busy_error.patch",
+        # Keep HostExecute-to-HostExecute intermediate outputs in host memory space S(5) when all
+        # consumers remain on host (including MoveToHost-annotated paths through conditionals,
+        # while loops, and optimization barriers), avoiding redundant device HBM temporaries and
+        # H2D/D2H round-trip copies (Dew row 19566).
+        # Delete when upstream XLA's HostOffloader handles host-async consumer chains (b/347101407).
+        "//third_party:xla/host_offloader_host_execute_intermediates.patch",
         # Flatten tuple operands and results of `stablehlo.composite` calls during HLO-to-MHLO import
         # (upstream b/354721812), propagate manual axes into composite decompositions in Shardy
         # `shard_map_export`, and preserve composite sharding/frontend attributes/metadata when
