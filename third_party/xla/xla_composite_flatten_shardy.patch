@@ -47,11 +47,142 @@ index 1d41521a..a91c6e84 100644
        }
  
        // Shardy currently requires roundtripping passes after HW specific passes
+diff --git a/xla/hlo/translate/mhlo_to_hlo/mlir_hlo_to_hlo.cc b/xla/hlo/translate/mhlo_to_hlo/mlir_hlo_to_hlo.cc
+index 8e12b713..f2b0d891 100644
+--- a/xla/hlo/translate/mhlo_to_hlo/mlir_hlo_to_hlo.cc
++++ b/xla/hlo/translate/mhlo_to_hlo/mlir_hlo_to_hlo.cc
+@@ -5392,6 +5392,16 @@ LogicalResult ConvertToHloModule::LowerStablehloCompositeCall(
+               "conversion.";
+   }
+ 
++  xla::XlaScopedShardingAssignment scoped_sharding(
++      builder, CreateOpShardingFromAttribute(composite_op, this));
++  mlir::func::FuncOp decomp_func = LookUpSymbol(composite_op.getDecomposition());
++  if (!decomp_func) {
++    return inst->emitOpError() << "could not find composite decomposition @"
++                               << composite_op.getDecomposition();
++  }
++  if (failed(RunOnFunction(decomp_func))) {
++    return failure();
++  }
+   auto& value_map = *value_lowering;
+   SmallVector<xla::XlaOp, 1> operands;
+   for (const Value& val : inst->getOperands()) {
+@@ -5402,38 +5412,19 @@ LogicalResult ConvertToHloModule::LowerStablehloCompositeCall(
+     operands.push_back(operand);
+   }
+ 
+-  xla::XlaComputationId computation;
+-  if (failed(LowerBasicBlockAsFunction(
+-          /*block=*/&module_
+-              .lookupSymbol<mlir::func::FuncOp>(composite_op.getDecomposition())
+-              .getBody()
+-              .front(),
+-          /*builder=*/
+-          module_builder_
+-              .CreateSubBuilder(composite_op.getDecomposition().str())
+-              .get(),
+-          /*is_entry_function=*/false,
+-          /*ensure_single_arg=*/false,
+-          /*entry_args_same_across_replicas=*/{},
+-          /*arg_shardings=*/{}, /*arg_fe_attrs=*/{},
+-          /*arg_original_value_protos=*/{}, /*ret_shardings=*/{},
+-          /*computation=*/computation,
+-          /*implicit_operands=*/{}))) {
+-    return failure();
+-  }
+-  if (failed(SetExecutionThreadFromFunction(
+-          module_.lookupSymbol<mlir::func::FuncOp>(
+-              composite_op.getDecomposition()),
+-          computation))) {
+-    return failure();
+-  }
+-
+   std::string composite_attributes;
+   llvm::raw_string_ostream(composite_attributes)
+       << composite_op.getCompositeAttributes();
+ 
++  xla::FrontendAttributes fe_attrs =
++      CreateXlaFrontendAttributesFromOp(composite_op);
++  xla::XlaScopedFrontendAttributesAssignment assignment(builder, fe_attrs);
++  xla::XlaScopedOpMetadataAssignment op_metadata(
++      builder, mlir::mhlo::CreateOpMetadataFromLocation(
++                   composite_op, &stack_frame_indexes_builder_));
+   xla::XlaOp composite_call = xla::CompositeCall(
+-      builder, computation, operands, composite_op.getName().str(),
++      builder, lowered_computation_[decomp_func], operands,
++      composite_op.getName().str(),
+       composite_attributes, composite_op.getVersion());
+ 
+   // Use GetTupleElement for multiple outputs
+@@ -5461,6 +5452,16 @@ LogicalResult ConvertToHloModule::LowerCompositeCall(
+               "conversion.";
+   }
+ 
++  xla::XlaScopedShardingAssignment scoped_sharding(
++      builder, CreateOpShardingFromAttribute(composite_op, this));
++  mlir::func::FuncOp decomp_func = LookUpSymbol(composite_op.getDecomposition());
++  if (!decomp_func) {
++    return inst->emitOpError() << "could not find composite decomposition @"
++                               << composite_op.getDecomposition();
++  }
++  if (failed(RunOnFunction(decomp_func))) {
++    return failure();
++  }
+   auto& value_map = *value_lowering;
+   SmallVector<xla::XlaOp, 1> operands;
+   for (const Value& val : inst->getOperands()) {
+@@ -5471,37 +5462,19 @@ LogicalResult ConvertToHloModule::LowerCompositeCall(
+     operands.push_back(operand);
+   }
+ 
+-  xla::XlaComputationId computation;
+-  Block& block =
+-      module_.lookupSymbol<mlir::func::FuncOp>(composite_op.getDecomposition())
+-          .getBody()
+-          .front();
+-  if (failed(LowerBasicBlockAsFunction(
+-          &block,
+-          /*builder=*/
+-          module_builder_
+-              .CreateSubBuilder(composite_op.getDecomposition().str())
+-              .get(),
+-          /*is_entry_function=*/false,
+-          /*ensure_single_arg=*/false,
+-          /*entry_args_same_across_replicas=*/{},
+-          /*arg_shardings=*/{}, /*arg_fe_attrs=*/{},
+-          /*arg_original_value_protos=*/{}, /*ret_shardings=*/{},
+-          /*computation=*/computation,
+-          /*implicit_operands=*/{}))) {
+-    return failure();
+-  }
+-  if (failed(SetExecutionThreadFromFunction(
+-          cast<mlir::func::FuncOp>(block.getParentOp()), computation))) {
+-    return failure();
+-  }
+-
+   std::string composite_attributes;
+   llvm::raw_string_ostream(composite_attributes)
+       << composite_op.getCompositeAttributes();
+ 
++  xla::FrontendAttributes fe_attrs =
++      CreateXlaFrontendAttributesFromOp(composite_op);
++  xla::XlaScopedFrontendAttributesAssignment assignment(builder, fe_attrs);
++  xla::XlaScopedOpMetadataAssignment op_metadata(
++      builder, mlir::mhlo::CreateOpMetadataFromLocation(
++                   composite_op, &stack_frame_indexes_builder_));
+   xla::XlaOp composite_call = xla::CompositeCall(
+-      builder, computation, operands, composite_op.getName().str(),
++      builder, lowered_computation_[decomp_func], operands,
++      composite_op.getName().str(),
+       composite_attributes, composite_op.getVersion());
+ 
+   // Use GetTupleElement for multiple outputs
 diff --git a/xla/service/spmd/shardy/shardy_xla_pass_test.cc b/xla/service/spmd/shardy/shardy_xla_pass_test.cc
-index 6a8c0e44..b31f7c91 100644
+index 6a8c0e44..c4d19f20 100644
 --- a/xla/service/spmd/shardy/shardy_xla_pass_test.cc
 +++ b/xla/service/spmd/shardy/shardy_xla_pass_test.cc
-@@ -3500,6 +3500,47 @@ TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
+@@ -3500,6 +3500,103 @@ TEST_P(ShardyXLATest, DceSinkPreservesOperandShardingAndAttributes) {
    EXPECT_EQ(add->get_frontend_attribute("_xla_other_attribute"), "keep_me");
  }
  
@@ -96,6 +227,123 @@ index 6a8c0e44..b31f7c91 100644
 +  EXPECT_EQ(comp->get_frontend_attribute("composite.name"), "rime.router");
 +}
 +
++TEST_P(ShardyXLATest, ManualComputationMultiOutputCompositePreservesManualShardings) {
++  const char* const hloString = R"(
++    HloModule manual_comp_composite_module, num_partitions=4,
++      frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["fsdp"=4]>}}
++
++    %decomp (x: f32[2,4]) -> (f32[2,2], s32[2,2], f32[2,4]) {
++      %x = f32[2,4]{1,0} parameter(0)
++      %s = f32[2,2]{1,0} slice(%x), slice={[0:2], [0:2]}
++      %idx = s32[2,2]{1,0} convert(%s)
++      ROOT %res = (f32[2,2]{1,0}, s32[2,2]{1,0}, f32[2,4]{1,0}) tuple(%s, %idx, %x)
++    }
++
++    %xla.sdy.manual_computation_body.0 (arg: f32[2,4]) -> (f32[2,2], s32[2,2]) {
++      %arg = f32[2,4]{1,0} parameter(0)
++      %comp = (f32[2,2]{1,0}, s32[2,2]{1,0}, f32[2,4]{1,0}) call(%arg),
++        to_apply=%decomp, is_composite=true,
++        frontend_attributes={composite.attributes="{top_k = 2 : i64}",composite.name="rime.router",composite.version="1"}
++      %g0 = f32[2,2]{1,0} get-tuple-element(%comp), index=0
++      %g1 = s32[2,2]{1,0} get-tuple-element(%comp), index=1
++      ROOT %t = (f32[2,2]{1,0}, s32[2,2]{1,0}) tuple(%g0, %g1)
++    }
++
++    ENTRY %main {
++      %p0 = f32[8,4]{1,0} parameter(0),
++        frontend_attributes={xla.sdy.sharding="#sdy.sharding<@mesh, [{\"fsdp\"}, {}]>"}
++      %g2l = (f32[2,4]{1,0}) custom-call(%p0), custom_call_target="xla.sdy.GlobalToLocalShape",
++        frontend_attributes={xla.sdy.in_shardings="#sdy.sharding_per_value<[<@mesh, [{\"fsdp\"}, {}]>]>",xla.sdy.manual_axes="#sdy<manual_axes{\"fsdp\"}>"}
++      %loc = f32[2,4]{1,0} get-tuple-element(%g2l), index=0
++      %call = (f32[2,2]{1,0}, s32[2,2]{1,0}) call(%loc), to_apply=%xla.sdy.manual_computation_body.0
++      %c0 = f32[2,2]{1,0} get-tuple-element(%call), index=0
++      %c1 = s32[2,2]{1,0} get-tuple-element(%call), index=1
++      ROOT %l2g = (f32[8,2]{1,0}, s32[8,2]{1,0}) custom-call(%c0, %c1), custom_call_target="xla.sdy.LocalToGlobalShape",
++        frontend_attributes={xla.sdy.manual_axes="#sdy<manual_axes{\"fsdp\"}>",xla.sdy.out_shardings="#sdy.sharding_per_value<[<@mesh, [{\"fsdp\"}, {}]>, <@mesh, [{\"fsdp\"}, {}]>]>"}
++    })";
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
++                       ParseAndReturnVerifiedModule(hloString));
++  runShardyWithSdyImport(module.get());
++
++  const HloInstruction* comp = nullptr;
++  for (const HloComputation* computation : module->computations()) {
++    for (const HloInstruction* inst : computation->instructions()) {
++      if (inst->opcode() == HloOpcode::kCall && inst->is_composite()) {
++        comp = inst;
++      }
++    }
++  }
++  ASSERT_NE(comp, nullptr);
++  EXPECT_TRUE(comp->has_sharding());
++  EXPECT_TRUE(comp->sharding().IsTuple());
++  EXPECT_TRUE(comp->sharding().IsManual());
++  for (const HloInstruction* inst : comp->to_apply()->instructions()) {
++    EXPECT_TRUE(inst->has_sharding()) << inst->ToString();
++    EXPECT_TRUE(inst->sharding().IsManual()) << inst->ToString();
++  }
++}
++
  // NOLINTEND(misc-override-with-different-visibility)
  
  INSTANTIATE_TEST_SUITE_P(
+diff --git a/xla/service/spmd/shardy/stablehlo_round_trip/shard_map_export.cc b/xla/service/spmd/shardy/stablehlo_round_trip/shard_map_export.cc
+index 4b2a9d1c..91e4c2a7 100644
+--- a/xla/service/spmd/shardy/stablehlo_round_trip/shard_map_export.cc
++++ b/xla/service/spmd/shardy/stablehlo_round_trip/shard_map_export.cc
+@@ -81,6 +81,7 @@ using ::mlir::Value;
+ using ::mlir::func::CallOp;
+ using ::mlir::func::FuncOp;
+ using ::mlir::mhlo::CopyOp;
++using ::mlir::stablehlo::CompositeOp;
+ using ::mlir::stablehlo::CustomCallOp;
+ 
+ namespace sdy = ::mlir::sdy;
+@@ -216,6 +217,12 @@ mlir::WalkResult setManualAxes(
+     CHECK(funcOp) << "Failed to lookup function: " << callOp.getCallee().str();
+     setFuncManualAxesRecursively(funcOp, manualAxes, meshOrRef, symbolTable,
+                                  parentManualCompAxes);
++  } else if (CompositeOp compositeOp = mlir::dyn_cast<CompositeOp>(op)) {
++    FuncOp funcOp = symbolTable.lookup<FuncOp>(compositeOp.getDecomposition());
++    CHECK(funcOp) << "Failed to lookup composite decomposition: "
++                  << compositeOp.getDecomposition().str();
++    setFuncManualAxesRecursively(funcOp, manualAxes, meshOrRef, symbolTable,
++                                 parentManualCompAxes);
+   }
+   return mlir::WalkResult::advance();
+ }
+diff --git a/xla/service/spmd/spmd_partitioner_test.cc b/xla/service/spmd/spmd_partitioner_test.cc
+index 1c3a8d10..7b4e91f2 100644
+--- a/xla/service/spmd/spmd_partitioner_test.cc
++++ b/xla/service/spmd/spmd_partitioner_test.cc
+@@ -505,6 +505,31 @@ ENTRY main {
+                                     op::Shape("s32[4,1]")));
+ }
+ 
++TEST_P(SpmdPartitioningTest, PartitionManualCompositeCallPreservesIsComposite) {
++  absl::string_view hlo_string = R"(
++HloModule jit_manual_composite
++
++decomp {
++  param = f32[4,2]{1,0} parameter(0), sharding={manual}
++  neg = f32[4,2]{1,0} negate(param), sharding={manual}
++  idx = s32[4,2]{1,0} convert(param), sharding={manual}
++  ROOT res = (f32[4,2]{1,0}, s32[4,2]{1,0}) tuple(neg, idx), sharding={{manual}, {manual}}
++}
++
++ENTRY main {
++  input = f32[4,2]{1,0} parameter(0), sharding={manual}
++  ROOT call = (f32[4,2]{1,0}, s32[4,2]{1,0}) call(input), to_apply=decomp,
++    is_composite=true, sharding={{manual}, {manual}},
++    frontend_attributes={composite.attributes="{k = 2 : i64}",composite.name="rime.router",composite.version="1"}
++})";
++  ASSERT_OK_AND_ASSIGN(auto module,
++                       PartitionComputation(hlo_string, /*num_devices=*/4));
++  HloInstruction* root = module->entry_computation()->root_instruction();
++  EXPECT_THAT(root, AllOf(op::Call(), op::Shape("(f32[4,2], s32[4,2])")));
++  EXPECT_TRUE(root->is_composite());
++  EXPECT_EQ(root->get_frontend_attribute("composite.name"), "rime.router");
++}
++
+ TEST_P(SpmdPartitioningTest, PartitionCallMultipleCallsites) {
+   absl::string_view hlo_string = R"(
+ HloModule jit_f

@@ -6010,6 +6010,33 @@ class CompositeTest(jtu.JaxTestCase):
       self.assertEqual(comp(x), 6.0)
       self.assertEqual(jax.jit(comp)(x), 6.0)
 
+  def test_composite_vmap(self):
+    @partial(lax.composite, name="my.pair", version=1)
+    def pair(x):
+      return x * 2.0, x + 1.0
+
+    # Staged composite inside jit, then mapped by vmap (mirrors pipelined stages).
+    staged = jax.jit(pair)
+    xs = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    y0, y1 = jax.jit(jax.vmap(staged))(xs)
+    self.assertAllClose(y0, xs * 2.0)
+    self.assertAllClose(y1, xs + 1.0)
+
+    # Nested vmap over a multi-output composite.
+    xs2 = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4)
+    z0, z1 = jax.jit(jax.vmap(jax.vmap(staged)))(xs2)
+    self.assertAllClose(z0, xs2 * 2.0)
+    self.assertAllClose(z1, xs2 + 1.0)
+
+    # Unmapped composite inside vmap preserves the stablehlo.composite op.
+    def with_unmapped(a, b):
+      p0, p1 = staged(b)
+      return a + p0, p1
+
+    lowered = jax.jit(jax.vmap(with_unmapped, in_axes=(0, None))).lower(
+        xs, jnp.arange(4, dtype=jnp.float32)).as_text()
+    self.assertIn('stablehlo.composite "my.pair"', lowered)
+
 
 class RaggedTest(jtu.JaxTestCase):
 
