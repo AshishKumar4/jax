@@ -211,6 +211,33 @@ class State:
     logger.info('Connecting to JAX distributed service on %s', coordinator_address)
     self.client.connect()
 
+    if num_processes > 1:
+      from jax._src.lib import rime_xla as _rime_xla  # pylint: disable=g-import-not-at-top
+      local_digest = _rime_xla.rime_xla_digest()
+      timeout_ms = initialization_timeout * 1000
+      self.client.key_value_set(
+          f'jax/rime_xla_digest/{process_id}', local_digest
+      )
+      all_digests = [
+          self.client.blocking_key_value_get(
+              f'jax/rime_xla_digest/{rank}', timeout_ms
+          )
+          for rank in range(num_processes)
+      ]
+      expected_digest = all_digests[0]
+      mismatched = [
+          (rank, digest)
+          for rank, digest in enumerate(all_digests)
+          if digest != expected_digest
+      ]
+      if mismatched:
+        summary = ', '.join(f'process {r}={d}' for r, d in mismatched[:4])
+        raise RuntimeError(
+            f'Mismatched librime_xla.so across hosts (process 0 has '
+            f'{expected_digest}; {summary}). '
+            'Install the same rime version on every host in the job.'
+        )
+
     self.initialize_preemption_sync_manager()
 
     if partition_index is None:

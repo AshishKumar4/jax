@@ -22,6 +22,7 @@ import pathlib
 import traceback
 from typing import Any
 
+from jax._src.lib import rime_xla as _rime_xla
 from jax._src.lib import xla_client
 import jax._src.xla_bridge as xb
 
@@ -53,12 +54,15 @@ logger = logging.getLogger(__name__)
 
 def _build() -> str | None:
   """This plugin's own build: the version of the package it is installed from
-  (jax-cuda12-pjrt's, jax-cuda13-pjrt's); None in a source tree."""
+  (jax-cuda12-pjrt's, jax-cuda13-pjrt's) plus the SHA-256 digest of the loaded
+  `librime_xla.so` (or `none`), so JAX's compilation cache invalidates across
+  Rime library upgrades without rebuilding the CUDA plugin."""
   name = pathlib.Path(__file__).resolve().parent.name
   try:
-    return importlib.metadata.version(f"jax-{name.removeprefix('xla_')}-pjrt")
+    base = importlib.metadata.version(f"jax-{name.removeprefix('xla_')}-pjrt")
   except importlib.metadata.PackageNotFoundError:
-    return None
+    base = "source"
+  return f"{base}+rime={_rime_xla.rime_xla_digest()}"
 
 
 def _get_library_path():
@@ -349,6 +353,7 @@ def _check_cuda_versions(raise_on_first_error: bool = False,
 
 def initialize():
   _load_nvidia_libraries()
+  _rime_xla.load_rime_xla()
   _import_extensions()
   path = _get_library_path()
   if path is None:
