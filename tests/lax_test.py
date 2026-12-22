@@ -6024,9 +6024,80 @@ class CompositeTest(jtu.JaxTestCase):
 
     # Nested vmap over a multi-output composite.
     xs2 = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4)
+    z0, z1 = jax.jit(jax.vmap(staged))(xs2[0])
+    self.assertAllClose(z0, xs2[0] * 2.0)
+    self.assertAllClose(z1, xs2[0] + 1.0)
     z0, z1 = jax.jit(jax.vmap(jax.vmap(staged)))(xs2)
     self.assertAllClose(z0, xs2 * 2.0)
     self.assertAllClose(z1, xs2 + 1.0)
+
+    # Size-1 mapped axis preserves stablehlo.composite without unfolding.
+    xs1 = jnp.arange(4, dtype=jnp.float32).reshape(1, 4)
+    lowered1 = jax.jit(jax.vmap(staged)).lower(xs1)
+    self.assertIn('stablehlo.composite "my.pair"', lowered1.as_text())
+    y0_1, y1_1 = lowered1.compile()(xs1)
+    self.assertAllClose(y0_1, xs1 * 2.0)
+    self.assertAllClose(y1_1, xs1 + 1.0)
+
+    # Size-1 mapped axis with mixed mapped, unmapped, and constant outputs
+    # preserves per-output mappedness (matching size > 1).
+    @partial(lax.composite, name="my.mixed")
+    def mixed_out(x, y):
+      return x * 2.0, y, jnp.ones((4,), dtype=jnp.float32)
+
+    y_unmapped = jnp.arange(4, dtype=jnp.float32) + 3.0
+    for n in (1, 2):
+      xn = jnp.arange(n * 4, dtype=jnp.float32).reshape(n, 4)
+      fn_mixed = jax.jit(
+          jax.vmap(mixed_out, in_axes=(0, None), out_axes=(0, None, None))
+      )
+      lowered_m = fn_mixed.lower(xn, y_unmapped)
+      if n == 1:
+        self.assertIn('stablehlo.composite "my.mixed"', lowered_m.as_text())
+      m0, m1, m2 = lowered_m.compile()(xn, y_unmapped)
+      self.assertAllClose(m0, xn * 2.0)
+      self.assertAllClose(m1, y_unmapped)
+      self.assertAllClose(m2, jnp.ones((4,), dtype=jnp.float32))
+
+    # Explicit mesh axis where local mapped size == 1 (pipeline stages)
+    # preserves stablehlo.composite intact inside shard_map, including mixed
+    # mapped/unmapped/constant outputs.
+    if jax.device_count() >= 2:
+      mesh = jax.sharding.Mesh(
+          np.asarray(jax.devices()[:2]),
+          ("stage",),
+          axis_types=(jax.sharding.AxisType.Explicit,),
+      )
+      xs_stage = jax.device_put(
+          jnp.arange(8, dtype=jnp.float32).reshape(2, 4),
+          jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("stage")),
+      )
+      y_rep = jax.device_put(
+          y_unmapped,
+          jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+      )
+      with jax.set_mesh(mesh):
+        fn_stage = jax.jit(jax.vmap(staged, spmd_axis_name="stage"))
+        lowered_stage = fn_stage.lower(xs_stage)
+        self.assertIn('stablehlo.composite "my.pair"', lowered_stage.as_text())
+        s0, s1 = lowered_stage.compile()(xs_stage)
+        self.assertAllClose(s0, xs_stage * 2.0)
+        self.assertAllClose(s1, xs_stage + 1.0)
+
+        fn_stage_mixed = jax.jit(
+            jax.vmap(
+                mixed_out,
+                in_axes=(0, None),
+                out_axes=(0, None, None),
+                spmd_axis_name="stage",
+            )
+        )
+        lowered_sm = fn_stage_mixed.lower(xs_stage, y_rep)
+        self.assertIn('stablehlo.composite "my.mixed"', lowered_sm.as_text())
+        sm0, sm1, sm2 = lowered_sm.compile()(xs_stage, y_rep)
+        self.assertAllClose(sm0, xs_stage * 2.0)
+        self.assertAllClose(sm1, y_unmapped)
+        self.assertAllClose(sm2, jnp.ones((4,), dtype=jnp.float32))
 
     # Unmapped composite inside vmap preserves the stablehlo.composite op.
     def with_unmapped(a, b):
