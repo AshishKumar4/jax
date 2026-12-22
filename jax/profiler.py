@@ -21,6 +21,7 @@ from jax._src.profiler import (
     ProfileOptions as ProfileOptions,
     ProfilePlane as ProfilePlane,
     ProfileSession as ProfileSession,
+    ProfilerBusyError as ProfilerBusyError,
     StepTraceAnnotation as StepTraceAnnotation,
     TraceAnnotation as TraceAnnotation,
     annotate_function as annotate_function,

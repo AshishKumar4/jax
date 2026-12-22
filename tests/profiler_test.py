@@ -292,12 +292,24 @@ class ProfilerTest(unittest.TestCase):
       with tempfile.TemporaryDirectory() as tmpdir:
         jax.profiler.start_trace(tmpdir)
         with self.assertRaisesRegex(
-          RuntimeError,
+          jax.profiler.ProfilerBusyError,
           "Profile has already been started. Only one profile may be run at a "
           "time."):
           jax.profiler.start_trace(tmpdir)
     finally:
       jax.profiler.stop_trace()
+
+  def test_native_profiler_lock_contention_raises_busy_error(self):
+    from jax._src.lib import _profiler  # pylint: disable=g-import-not-at-top
+    first = _profiler.ProfilerSession()
+    try:
+      with self.assertRaises(jax.profiler.ProfilerBusyError):
+        _profiler.ProfilerSession()
+      with tempfile.TemporaryDirectory() as tmpdir:
+        with self.assertRaises(jax.profiler.ProfilerBusyError):
+          jax.profiler.start_trace(tmpdir)
+    finally:
+      first.stop()
 
   def testProgrammaticProfilingContextManager(self):
     with tempfile.TemporaryDirectory() as tmpdir:
