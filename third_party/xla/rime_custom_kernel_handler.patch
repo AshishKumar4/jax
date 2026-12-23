@@ -6,7 +6,7 @@ index e7fda5c..f1b1b7a 100644
  # TODO: publish an official version of rules_ml_toolchain to BCR
  bazel_dep(name = "rules_ml_toolchain")
  
-+bazel_dep(name = "rime_xla", version = "0.1.6")
++bazel_dep(name = "rime_xla", version = "0.2.3")
 +
  # To calculate integrity:
  # wget -O temp_module_archive.tar.gz <archive URL>

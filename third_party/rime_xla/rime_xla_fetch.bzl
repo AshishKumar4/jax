@@ -16,23 +16,23 @@
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-_RIME_VERSION = "0.1.6"
+_RIME_VERSION = "0.2.3"
 
 _RIME_XLA_ARCHIVES = (
     (
         "rime_xla_linux_x86_64",
         "x86_64-unknown-linux-gnu",
-        "sha256-ThX63H0hZIX9E3N9TJxR9gHBM7UyZRi7jaz8IbzKp7c=",
+        "sha256-7eUbTNTkZqbIHQfo3z1P3XkzhYlgkqdxeuIKMQsIQRU=",
     ),
     (
         "rime_xla_linux_aarch64",
         "aarch64-unknown-linux-gnu",
-        "sha256-6qQm/MVjkYLW8W/09pMvvW3uFP5U3DdUzr4tVn+0rLQ=",
+        "sha256-/Lu2w+vVnJGlhpq0Q84PWCSUT12AuFEvI0Oj+IP8VLU=",
     ),
     (
         "rime_xla_macos_aarch64",
         "aarch64-apple-darwin",
-        "sha256-ZinD4TZi6awDmDq/JKYqXkr+rTbRDYAT6qam5aRg92A=",
+        "sha256-yFCxAPFjIUunifa+T21fpT+3fkfs59DpqucBJJuh5Qc=",
     ),
 )
 
