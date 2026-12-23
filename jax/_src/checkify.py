@@ -740,14 +740,13 @@ def composite_error_check(ctx: CheckifyContext, error: Error, enabled_errors,
   err_vals, err_tree = jtu.tree_flatten(error)
   in_avals = tuple(map(core.typeof, [*err_vals, *invals]))
   sub_ctx = CheckifyContext(ctx.current_code)
-  checked_jaxpr, _, error_effects = jaxpr_to_checkify_jaxpr(
-      sub_ctx, call_jaxpr, enabled_errors, err_tree, *in_avals)
-  num_err = len(err_vals)
-  if (sub_ctx.current_code == ctx.current_code
-      and error_effects == set(error._pred.keys())
-      and list(checked_jaxpr.outvars[:num_err]) == list(checked_jaxpr.invars[:num_err])):
-    # Preserve check-free composite calls with their exact signature so
-    # downstream composite rewriters keep matching them intact.
+  jaxpr_to_checkify_jaxpr(sub_ctx, call_jaxpr, enabled_errors, err_tree, *in_avals)
+  if sub_ctx.current_code == ctx.current_code:
+    # Every check takes a code, however deep it is nested: the decomposition
+    # makes none, so the call keeps its exact signature and downstream composite
+    # rewriters match it. Whether its error comes out in the variables it went in
+    # by says nothing: a scan or a custom rule in it passes the error through new
+    # ones.
     return error, lax_internal.composite_p.bind(
         *invals, call_jaxpr=call_jaxpr, **params)
   return checkify_jaxpr(ctx, call_jaxpr, enabled_errors, error, *invals)

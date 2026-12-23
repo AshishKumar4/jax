@@ -1895,6 +1895,45 @@ class AssertPrimitiveTests(jtu.JaxTestCase):
     self.assertIsNotNone(err.get())
     self.assertIn("division by zero", err.get())
 
+  @parameterized.named_parameters(
+      ("custom_jvp", lambda x: jax.nn.relu(x)),
+      ("custom_vjp", lambda x: _identity_vjp(x)),
+      ("scan", lambda x: jax.lax.scan(lambda c, v: (c + v, c), x[0], x)[1]),
+      ("cond", lambda x: jax.lax.cond(x[0] > 0, jnp.sin, jnp.cos, x)),
+      ("while", lambda x: jax.lax.while_loop(lambda c: c[0] < 9, lambda c: c + 1, x)),
+      ("jit", lambda x: jax.jit(jnp.tanh)(x)),
+      ("remat", lambda x: jax.checkpoint(jnp.tanh)(x)),
+  )
+  def test_composite_without_checks_is_kept_whatever_it_nests(self, nested):
+    def f(x):
+      checkify.check(jnp.all(x > -100.0), "prior check")
+      return jax.lax.composite(nested, name="test.nested", version=1)(x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    checked = jax.jit(checkify.checkify(f, errors=checkify.user_checks))
+    self.assertIn('stablehlo.composite "test.nested"', checked.lower(x).as_text())
+    err, out = checked(x)
+    self.assertIsNone(err.get())
+    self.assertArraysEqual(out, nested(x))
+
+    def step(carry, v):
+      checkify.check(v < 3.0, "nested check")
+      return carry + nested(x).sum(), v
+
+    def f_checked(x):
+      return jax.lax.composite(lambda x: jax.lax.scan(step, 0.0, x)[0],
+                               name="test.nested_check", version=1)(x)
+
+    err, _ = jax.jit(checkify.checkify(f_checked, errors=checkify.user_checks))(x)
+    self.assertStartsWith(err.get(), "nested check")
+
+
+@jax.custom_vjp
+def _identity_vjp(x):
+  return x
+
+_identity_vjp.defvjp(lambda x: (x, None), lambda _, g: (g,))
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
