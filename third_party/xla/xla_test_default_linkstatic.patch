@@ -1,0 +1,14 @@
+diff --git a/xla/tsl/platform/default/build_config.bzl b/xla/tsl/platform/default/build_config.bzl
+index 1111111..2222222 100644
+--- a/xla/tsl/platform/default/build_config.bzl
++++ b/xla/tsl/platform/default/build_config.bzl
+@@ -483,6 +483,9 @@ def strict_cc_test(
+       **kwargs: Other arguments to pass to the test.
+     """
+ 
++    if linkstatic == None:
++        linkstatic = True
++
+     if args == None:
+         args = []
+ 
