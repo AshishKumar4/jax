@@ -6406,3 +6406,33 @@ index c456252..f622e0e 100644
   private:
    std::string path_to_ptxas_;
    std::string path_to_nvlink_;
+diff --git a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
+--- a/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
++++ b/xla/backends/gpu/runtime/command_buffer_conversion_pass.cc
+@@ -207,11 +207,13 @@ std::optional<DebugOptions::CommandBufferCmdType> GetCommandBufferCmdType(
+     case Thunk::Kind::kHostExecuteStart:
+     case Thunk::Kind::kHostExecuteDone:
+       return DebugOptions::HOST_EXECUTE;
+     case Thunk::kCustomKernel:
+     case Thunk::kKernel:
++    case Thunk::kMemset32BitValue:
++    case Thunk::kMemzero:
+     case Thunk::kPartitionId:
+     case Thunk::kReplicaId:
+       return DebugOptions::FUSION;
+     case Thunk::kCollectiveKernel:
+       return DebugOptions::COLLECTIVES_KERNEL;
+     case Thunk::kRaggedAllToAll: {
+@@ -525,10 +527,12 @@ bool LocalityThunkIsStreamCapturable(const Thunk& thunk,
+   // Other kinds leave the complete locality region on the op-by-op path.
+   switch (thunk.kind()) {
+     case Thunk::kKernel:
+     case Thunk::kCustomKernel:
+     case Thunk::kCopy:
++    case Thunk::kMemset32BitValue:
++    case Thunk::kMemzero:
+     case Thunk::kGemm:
+     case Thunk::kCublasLtMatmul:
+     case Thunk::kCuDnn:
+     case Thunk::kConvolution:
+       return true;

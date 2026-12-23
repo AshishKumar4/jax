@@ -2,7 +2,7 @@ diff --git a/xla/hlo/transforms/collectives/BUILD b/xla/hlo/transforms/collectiv
 index 527d162..54dd27f 100644
 --- a/xla/hlo/transforms/collectives/BUILD
 +++ b/xla/hlo/transforms/collectives/BUILD
-@@ -1099,13 +1099,14 @@ cc_library(
+@@ -1099,13 +1099,13 @@ cc_library(
      srcs = ["while_loop_all_reduce_code_motion.cc"],
      hdrs = ["while_loop_all_reduce_code_motion.h"],
      deps = [
@@ -10,7 +10,6 @@ index 527d162..54dd27f 100644
          ":while_loop_all_reduce_code_motion_setup",
          "//xla:literal",
          "//xla:literal_util",
-+        "//xla:primitive_util",
          "//xla:shape_util",
          "//xla:status_macros",
          "//xla:xla_data_proto_cc",
@@ -18,7 +17,7 @@ index 527d162..54dd27f 100644
          "//xla/core/collectives:reduction_kind",
          "//xla/hlo/analysis:hlo_replication_analysis",
          "//xla/hlo/analysis:while_loop_analysis",
-@@ -1121,6 +1122,7 @@ cc_library(
+@@ -1121,6 +1121,7 @@ cc_library(
          "@com_google_absl//absl/container:flat_hash_map",
          "@com_google_absl//absl/container:flat_hash_set",
          "@com_google_absl//absl/container:inlined_vector",
