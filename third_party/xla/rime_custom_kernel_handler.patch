@@ -4470,7 +4470,7 @@ new file mode 100644
 index 0000000..ad9e166
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/wrong_abi_rime_xla_stub.cc
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,46 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -4485,6 +4485,10 @@ index 0000000..ad9e166
 +
 +#include <stddef.h>
 +#include <stdint.h>
++
++#if defined(__GNUC__) || defined(__clang__)
++#pragma GCC visibility push(default)
++#endif
 +
 +#include "rime_xla.h"
 +
@@ -4509,6 +4513,10 @@ index 0000000..ad9e166
 +void rime_xla_free_buf(RimeXlaBuf) {}
 +
 +}  // extern "C"
++
++#if defined(__GNUC__) || defined(__clang__)
++#pragma GCC visibility pop
++#endif
 diff --git a/xla/backends/gpu/thunk_emitter/BUILD b/xla/backends/gpu/thunk_emitter/BUILD
 index bc1add0..19a2f89 100644
 --- a/xla/backends/gpu/thunk_emitter/BUILD
