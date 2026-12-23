@@ -1927,6 +1927,97 @@ class AssertPrimitiveTests(jtu.JaxTestCase):
     err, _ = jax.jit(checkify.checkify(f_checked, errors=checkify.user_checks))(x)
     self.assertStartsWith(err.get(), "nested check")
 
+  def test_composite_shard_map_error_and_empty_check_error(self):
+    mesh = jtu.create_mesh((2,), ("d",))
+    spec = P("d")
+    scan_comp = lambda y: jax.lax.composite(
+        lambda t: jax.lax.scan(lambda c, v: (c + v, c), t[0], t)[1],
+        name="test.scan_after_shmap",
+        version=1,
+    )(y)
+
+    def shmap_checked(x):
+      def body(s):
+        checkify.check(jnp.all(s > 0.0), "shard positive")
+        return s
+      return jax.shard_map(
+          body, mesh=mesh, in_specs=spec, out_specs=spec
+      )(x)
+
+    # Batched shard_map error -> check-free composite -> scalar user check.
+    def f_after(x):
+      y = scan_comp(shmap_checked(x))
+      checkify.check(jnp.all(y < 10.0), "after")
+      return y
+
+    ps = NamedSharding(mesh, spec)
+    good = jax.device_put(jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32), ps)
+    bad_shard = jax.device_put(jnp.array([1.0, 1.0, -1.0, 1.0], dtype=jnp.float32), ps)
+    bad_after = jax.device_put(jnp.array([1.0, 20.0, 3.0, 4.0], dtype=jnp.float32), ps)
+
+    checked_after = jax.jit(checkify.checkify(f_after, errors=checkify.user_checks))
+    self.assertIn('stablehlo.composite "test.scan_after_shmap"',
+                  checked_after.lower(good).as_text())
+    err, _ = checked_after(good)
+    self.assertIsNone(err.get())
+    err, _ = checked_after(bad_shard)
+    self.assertStartsWith(err.get(), "shard positive")
+    err, _ = checked_after(bad_after)
+    self.assertStartsWith(err.get(), "after")
+
+    # Distinct effect type after shard_map (user check -> div check) keeps uniform rank.
+    def f_distinct(x):
+      y = scan_comp(shmap_checked(x))
+      return 1.0 / (y - 4.0)
+
+    checked_distinct = jax.jit(
+        checkify.checkify(f_distinct, errors=checkify.user_checks | checkify.div_checks))
+    err, _ = checked_distinct(bad_shard)
+    self.assertStartsWith(err.get(), "shard positive")
+    err, _ = checked_distinct(good)
+    self.assertIn("division by zero", err.get())
+
+    # Terminal shard_map error followed by check-free composite stays indexed.
+    checked_terminal = jax.jit(
+        checkify.checkify(lambda x: scan_comp(shmap_checked(x)), errors=checkify.user_checks))
+    err, _ = checked_terminal(bad_shard)
+    self.assertIn("at mapped index 1: shard positive", err.get())
+
+    # check_error on an empty Error inside a composite leaves no dangling check_p.
+    def decomp_empty_check_error(x):
+      err, y = checkify.checkify(lambda t: t + 1.0)(x)
+      checkify.check_error(err)
+      return jax.lax.scan(lambda c, v: (c + v, c), y[0], y)[1]
+
+    def f_empty(x):
+      checkify.check(jnp.all(x > -100.0), "prior")
+      return jax.lax.composite(
+          decomp_empty_check_error, name="test.empty_check_error", version=1)(x)
+
+    x = jnp.arange(4, dtype=jnp.float32)
+    checked_empty = jax.jit(checkify.checkify(f_empty, errors=checkify.user_checks))
+    self.assertIn('stablehlo.composite "test.empty_check_error"',
+                  checked_empty.lower(x).as_text())
+    err, out = checked_empty(x)
+    self.assertIsNone(err.get())
+    self.assertArraysEqual(out, decomp_empty_check_error(x))
+
+    # Nested div / nan inside a composite still surface under all_checks.
+    def f_scan_div(x):
+      return jax.lax.composite(
+          lambda t: jax.lax.scan(lambda c, v: (c + 1.0 / v, v), jnp.float32(0.0), t)[0],
+          name="test.scan_div", version=1)(x)
+    err, _ = jax.jit(checkify.checkify(f_scan_div, errors=checkify.all_checks))(
+        jnp.array([1.0, 0.0], dtype=jnp.float32))
+    self.assertIn("division by zero", err.get())
+
+    def f_jit_nan(x):
+      return jax.lax.composite(
+          lambda t: jax.jit(jnp.log)(t), name="test.jit_nan", version=1)(x)
+    err, _ = jax.jit(checkify.checkify(f_jit_nan, errors=checkify.all_checks))(
+        jnp.array([-1.0, 1.0], dtype=jnp.float32))
+    self.assertIn("nan", err.get().lower())
+
 
 @jax.custom_vjp
 def _identity_vjp(x):

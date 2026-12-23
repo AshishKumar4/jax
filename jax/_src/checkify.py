@@ -327,6 +327,8 @@ def assert_func(ctx: CheckifyContext, error: Error, pred: Bool,
   return update_error(error, pred, np.int32(code), {code: new_metadata}, new_payload, effect_type)
 
 def update_error(error, pred, code, metadata, payload, effect_type):
+  if not np.shape(pred) and any(map(np.shape, error._pred.values())):
+    error = _reduce_any_error(error)
   err_of_type = error._pred.get(effect_type, False)
   out_err = err_of_type | pred
   out_code = lax.select(err_of_type, error._code.get(effect_type, _INACTIVE_CODE), code)
@@ -1287,7 +1289,7 @@ def check_discharge_rule(ctx: CheckifyContext, error, enabled_errors, *args,
   # size the slice by the largest live code, not by the entry count.
   num_codes = max(new_error._metadata, default=-1) + 1
   offset = ctx.current_code
-  ctx.advance(num_codes)
+  ctx.advance(max(num_codes, 1) if new_error._pred else num_codes)
   if offset:
     new_codes = {
         eff: lax.add(c, np.asarray(offset, dtype=c.dtype))
@@ -1460,6 +1462,8 @@ def _check(pred, msg, debug, *fmt_args, **fmt_kwargs):
   _check_error(error, debug=debug)
 
 def _check_error(error, *, debug=False):
+  if not error._pred:
+    return
   if any(map(np.shape, error._pred.values())):
     error = _reduce_any_error(error)
   err_args, tree_def = tree_flatten(error)
