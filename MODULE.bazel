@@ -378,6 +378,11 @@ archive_override(
         # across `SpmdPartitioningVisitor::HandleCall` lives in `rime_hlo_pass.patch`).
         # Delete when upstream preserves multi-output composites across Shardy manual computation and SPMD.
         "//third_party:xla/xla_composite_flatten_shardy.patch",
+        # Honor `strict_cc_test`'s default `linkstatic = True` when `xla_test` forwards
+        # `linkstatic = None`, so `xla_test` targets (such as `command_buffer_conversion_pass_test`)
+        # link statically under JAX's POSIX `-fvisibility=hidden` copt.
+        # Delete when upstream `strict_cc_test` handles `linkstatic == None`.
+        "//third_party:xla/xla_test_default_linkstatic.patch",
     ],
 )
 
