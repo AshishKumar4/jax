@@ -146,7 +146,7 @@ index c0d7fea..62b6c4b 100644
            std::make_unique<DependencyHloOrdering>(tester->module_.get()),
            &BufferSizeBytes, &tester->alias_info_,
 -          [](LogicalBuffer::Color) { return 0; },
-+          [](LogicalBuffer::Color) { return 64; },
++          [](LogicalBuffer::Color) { return 256; },
            BufferAssigner::Options{/*allocate_buffers_for_constants=*/true}));
  
    ABSL_ASSIGN_OR_RETURN(
@@ -250,7 +250,7 @@ new file mode 100644
 index 0000000..47b0e73
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/BUILD
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,173 @@
 +# Copyright 2026 The Dew Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -306,12 +306,14 @@ index 0000000..47b0e73
 +        "//xla:shape_util",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_emitter_context",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_utils",
++        "//xla/backends/gpu/runtime:memset_thunk",
 +        "//xla/backends/gpu/runtime:thunk",
 +        "//xla/backends/gpu/target_lowering:ptx_compile_options_from_debug_options",
 +        "//xla/codegen/emitters:kernel_arguments",
 +        "//xla/ffi:attributes",
 +        "//xla/hlo/ir:hlo",
 +        "//xla/service:buffer_allocation",
++        "//xla/service:shaped_slice",
 +        "//xla/stream_executor:kernel_args_packing_spec",
 +        "//xla/stream_executor:kernel_spec",
 +        "//xla/stream_executor:launch_dim",
@@ -380,6 +382,7 @@ index 0000000..47b0e73
 +        "//xla/backends/gpu/runtime:command_buffer_conversion_pass",
 +        "//xla/backends/gpu/runtime:command_buffer_thunk",
 +        "//xla/backends/gpu/runtime:custom_kernel_thunk",
++        "//xla/backends/gpu/runtime:memset_thunk",
 +        "//xla/backends/gpu/runtime:sequential_thunk",
 +        "//xla/backends/gpu/runtime:thunk",
 +        "//xla/backends/gpu/runtime:thunk_pass_pipeline",
@@ -426,7 +429,7 @@ new file mode 100644
 index 0000000..571a057
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,647 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -441,8 +444,12 @@ index 0000000..571a057
 +#include <cstddef>
 +#include <cstdint>
 +#include <cstring>
++#include <limits>
++#include <map>
++#include <memory>
 +#include <optional>
 +#include <string>
++#include <tuple>
 +#include <utility>
 +#include <vector>
 +
@@ -456,12 +463,14 @@ index 0000000..571a057
 +#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 +#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_utils.h"
 +#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
++#include "xla/backends/gpu/runtime/memset_thunk.h"
 +#include "xla/backends/gpu/runtime/thunk.h"
 +#include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 +#include "xla/codegen/emitters/kernel_arguments.h"
 +#include "xla/ffi/attributes.h"
 +#include "xla/hlo/ir/hlo_instructions.h"
 +#include "xla/service/buffer_allocation.h"
++#include "xla/service/shaped_slice.h"
 +#include "xla/shape_util.h"
 +#include "xla/stream_executor/cuda/compilation_options.h"
 +#include "xla/stream_executor/cuda/compilation_provider.h"
@@ -476,7 +485,6 @@ index 0000000..571a057
 +
 +namespace se = ::stream_executor;
 +
-+#if RIME_XLA_ABI_VERSION >= 3
 +absl::StatusOr<se::gpu::TmaDescriptor::TmaInterleave> ToTmaInterleave(
 +    uint8_t value) {
 +  switch (value) {
@@ -537,7 +545,6 @@ index 0000000..571a057
 +          absl::StrCat("Unknown Rime TMA float OOB fill tag ", value));
 +  }
 +}
-+#endif
 +
 +absl::StatusOr<std::vector<ShapeIndex>> ResultLeafIndices(
 +    const HloCustomCallInstruction& instr) {
@@ -577,6 +584,9 @@ index 0000000..571a057
 +  }
 +  return out;
 +}
++
++enum class SlotKind : uint8_t { kOperand = 0, kResult = 1, kScratch = 2 };
++using SlotKey = std::tuple<SlotKind, uint32_t, uint64_t>;
 +
 +}  // namespace
 +
@@ -653,6 +663,11 @@ index 0000000..571a057
 +  req.results.reserve(result_indices.size());
 +  std::vector<BufferAllocation::Slice> result_slices;
 +  result_slices.reserve(result_indices.size());
++  std::vector<Shape> result_shapes;
++  result_shapes.reserve(result_indices.size());
++  std::vector<bool> operand_is_aliased(operand_slices.size(), false);
++  std::vector<std::optional<uint32_t>> alias_operand_of_result(
++      result_indices.size(), std::nullopt);
 +  for (size_t r_idx = 0; r_idx < result_indices.size(); ++r_idx) {
 +    ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
 +                          ctx.GetResultAllocationSlice(result_indices[r_idx]));
@@ -676,6 +691,10 @@ index 0000000..571a057
 +      if (operand_slices[o_idx] == slice) {
 +        req.output_aliases.push_back(
 +            {static_cast<uint32_t>(r_idx), static_cast<uint32_t>(o_idx)});
++        operand_is_aliased[o_idx] = true;
++        if (!alias_operand_of_result[r_idx].has_value()) {
++          alias_operand_of_result[r_idx] = static_cast<uint32_t>(o_idx);
++        }
 +      } else if (operand_slices[o_idx].OverlapsWith(slice)) {
 +        return absl::InvalidArgumentError(absl::StrCat(
 +            "Rime result ", r_idx, " partially overlaps operand ", o_idx,
@@ -683,6 +702,35 @@ index 0000000..571a057
 +      }
 +    }
 +    result_slices.push_back(slice);
++    result_shapes.push_back(res_shape);
++  }
++
++  ABSL_ASSIGN_OR_RETURN(int64_t num_scratch, NumScratchBuffers(instr));
++  std::vector<BufferAllocation::Slice> scratch_slices;
++  scratch_slices.reserve(static_cast<size_t>(num_scratch));
++  for (int64_t s = 0; s < num_scratch; ++s) {
++    ABSL_ASSIGN_OR_RETURN(ShapeIndex s_idx, ScratchShapeIndex(instr, s));
++    ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
++                          ctx.GetResultAllocationSlice(s_idx));
++    for (size_t o_idx = 0; o_idx < operand_slices.size(); ++o_idx) {
++      if (operand_slices[o_idx].OverlapsWith(slice)) {
++        return absl::InvalidArgumentError(absl::StrCat(
++            "Rime scratch ", s, " overlaps operand ", o_idx));
++      }
++    }
++    for (size_t r_idx = 0; r_idx < result_slices.size(); ++r_idx) {
++      if (result_slices[r_idx].OverlapsWith(slice)) {
++        return absl::InvalidArgumentError(absl::StrCat(
++            "Rime scratch ", s, " overlaps result ", r_idx));
++      }
++    }
++    for (size_t prev_s = 0; prev_s < scratch_slices.size(); ++prev_s) {
++      if (scratch_slices[prev_s].OverlapsWith(slice)) {
++        return absl::InvalidArgumentError(absl::StrCat(
++            "Rime scratch ", s, " overlaps scratch ", prev_s));
++      }
++    }
++    scratch_slices.push_back(slice);
 +  }
 +
 +  // Always emit verified PTX from librime_xla.so under the active provider's
@@ -700,212 +748,332 @@ index 0000000..571a057
 +        status, "rime_xla_compile_kernel", err);
 +  }
 +
-+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_args,
-+                        ctx.CreateKernelArguments());
++  if (compiled.launches.empty()) {
++    return absl::InternalError("Rime compile returned zero launches");
++  }
++  if (compiled.scratch_buffers.size() != scratch_slices.size()) {
++    return absl::InternalError(absl::StrCat(
++        "Rime compile returned ", compiled.scratch_buffers.size(),
++        " scratch buffer(s), but HLO custom call allocated ",
++        scratch_slices.size()));
++  }
++  for (size_t s = 0; s < compiled.scratch_buffers.size(); ++s) {
++    const rime::xla_wire::ScratchBufferSpec& spec = compiled.scratch_buffers[s];
++    const BufferAllocation::Slice& slice = scratch_slices[s];
++    if (spec.size_bytes > static_cast<uint64_t>(slice.size())) {
++      return absl::InternalError(absl::StrCat(
++          "Rime scratch ", s, " requires ", spec.size_bytes,
++          " B, but allocation slice is ", slice.size(), " B"));
++    }
++    if (spec.align_bytes == 0 ||
++        (spec.align_bytes & (spec.align_bytes - 1u)) != 0 ||
++        spec.align_bytes > rime::xla_wire::kMaxScratchAlignBytes) {
++      return absl::InternalError(absl::StrCat(
++          "Rime scratch ", s, " has invalid alignment ", spec.align_bytes));
++    }
++    if ((slice.offset() % static_cast<int64_t>(spec.align_bytes)) != 0) {
++      return absl::InternalError(absl::StrCat(
++          "Rime scratch ", s, " allocation offset ", slice.offset(),
++          " is not aligned to ", spec.align_bytes, " B"));
++    }
++  }
 +
-+  se::KernelArgsPackingSpec packing_spec;
-+#if RIME_XLA_ABI_VERSION >= 2
-+  for (const rime::xla_wire::KernelArgBinding& binding :
-+       compiled.arg_bindings) {
-+    switch (binding.kind) {
-+      case rime::xla_wire::KernelArgBindingKind::kOperand: {
-+        const uint32_t idx = static_cast<uint32_t>(binding.value);
-+        if (idx >= static_cast<uint32_t>(instr.operand_count())) {
-+          return absl::InternalError(absl::StrCat(
-+              "Rime operand binding index ", idx, " out of range (",
-+              instr.operand_count(), " operands)"));
++  auto canonical_result_slot = [&](uint32_t res_idx) -> SlotKey {
++    if (alias_operand_of_result[res_idx].has_value()) {
++      return SlotKey{SlotKind::kOperand, *alias_operand_of_result[res_idx], 0u};
++    }
++    return SlotKey{SlotKind::kResult, res_idx, 0u};
++  };
++
++  ThunkSequence thunks;
++  for (const rime::xla_wire::KernelLaunchSpec& launch : compiled.launches) {
++    if (launch.entry_symbol.empty() || launch.payload_bytes.empty()) {
++      return absl::InternalError(
++          "Rime compile returned empty entry_symbol or kernel payload");
++    }
++    if (launch.payload_kind == rime::xla_wire::PayloadKind::kPtx &&
++        std::memchr(launch.payload_bytes.data(), '\0',
++                    launch.payload_bytes.size()) != nullptr) {
++      return absl::InternalError(
++          "Rime compile returned PTX payload containing embedded NUL byte");
++    }
++    if (launch.grid_dims[0] == 0 || launch.grid_dims[1] == 0 ||
++        launch.grid_dims[2] == 0 || launch.block_dims[0] == 0 ||
++        launch.block_dims[1] == 0 || launch.block_dims[2] == 0) {
++      return absl::InternalError(
++          "Rime compile returned zero grid or block launch dimension");
++    }
++
++    // 1. Zero any declared scratch sub-regions before this launch.
++    for (const rime::xla_wire::ScratchZeroRegion& zr :
++         launch.zeroed_scratch_regions) {
++      if (zr.scratch_index >= scratch_slices.size()) {
++        return absl::InternalError(absl::StrCat(
++            "Rime zeroed scratch index ", zr.scratch_index, " out of range (",
++            scratch_slices.size(), " scratch buffers)"));
++      }
++      const rime::xla_wire::ScratchBufferSpec& spec =
++          compiled.scratch_buffers[zr.scratch_index];
++      if (zr.size_bytes == 0 || zr.offset_bytes > spec.size_bytes ||
++          zr.size_bytes > spec.size_bytes - zr.offset_bytes ||
++          zr.offset_bytes >
++              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
++          zr.size_bytes >
++              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
++        return absl::InternalError(absl::StrCat(
++            "Rime zeroed scratch region [", zr.offset_bytes, ", +",
++            zr.size_bytes, ") out of bounds for scratch ", zr.scratch_index,
++            " (", spec.size_bytes, " B)"));
++      }
++      const BufferAllocation::Slice& base = scratch_slices[zr.scratch_index];
++      BufferAllocation::Slice sub_slice(
++          base.allocation(),
++          base.offset() + static_cast<int64_t>(zr.offset_bytes),
++          static_cast<int64_t>(zr.size_bytes), U8);
++      Shape sub_shape = ShapeUtil::MakeShapeWithDescendingLayout(
++          U8, {static_cast<int64_t>(zr.size_bytes)});
++      thunks.Emplace<MemzeroThunk>(ctx.GenerateThunkInfo(),
++                                   ShapedSlice{sub_slice, sub_shape});
++    }
++
++    // 2. Build per-launch KernelArguments and KernelArgsPackingSpec so each
++    //    launch binds only the operand/result/scratch slices it accesses (with
++    //    exact sub-slice byte offsets and read/write BufferUses for CUDA Graph
++    //    dependency ordering across sequential launches).
++    std::vector<emitters::KernelArgument> launch_args;
++    std::map<SlotKey, int64_t> slot_to_pos;
++    auto intern_slot = [&](SlotKey key, const Shape& shape,
++                           const BufferAllocation::Slice& slice, bool written,
++                           bool aliased) -> int64_t {
++      auto [it, inserted] =
++          slot_to_pos.emplace(key, static_cast<int64_t>(launch_args.size()));
++      if (inserted) {
++        emitters::KernelArgument arg(shape, slice);
++        arg.set_written(written);
++        arg.set_invariant(!written);
++        arg.set_aliased(aliased);
++        arg.set_slice_index(it->second);
++        launch_args.push_back(std::move(arg));
++      } else if (written) {
++        launch_args[static_cast<size_t>(it->second)].set_written(true);
++        launch_args[static_cast<size_t>(it->second)].set_invariant(false);
++      }
++      return it->second;
++    };
++
++    se::KernelArgsPackingSpec packing_spec;
++    for (const rime::xla_wire::KernelArgBinding& binding :
++         launch.arg_bindings) {
++      switch (binding.kind) {
++        case rime::xla_wire::KernelArgBindingKind::kOperand: {
++          const uint32_t idx = static_cast<uint32_t>(binding.value);
++          if (idx >= operand_slices.size()) {
++            return absl::InternalError(absl::StrCat(
++                "Rime operand binding index ", idx, " out of range (",
++                operand_slices.size(), " operands)"));
++          }
++          int64_t pos = intern_slot(
++              SlotKey{SlotKind::kOperand, idx, 0u},
++              instr.operand(static_cast<int64_t>(idx))->shape(),
++              operand_slices[idx], /*written=*/operand_is_aliased[idx],
++              /*aliased=*/operand_is_aliased[idx]);
++          packing_spec.AddAddressArgument(pos);
++          break;
 +        }
-+        ABSL_ASSIGN_OR_RETURN(
-+            int64_t pos,
-+            kernel_args.PositionOfOperand(static_cast<int64_t>(idx)));
-+        packing_spec.AddAddressArgument(pos);
-+        break;
-+      }
-+      case rime::xla_wire::KernelArgBindingKind::kResult: {
-+        const uint32_t idx = static_cast<uint32_t>(binding.value);
-+        if (idx >= result_indices.size()) {
-+          return absl::InternalError(absl::StrCat(
-+              "Rime result binding index ", idx, " out of range (",
-+              result_indices.size(), " results)"));
++        case rime::xla_wire::KernelArgBindingKind::kResult: {
++          const uint32_t idx = static_cast<uint32_t>(binding.value);
++          if (idx >= result_slices.size()) {
++            return absl::InternalError(absl::StrCat(
++                "Rime result binding index ", idx, " out of range (",
++                result_slices.size(), " results)"));
++          }
++          const bool aliased = alias_operand_of_result[idx].has_value();
++          int64_t pos = intern_slot(canonical_result_slot(idx),
++                                    result_shapes[idx], result_slices[idx],
++                                    /*written=*/true, /*aliased=*/aliased);
++          packing_spec.AddAddressArgument(pos);
++          break;
 +        }
-+        ABSL_ASSIGN_OR_RETURN(
-+            int64_t pos, kernel_args.PositionOfResult(result_indices[idx]));
-+        packing_spec.AddAddressArgument(pos);
-+        break;
-+      }
-+      case rime::xla_wire::KernelArgBindingKind::kScalarU32:
-+      case rime::xla_wire::KernelArgBindingKind::kScalarF32Bits: {
-+        packing_spec.AddConstantArgument<uint32_t>(
-+            static_cast<uint32_t>(binding.value));
-+        break;
-+      }
-+      case rime::xla_wire::KernelArgBindingKind::kScalarU64:
-+      case rime::xla_wire::KernelArgBindingKind::kScalarF64Bits: {
-+        packing_spec.AddConstantArgument<uint64_t>(binding.value);
-+        break;
++        case rime::xla_wire::KernelArgBindingKind::kScratch: {
++          const uint32_t idx = static_cast<uint32_t>(binding.value);
++          const uint64_t byte_off = binding.byte_offset;
++          if (idx >= scratch_slices.size()) {
++            return absl::InternalError(absl::StrCat(
++                "Rime scratch binding index ", idx, " out of range (",
++                scratch_slices.size(), " scratch buffers)"));
++          }
++          const rime::xla_wire::ScratchBufferSpec& spec =
++              compiled.scratch_buffers[idx];
++          if (byte_off >= spec.size_bytes ||
++              (byte_off % static_cast<uint64_t>(spec.align_bytes)) != 0 ||
++              byte_off >
++                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
++            return absl::InternalError(absl::StrCat(
++                "Rime scratch ", idx, " byte_offset ", byte_off,
++                " invalid for size ", spec.size_bytes, " B / align ",
++                spec.align_bytes, " B"));
++          }
++          const BufferAllocation::Slice& base = scratch_slices[idx];
++          const int64_t sub_size =
++              static_cast<int64_t>(spec.size_bytes) -
++              static_cast<int64_t>(byte_off);
++          BufferAllocation::Slice sub_slice(
++              base.allocation(),
++              base.offset() + static_cast<int64_t>(byte_off), sub_size, U8);
++          Shape sub_shape =
++              ShapeUtil::MakeShapeWithDescendingLayout(U8, {sub_size});
++          int64_t pos = intern_slot(
++              SlotKey{SlotKind::kScratch, idx, byte_off},
++              sub_shape, sub_slice, /*written=*/true, /*aliased=*/false);
++          packing_spec.AddAddressArgument(pos);
++          break;
++        }
++        case rime::xla_wire::KernelArgBindingKind::kScalarU32:
++        case rime::xla_wire::KernelArgBindingKind::kScalarF32Bits: {
++          packing_spec.AddConstantArgument<uint32_t>(
++              static_cast<uint32_t>(binding.value));
++          break;
++        }
++        case rime::xla_wire::KernelArgBindingKind::kScalarU64:
++        case rime::xla_wire::KernelArgBindingKind::kScalarF64Bits: {
++          packing_spec.AddConstantArgument<uint64_t>(binding.value);
++          break;
++        }
 +      }
 +    }
-+  }
-+#else
-+  for (const rime::xla_wire::BufferBinding& binding :
-+       compiled.buffer_arg_bindings) {
-+    int64_t pos = -1;
-+    if (binding.kind == rime::xla_wire::BufferBindingKind::kOperand) {
-+      if (binding.index >= static_cast<uint32_t>(instr.operand_count())) {
++
++    // 3. Zero any declared whole-output buffers before this launch.
++    std::vector<int64_t> zeroed_indices;
++    zeroed_indices.reserve(launch.zeroed_output_indices.size());
++    for (uint32_t res_idx : launch.zeroed_output_indices) {
++      if (res_idx >= result_slices.size()) {
 +        return absl::InternalError(absl::StrCat(
-+            "Rime operand binding index ", binding.index, " out of range (",
-+            instr.operand_count(), " operands)"));
++            "Rime zeroed_output_index ", res_idx, " out of range (",
++            result_slices.size(), " results)"));
 +      }
++      auto it = slot_to_pos.find(canonical_result_slot(res_idx));
++      if (it != slot_to_pos.end()) {
++        zeroed_indices.push_back(it->second);
++      } else {
++        thunks.Emplace<MemzeroThunk>(
++            ctx.GenerateThunkInfo(),
++            ShapedSlice{result_slices[res_idx], result_shapes[res_idx]});
++      }
++    }
++
++    // 4. Bind TMA tensor-map descriptors to this launch's KernelArguments slots.
++    se::gpu::TmaMetadata tma_metadata;
++    for (const rime::xla_wire::TmaDescriptorBinding& td :
++         launch.tma_descriptors) {
++      SlotKey key;
++      if (!td.is_result) {
++        if (td.buffer_index >= operand_slices.size()) {
++          return absl::InternalError(absl::StrCat(
++              "Rime TMA operand index ", td.buffer_index, " out of range (",
++              operand_slices.size(), " operands)"));
++        }
++        key = SlotKey{SlotKind::kOperand, td.buffer_index, 0u};
++      } else {
++        if (td.buffer_index >= result_slices.size()) {
++          return absl::InternalError(absl::StrCat(
++              "Rime TMA result index ", td.buffer_index, " out of range (",
++              result_slices.size(), " results)"));
++        }
++        key = canonical_result_slot(td.buffer_index);
++      }
++      auto it = slot_to_pos.find(key);
++      if (it == slot_to_pos.end()) {
++        return absl::InternalError(absl::StrCat(
++            "Rime TMA descriptor for ", td.is_result ? "result " : "operand ",
++            td.buffer_index, " is not bound in arg_bindings"));
++      }
++      const int64_t pos = it->second;
++      if (tma_metadata.arg_index_to_tma_info.contains(pos)) {
++        return absl::InternalError(absl::StrCat(
++            "Duplicate Rime TMA descriptor mapped to KernelArguments position ",
++            pos));
++      }
++      ABSL_ASSIGN_OR_RETURN(const auto interleave,
++                            ToTmaInterleave(td.interleave));
++      ABSL_ASSIGN_OR_RETURN(const auto swizzle, ToTmaSwizzle(td.swizzle));
++      ABSL_ASSIGN_OR_RETURN(const auto l2_promotion,
++                            ToTmaL2Promotion(td.l2_promotion));
++      ABSL_ASSIGN_OR_RETURN(const auto oob_fill,
++                            ToTmaFloatOobFill(td.float_oob_fill));
 +      ABSL_ASSIGN_OR_RETURN(
-+          pos,
-+          kernel_args.PositionOfOperand(static_cast<int64_t>(binding.index)));
++          se::gpu::TmaDescriptor se_desc,
++          se::gpu::TmaDescriptor::Create(
++              td.global_dims, td.global_strides, td.box_dims,
++              td.element_strides, static_cast<int>(td.element_byte_width),
++              interleave, swizzle, l2_promotion, oob_fill));
++      tma_metadata.arg_index_to_tma_info.emplace(pos, std::move(se_desc));
++    }
++
++    // 5. Compile PTX payload (or use pre-assembled CUBIN) and emit the launch.
++    std::vector<uint8_t> cubin_bytes;
++    if (launch.payload_kind == rime::xla_wire::PayloadKind::kCubin) {
++      cubin_bytes = launch.payload_bytes;
 +    } else {
-+      if (binding.index >= result_indices.size()) {
-+        return absl::InternalError(absl::StrCat(
-+            "Rime result binding index ", binding.index, " out of range (",
-+            result_indices.size(), " results)"));
-+      }
++      absl::string_view ptx_view(
++          reinterpret_cast<const char*>(launch.payload_bytes.data()),
++          launch.payload_bytes.size());
++      se::cuda::CompilationOptions compile_options =
++          PtxCompileOptionsFromDebugOptions(ctx.GetDebugOptions());
 +      ABSL_ASSIGN_OR_RETURN(
-+          pos, kernel_args.PositionOfResult(result_indices[binding.index]));
-+    }
-+    packing_spec.AddAddressArgument(pos);
-+  }
-+#endif
-+
-+  std::vector<int64_t> zeroed_indices;
-+  zeroed_indices.reserve(compiled.zeroed_output_indices.size());
-+  for (uint32_t res_idx : compiled.zeroed_output_indices) {
-+    if (res_idx >= result_indices.size()) {
-+      return absl::InternalError(absl::StrCat(
-+          "Rime zeroed_output_index ", res_idx, " out of range (",
-+          result_indices.size(), " results)"));
-+    }
-+    ABSL_ASSIGN_OR_RETURN(
-+        int64_t pos, kernel_args.PositionOfResult(result_indices[res_idx]));
-+    zeroed_indices.push_back(pos);
-+  }
-+
-+  if (compiled.entry_symbol.empty() || compiled.payload_bytes.empty()) {
-+    return absl::InternalError(
-+        "Rime compile returned empty entry_symbol or kernel payload");
-+  }
-+  if (compiled.payload_kind == rime::xla_wire::PayloadKind::kPtx &&
-+      std::memchr(compiled.payload_bytes.data(), '\0',
-+                  compiled.payload_bytes.size()) != nullptr) {
-+    return absl::InternalError(
-+        "Rime compile returned PTX payload containing embedded NUL byte");
-+  }
-+  if (compiled.grid_dims[0] == 0 || compiled.grid_dims[1] == 0 ||
-+      compiled.grid_dims[2] == 0 || compiled.block_dims[0] == 0 ||
-+      compiled.block_dims[1] == 0 || compiled.block_dims[2] == 0) {
-+    return absl::InternalError(
-+        "Rime compile returned zero grid or block launch dimension");
-+  }
-+
-+  std::vector<uint8_t> cubin_bytes;
-+  if (compiled.payload_kind == rime::xla_wire::PayloadKind::kCubin) {
-+    cubin_bytes = std::move(compiled.payload_bytes);
-+  } else {
-+    absl::string_view ptx_view(
-+        reinterpret_cast<const char*>(compiled.payload_bytes.data()),
-+        compiled.payload_bytes.size());
-+    se::cuda::CompilationOptions compile_options =
-+        PtxCompileOptionsFromDebugOptions(ctx.GetDebugOptions());
-+    ABSL_ASSIGN_OR_RETURN(
-+        se::cuda::Assembly assembly,
-+        compilation_provider.Compile(cc, ptx_view, compile_options));
-+    if (assembly.cubin.empty()) {
-+      return absl::InternalError(absl::StrCat(
-+          "CUDA CompilationProvider '", compilation_provider.name(),
-+          "' returned empty CUBIN for Rime kernel '", compiled.entry_symbol,
-+          "'"));
-+    }
-+    cubin_bytes = std::move(assembly.cubin);
-+  }
-+
-+#if RIME_XLA_ABI_VERSION >= 2
-+  const size_t arity = compiled.arg_bindings.size();
-+#else
-+  const size_t arity = compiled.buffer_arg_bindings.size();
-+#endif
-+  se::KernelLoaderSpec loader_spec =
-+      se::KernelLoaderSpec::CreateOwningCudaCubinInMemorySpec(
-+          std::move(cubin_bytes), compiled.entry_symbol, arity,
-+          std::move(packing_spec));
-+
-+  se::BlockDim block_dims(compiled.grid_dims[0], compiled.grid_dims[1],
-+                          compiled.grid_dims[2]);
-+  se::ThreadDim thread_dims(compiled.block_dims[0], compiled.block_dims[1],
-+                            compiled.block_dims[2]);
-+  std::optional<se::ClusterDim> cluster_dims;
-+  if (compiled.cluster_dims[0] > 1 || compiled.cluster_dims[1] > 1 ||
-+      compiled.cluster_dims[2] > 1) {
-+    if (compiled.cluster_dims[0] == 0 || compiled.cluster_dims[1] == 0 ||
-+        compiled.cluster_dims[2] == 0) {
-+      return absl::InternalError("Rime compile returned zero cluster dimension");
-+    }
-+    cluster_dims = se::ClusterDim(compiled.cluster_dims[0],
-+                                  compiled.cluster_dims[1],
-+                                  compiled.cluster_dims[2]);
-+  }
-+
-+  se::gpu::TmaMetadata tma_metadata;
-+#if RIME_XLA_ABI_VERSION >= 3
-+  for (const rime::xla_wire::TmaDescriptorBinding& td :
-+       compiled.tma_descriptors) {
-+    int64_t pos = -1;
-+    if (!td.is_result) {
-+      if (td.buffer_index >= static_cast<uint32_t>(instr.operand_count())) {
++          se::cuda::Assembly assembly,
++          compilation_provider.Compile(cc, ptx_view, compile_options));
++      if (assembly.cubin.empty()) {
 +        return absl::InternalError(absl::StrCat(
-+            "Rime TMA operand index ", td.buffer_index, " out of range (",
-+            instr.operand_count(), " operands)"));
++            "CUDA CompilationProvider '", compilation_provider.name(),
++            "' returned empty CUBIN for Rime kernel '", launch.entry_symbol,
++            "'"));
 +      }
-+      ABSL_ASSIGN_OR_RETURN(
-+          pos,
-+          kernel_args.PositionOfOperand(static_cast<int64_t>(td.buffer_index)));
-+    } else {
-+      if (td.buffer_index >= result_indices.size()) {
-+        return absl::InternalError(absl::StrCat(
-+            "Rime TMA result index ", td.buffer_index, " out of range (",
-+            result_indices.size(), " results)"));
-+      }
-+      ABSL_ASSIGN_OR_RETURN(
-+          pos, kernel_args.PositionOfResult(result_indices[td.buffer_index]));
++      cubin_bytes = std::move(assembly.cubin);
 +    }
-+    if (tma_metadata.arg_index_to_tma_info.contains(pos)) {
-+      return absl::InternalError(absl::StrCat(
-+          "Duplicate Rime TMA descriptor mapped to KernelArguments position ",
-+          pos));
-+    }
-+    ABSL_ASSIGN_OR_RETURN(const auto interleave,
-+                          ToTmaInterleave(td.interleave));
-+    ABSL_ASSIGN_OR_RETURN(const auto swizzle, ToTmaSwizzle(td.swizzle));
-+    ABSL_ASSIGN_OR_RETURN(const auto l2_promotion,
-+                          ToTmaL2Promotion(td.l2_promotion));
-+    ABSL_ASSIGN_OR_RETURN(const auto oob_fill,
-+                          ToTmaFloatOobFill(td.float_oob_fill));
-+    ABSL_ASSIGN_OR_RETURN(
-+        se::gpu::TmaDescriptor se_desc,
-+        se::gpu::TmaDescriptor::Create(
-+            td.global_dims, td.global_strides, td.box_dims, td.element_strides,
-+            static_cast<int>(td.element_byte_width), interleave, swizzle,
-+            l2_promotion, oob_fill));
-+    tma_metadata.arg_index_to_tma_info.emplace(pos, std::move(se_desc));
-+  }
-+#endif
 +
-+  return MakeCustomKernelThunkSequence(
-+      ctx,
-+      {/*name=*/compiled.entry_symbol,
-+       /*kernel_spec=*/std::move(loader_spec),
-+       /*block_dims=*/block_dims,
-+       /*thread_dims=*/thread_dims,
-+       /*cluster_dims=*/cluster_dims,
-+       /*shared_memory_bytes=*/compiled.shared_memory_bytes,
-+       /*use_pdl=*/compiled.use_pdl,
-+       /*zeroed_output_buffer_indices=*/std::move(zeroed_indices),
-+       /*tma_metadata=*/std::move(tma_metadata)},
-+      kernel_args);
++    se::KernelLoaderSpec loader_spec =
++        se::KernelLoaderSpec::CreateOwningCudaCubinInMemorySpec(
++            std::move(cubin_bytes), launch.entry_symbol,
++            launch.arg_bindings.size(), std::move(packing_spec));
++
++    se::BlockDim block_dims(launch.grid_dims[0], launch.grid_dims[1],
++                            launch.grid_dims[2]);
++    se::ThreadDim thread_dims(launch.block_dims[0], launch.block_dims[1],
++                              launch.block_dims[2]);
++    std::optional<se::ClusterDim> cluster_dims;
++    if (launch.cluster_dims[0] > 1 || launch.cluster_dims[1] > 1 ||
++        launch.cluster_dims[2] > 1) {
++      if (launch.cluster_dims[0] == 0 || launch.cluster_dims[1] == 0 ||
++          launch.cluster_dims[2] == 0) {
++        return absl::InternalError(
++            "Rime compile returned zero cluster dimension");
++      }
++      cluster_dims = se::ClusterDim(launch.cluster_dims[0],
++                                    launch.cluster_dims[1],
++                                    launch.cluster_dims[2]);
++    }
++
++    emitters::KernelArguments launch_kernel_args(std::move(launch_args));
++    ABSL_ASSIGN_OR_RETURN(
++        ThunkSequence launch_seq,
++        MakeCustomKernelThunkSequence(
++            ctx,
++            {/*name=*/launch.entry_symbol,
++             /*kernel_spec=*/std::move(loader_spec),
++             /*block_dims=*/block_dims,
++             /*thread_dims=*/thread_dims,
++             /*cluster_dims=*/cluster_dims,
++             /*shared_memory_bytes=*/launch.shared_memory_bytes,
++             /*use_pdl=*/launch.use_pdl,
++             /*zeroed_output_buffer_indices=*/std::move(zeroed_indices),
++             /*tma_metadata=*/std::move(tma_metadata)},
++            launch_kernel_args));
++    for (auto& thunk : launch_seq) {
++      thunks.Append(std::move(thunk));
++    }
++  }
++
++  return thunks;
 +}
 +
 +}  // namespace xla::gpu
@@ -985,7 +1153,7 @@ new file mode 100644
 index 0000000..80170cf
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,2949 @@
+@@ -0,0 +1,3154 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -995,8 +1163,10 @@ index 0000000..80170cf
 + *     http://www.apache.org/licenses/LICENSE-2.0
 + */
 +
++#include <array>
 +#include <cstdint>
 +#include <cstdlib>
++#include <cstring>
 +#include <memory>
 +#include <optional>
 +#include <string>
@@ -1025,6 +1195,7 @@ index 0000000..80170cf
 +#include "xla/backends/gpu/runtime/command_buffer_conversion_pass.h"
 +#include "xla/backends/gpu/runtime/command_buffer_thunk.h"
 +#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
++#include "xla/backends/gpu/runtime/memset_thunk.h"
 +#include "xla/backends/gpu/runtime/thunk.h"
 +#include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
 +#include "xla/backends/gpu/runtime/thunk_payloads.h"
@@ -3930,6 +4101,208 @@ index 0000000..80170cf
 +  EXPECT_EQ(foreign_sentinel.api, nullptr);
 +  EXPECT_THAT(foreign_sentinel.status,
 +              StatusIs(absl::StatusCode::kFailedPrecondition));
++}
++
++TEST_F(RimeXlaPipelineTest,
++       MultiLaunchScratchAndMemzeroConvertToSingleCommandBuffer) {
++  static auto alloc_buf = [](const std::vector<uint8_t>& bytes) -> RimeXlaBuf {
++    uint8_t* mem = static_cast<uint8_t*>(std::malloc(bytes.size()));
++    std::memcpy(mem, bytes.data(), bytes.size());
++    return RimeXlaBuf{mem, bytes.size(), bytes.size()};
++  };
++  static auto free_buf = [](RimeXlaBuf b) { std::free(b.ptr); };
++  static auto abi_ver = []() -> uint32_t { return RIME_XLA_ABI_VERSION; };
++
++  static auto fake_plan = [](const uint8_t* req_ptr, size_t req_len,
++                             RimeXlaBuf* out_plan,
++                             RimeXlaBuf* out_err) -> int32_t {
++    (void)req_ptr;
++    (void)req_len;
++    if (out_err != nullptr) *out_err = RimeXlaBuf{nullptr, 0, 0};
++    std::vector<uint8_t> raw;
++    std::string err;
++    rime::xla_wire::detail::Writer w("RXPR", raw);
++    std::array<uint8_t, 32> digest{};
++    digest[0] = 0x42;
++    for (uint8_t b : digest) w.WriteU8(b);
++    if (!w.WriteStr(RIME_XLA_CUSTOM_CALL_TARGET, err)) {
++      return RIME_XLA_STATUS_COMPILE_FAILED;
++    }
++    // 1 operand layout {0}, 2 result layouts {0}, {0}, 0 aliases.
++    w.WriteU32(1);
++    w.WriteU32(1);
++    w.WriteU32(0);
++    w.WriteU32(2);
++    w.WriteU32(1);
++    w.WriteU32(0);
++    w.WriteU32(1);
++    w.WriteU32(0);
++    w.WriteU32(0);
++    // 1 scratch buffer: 512 bytes, 16-byte alignment.
++    w.WriteU32(1);
++    w.WriteU64(512);
++    w.WriteU32(16);
++    const std::string cfg = "MULTI_SCRATCH_PLAN";
++    if (!w.WriteBytes(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(),
++                      rime::xla_wire::kMaxBackendConfigBytes, err) ||
++        !w.Finish(err)) {
++      return RIME_XLA_STATUS_COMPILE_FAILED;
++    }
++    *out_plan = alloc_buf(raw);
++    return RIME_XLA_STATUS_OK;
++  };
++
++  static auto fake_compile = [](const uint8_t* req_ptr, size_t req_len,
++                                RimeXlaBuf* out_kernel,
++                                RimeXlaBuf* out_err) -> int32_t {
++    (void)req_ptr;
++    (void)req_len;
++    if (out_err != nullptr) *out_err = RimeXlaBuf{nullptr, 0, 0};
++    std::vector<uint8_t> raw;
++    std::string err;
++    rime::xla_wire::detail::Writer w("RXKR", raw);
++    std::array<uint8_t, 32> digest{};
++    digest[0] = 0x99;
++    for (uint8_t b : digest) w.WriteU8(b);
++    // 1 scratch buffer: 512 bytes, 16-byte alignment.
++    w.WriteU32(1);
++    w.WriteU64(512);
++    w.WriteU32(16);
++    // 2 ordered launches sharing scratch[0]:
++    //   launch 0: zeroes scratch[0][128..192), binds op 0, scratch 0@0, res 0.
++    //   launch 1: binds op 0, scratch 0@64, res 1, uses PDL.
++    w.WriteU32(2);
++    const std::string ptx = ".version 8.8\n.target sm_103a\n.entry k() { ret; }\n";
++    for (uint32_t stage = 0; stage < 2; ++stage) {
++      const std::string sym =
++          stage == 0 ? "rime_multi_stage0" : "rime_multi_stage1";
++      if (!w.WriteStr(sym, err)) return RIME_XLA_STATUS_COMPILE_FAILED;
++      w.WriteU8(static_cast<uint8_t>(rime::xla_wire::PayloadKind::kPtx));
++      if (!w.WriteBytes(reinterpret_cast<const uint8_t*>(ptx.data()),
++                        ptx.size(), rime::xla_wire::kMaxWireBytes, err)) {
++        return RIME_XLA_STATUS_COMPILE_FAILED;
++      }
++      // grid=[1,1,1], block=[32,1,1], cluster=[0,0,0], smem=0
++      w.WriteU32(1); w.WriteU32(1); w.WriteU32(1);
++      w.WriteU32(32); w.WriteU32(1); w.WriteU32(1);
++      w.WriteU32(0); w.WriteU32(0); w.WriteU32(0);
++      w.WriteU32(0);
++      // 3 arg_bindings: Operand(0), Scratch(0, offset), Result(stage)
++      w.WriteU32(3);
++      w.WriteU8(static_cast<uint8_t>(rime::xla_wire::KernelArgBindingKind::kOperand));
++      w.WriteU32(0);
++      w.WriteU8(static_cast<uint8_t>(rime::xla_wire::KernelArgBindingKind::kScratch));
++      w.WriteU32(0);
++      w.WriteU64(stage == 0 ? 0u : 64u);
++      w.WriteU8(static_cast<uint8_t>(rime::xla_wire::KernelArgBindingKind::kResult));
++      w.WriteU32(stage);
++      // 0 TMA descriptors, 0 zeroed outputs.
++      w.WriteU32(0);
++      w.WriteU32(0);
++      // Launch 0 zeroes scratch[0][128..+64); launch 1 zeroes nothing.
++      if (stage == 0) {
++        w.WriteU32(1);
++        w.WriteU32(0);
++        w.WriteU64(128);
++        w.WriteU64(64);
++      } else {
++        w.WriteU32(0);
++      }
++      w.WriteU8(stage == 1 ? 1u : 0u);  // use_pdl
++      w.WriteU8(0u);                    // has_metrics = false
++    }
++    if (!w.Finish(err)) return RIME_XLA_STATUS_COMPILE_FAILED;
++    *out_kernel = alloc_buf(raw);
++    return RIME_XLA_STATUS_OK;
++  };
++
++  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf};
++  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
++      {&api, absl::OkStatus()});
++
++  constexpr absl::string_view kMultiHlo = R"(
++    HloModule rime_multi_scratch
++
++    %rime.multi.decomp {
++      %x = f32[4]{0} parameter(0)
++      ROOT %out = (f32[4]{0}, f32[4]{0}) tuple(%x, %x)
++    }
++
++    ENTRY %main {
++      %p0 = f32[4]{0} parameter(0)
++      ROOT %c = (f32[4]{0}, f32[4]{0}) call(%p0),
++        to_apply=%rime.multi.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{}",
++          composite.name="rime.test_multi_scratch",
++          composite.version="1"
++        }
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, B300Description());
++  TF_ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(kMultiHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++  EXPECT_EQ(CountRimeCustomCalls(*mod), 1);
++
++  HloVerifier verifier(/*layout_sensitive=*/true,
++                       /*allow_mixed_precision=*/true);
++  EXPECT_THAT(verifier.Run(mod.get()), IsOkAndHolds(false));
++
++  NativeCustomCallHandlerTester::Options opt;
++  opt.gpu_model = GpuModel::B300;
++  TF_ASSERT_OK_AND_ASSIGN(
++      auto tester, NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
++  FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/90);
++  TF_ASSERT_OK_AND_ASSIGN(
++      ThunkSequence thunks,
++      EmitRimeNativeCustomCallWithProvider(tester->instruction(),
++                                           tester->context(), provider));
++  ASSERT_EQ(thunks.size(), 3);
++  EXPECT_EQ(thunks[0]->kind(), Thunk::kMemzero);
++  EXPECT_EQ(thunks[1]->kind(), Thunk::kCustomKernel);
++  EXPECT_EQ(thunks[2]->kind(), Thunk::kCustomKernel);
++
++  const auto* mz = static_cast<const MemzeroThunk*>(thunks[0].get());
++  const auto* ck0 = static_cast<const CustomKernelThunk*>(thunks[1].get());
++  const auto* ck1 = static_cast<const CustomKernelThunk*>(thunks[2].get());
++  TF_ASSERT_OK_AND_ASSIGN(ThunkProto ck0_proto, ck0->ToProto());
++  TF_ASSERT_OK_AND_ASSIGN(ThunkProto ck1_proto, ck1->ToProto());
++  ASSERT_EQ(ck0_proto.custom_kernel_thunk().args_size(), 3);
++  ASSERT_EQ(ck1_proto.custom_kernel_thunk().args_size(), 3);
++  const int64_t scratch_base =
++      ck0_proto.custom_kernel_thunk().args(1).slice().offset();
++  EXPECT_EQ(mz->destination().slice.offset(), scratch_base + 128);
++  EXPECT_EQ(mz->destination().slice.size(), 64);
++  EXPECT_EQ(ck1_proto.custom_kernel_thunk().args(1).slice().offset(),
++            scratch_base + 64);
++
++  class NoOpAllocator final : public ThunkPassBufferAllocator {
++   public:
++    absl::StatusOr<BufferAllocation*> NewEmptyAllocation(int64_t) override {
++      return absl::InternalError("unexpected allocation");
++    }
++  };
++  DebugOptions debug_options;
++  debug_options.set_xla_gpu_graph_min_graph_size(1);
++  debug_options.add_xla_gpu_enable_command_buffer(DebugOptions::FUSION);
++  NoOpAllocator allocator;
++  CommandBufferConversionPass pass("test", /*devices_in_process=*/1,
++                                   /*slice_size=*/0);
++  EXPECT_THAT(
++      pass.Run(&thunks, debug_options, /*hlo_module=*/nullptr, desc, allocator),
++      IsOkAndHolds(true));
++  ASSERT_EQ(thunks.size(), 1);
++  EXPECT_EQ(thunks[0]->kind(), Thunk::kCommandBuffer);
++  const auto& inner_thunks =
++      static_cast<const CommandBufferThunk*>(thunks[0].get())
++          ->thunks()
++          ->thunks();
++  ASSERT_EQ(inner_thunks.size(), 3);
++  EXPECT_EQ(inner_thunks[0]->kind(), Thunk::kMemzero);
++  EXPECT_EQ(inner_thunks[1]->kind(), Thunk::kCustomKernel);
++  EXPECT_EQ(inner_thunks[2]->kind(), Thunk::kCustomKernel);
 +}
 +#endif
 +

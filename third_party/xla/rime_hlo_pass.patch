@@ -126,7 +126,7 @@ diff --git a/xla/backends/gpu/hlo/transforms/BUILD b/xla/backends/gpu/hlo/transf
 index a9a616f..1f038ca 100644
 --- a/xla/backends/gpu/hlo/transforms/BUILD
 +++ b/xla/backends/gpu/hlo/transforms/BUILD
-@@ -3057,6 +3057,37 @@ cc_library(
+@@ -3057,6 +3057,38 @@ cc_library(
      ],
  )
  
@@ -141,6 +141,7 @@ index a9a616f..1f038ca 100644
 +    deps = [
 +        "//xla:shape_util",
 +        "//xla:xla_data_proto_cc",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
 +        "//xla/backends/gpu/libraries/rime:rime_xla_bridge",
 +        "//xla/hlo/ir:hlo",
 +        "//xla/hlo/pass:hlo_pass",
@@ -169,7 +170,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,1285 @@
+@@ -0,0 +1,1388 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -207,6 +208,7 @@ index 0000000..fc2ebb0
 +#include "mlir/IR/MLIRContext.h"
 +#include "mlir/Support/LLVM.h"
 +#include "rime_xla_wire.hpp"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 +#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
 +#include "xla/hlo/ir/hlo_casting_utils.h"
 +#include "xla/hlo/ir/hlo_computation.h"
@@ -214,6 +216,7 @@ index 0000000..fc2ebb0
 +#include "xla/hlo/ir/hlo_instructions.h"
 +#include "xla/hlo/ir/hlo_module.h"
 +#include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/ir/hlo_sharding.h"
 +#include "xla/layout_util.h"
 +#include "xla/service/gpu/backend_configs.pb.h"
 +#include "xla/shape.h"
@@ -1115,7 +1118,34 @@ index 0000000..fc2ebb0
 +                                    /*inplace_acc=*/false});
 +            }
 +          }
++        } else if (HloInstruction* narrow =
++                       MaybeTrailingNarrowConvert(call, call);
++                   narrow != nullptr) {
++          if (auto dt = OutputDTypeTag(narrow->shape().element_type());
++              dt.has_value()) {
++            std::vector<rime::xla_wire::NamedAttr> n_attrs = base_attrs;
++            UpsertAttr(n_attrs, "output_dtype", *dt);
++            candidates.push_back(
++                {{narrow}, {}, std::move(n_attrs), /*inplace_acc=*/false});
++          }
 +        }
++      }
++    }
++  } else if (!is_locality_domain && composite_name == "rime.grouped_tgmm" &&
++             version == 1 && !call->IsRoot() && call->user_count() == 1 &&
++             call->control_predecessors().empty() &&
++             call->control_successors().empty() && call->shape().IsArray() &&
++             call->shape().element_type() == F32 &&
++             !GetBoolAttr(base_attrs, "accumulate", false) &&
++             rime_bridge::TensorDescFromShape(call->shape()).ok()) {
++    if (HloInstruction* narrow = MaybeTrailingNarrowConvert(call, call);
++        narrow != nullptr) {
++      if (auto dt = OutputDTypeTag(narrow->shape().element_type());
++          dt.has_value()) {
++        std::vector<rime::xla_wire::NamedAttr> n_attrs = base_attrs;
++        UpsertAttr(n_attrs, "output_dtype", *dt);
++        candidates.push_back(
++            {{narrow}, {}, std::move(n_attrs), /*inplace_acc=*/false});
 +      }
 +    }
 +  }
@@ -1284,6 +1314,34 @@ index 0000000..fc2ebb0
 +        ApplyMinorToMajorLayout(result_shape, resp.result_layouts[0]));
 +  }
 +
++  const bool has_scratch = !resp.scratch_buffers.empty();
++  Shape custom_call_shape = result_shape;
++  if (has_scratch) {
++    std::vector<Shape> tuple_elems;
++    tuple_elems.reserve(1 + resp.scratch_buffers.size());
++    tuple_elems.push_back(result_shape);
++    for (const rime::xla_wire::ScratchBufferSpec& scratch :
++         resp.scratch_buffers) {
++      if (scratch.size_bytes == 0 ||
++          scratch.size_bytes >
++              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
++        return absl::InternalError(absl::StrCat(
++            "Rime plan scratch buffer size ", scratch.size_bytes,
++            " out of range"));
++      }
++      if (scratch.align_bytes == 0 ||
++          (scratch.align_bytes & (scratch.align_bytes - 1u)) != 0 ||
++          scratch.align_bytes > rime::xla_wire::kMaxScratchAlignBytes) {
++        return absl::InternalError(absl::StrCat(
++            "Rime plan scratch buffer alignment ", scratch.align_bytes,
++            " invalid"));
++      }
++      tuple_elems.push_back(ShapeUtil::MakeShapeWithDescendingLayout(
++          U8, {static_cast<int64_t>(scratch.size_bytes)}));
++    }
++    custom_call_shape = ShapeUtil::MakeTupleShape(tuple_elems);
++  }
++
 +  std::string plan_b64 = absl::Base64Escape(absl::string_view(
 +      reinterpret_cast<const char*>(resp.backend_config.data()),
 +      resp.backend_config.size()));
@@ -1294,6 +1352,12 @@ index 0000000..fc2ebb0
 +    GpuBackendConfig gpu_config;
 +    gpu_config.mutable_custom_call_backend_config()->set_attributes(attrs_dict);
 +    ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
++
++    if (has_scratch) {
++      custom_call->set_frontend_attribute(
++          kNativeCustomCallNumScratchBuffersAttr,
++          std::to_string(resp.scratch_buffers.size()));
++    }
 +
 +    if (!resp.output_aliases.empty()) {
 +      const size_t num_results =
@@ -1309,9 +1373,17 @@ index 0000000..fc2ebb0
 +              "Rime plan output alias (", alias.result_index, " -> ",
 +              alias.operand_index, ") out of range"));
 +        }
-+        ShapeIndex out_idx =
-+            tuple_result ? ShapeIndex{static_cast<int64_t>(alias.result_index)}
-+                         : ShapeIndex{};
++        ShapeIndex out_idx;
++        if (has_scratch) {
++          out_idx =
++              tuple_result
++                  ? ShapeIndex{0, static_cast<int64_t>(alias.result_index)}
++                  : ShapeIndex{0};
++        } else {
++          out_idx = tuple_result
++                        ? ShapeIndex{static_cast<int64_t>(alias.result_index)}
++                        : ShapeIndex{};
++        }
 +        aliasing.push_back(
 +            {out_idx,
 +             {static_cast<int64_t>(alias.operand_index), ShapeIndex{}}});
@@ -1339,10 +1411,15 @@ index 0000000..fc2ebb0
 +    }
 +    auto* inner_cc = Cast<HloCustomCallInstruction>(
 +        wrapper_builder.AddInstruction(HloInstruction::CreateCustomCall(
-+            result_shape, wrapper_params, resp.custom_call_target,
++            custom_call_shape, wrapper_params, resp.custom_call_target,
 +            operand_shapes_with_layout, /*opaque=*/"",
 +            CustomCallApiVersion::API_VERSION_TYPED_FFI)));
 +    ABSL_RETURN_IF_ERROR(configure_custom_call(inner_cc));
++    if (has_scratch) {
++      HloInstruction* inner_out = wrapper_builder.AddInstruction(
++          HloInstruction::CreateGetTupleElement(result_shape, inner_cc, 0));
++      inner_out->set_metadata(call->metadata());
++    }
 +    HloComputation* wrapper_comp =
 +        computation->parent()->AddEmbeddedComputation(wrapper_builder.Build());
 +    HloInstruction* outer_call = computation->AddInstruction(
@@ -1364,23 +1441,50 @@ index 0000000..fc2ebb0
 +
 +  auto* custom_call = Cast<HloCustomCallInstruction>(
 +      computation->AddInstruction(HloInstruction::CreateCustomCall(
-+          result_shape, operands, resp.custom_call_target,
++          custom_call_shape, operands, resp.custom_call_target,
 +          operand_shapes_with_layout, /*opaque=*/"",
 +          CustomCallApiVersion::API_VERSION_TYPED_FFI)));
 +  ABSL_RETURN_IF_ERROR(configure_custom_call(custom_call));
++
++  HloInstruction* replacement = custom_call;
++  if (has_scratch) {
++    replacement = computation->AddInstruction(
++        HloInstruction::CreateGetTupleElement(result_shape, custom_call, 0));
++    replacement->set_metadata(call->metadata());
++  }
 +
 +  // Preserve non-composite frontend attributes (e.g. `_xla_stream_annotation`)
 +  // so downstream scheduling passes see identical stream/placement metadata.
 +  for (const auto& [k, v] : NonCompositeFrontendAttributes(call)) {
 +    custom_call->set_frontend_attribute(k, v);
 +  }
++  const HloSharding* src_sharding = nullptr;
 +  if (fused_root != nullptr && fused_root->has_sharding()) {
-+    custom_call->set_sharding(fused_root->sharding());
++    src_sharding = &fused_root->sharding();
 +  } else if (call->has_sharding()) {
-+    custom_call->set_sharding(call->sharding());
++    src_sharding = &call->sharding();
++  }
++  if (src_sharding != nullptr) {
++    if (!has_scratch) {
++      custom_call->set_sharding(*src_sharding);
++    } else {
++      replacement->set_sharding(*src_sharding);
++      std::vector<HloSharding> leaf_shardings;
++      if (src_sharding->IsTuple()) {
++        leaf_shardings.assign(src_sharding->tuple_elements().begin(),
++                              src_sharding->tuple_elements().end());
++      } else {
++        leaf_shardings.push_back(*src_sharding);
++      }
++      for (size_t i = 0; i < resp.scratch_buffers.size(); ++i) {
++        leaf_shardings.push_back(HloSharding::Replicate());
++      }
++      custom_call->set_sharding(
++          HloSharding::Tuple(custom_call_shape, leaf_shardings));
++    }
 +  }
 +  if (fused_root != nullptr) {
-+    ABSL_RETURN_IF_ERROR(fused_root->ReplaceAllUsesWith(custom_call));
++    ABSL_RETURN_IF_ERROR(fused_root->ReplaceAllUsesWith(replacement));
 +    for (auto it = fused_chain.rbegin(); it != fused_chain.rend(); ++it) {
 +      removed.insert(*it);
 +      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(*it));
@@ -1390,7 +1494,7 @@ index 0000000..fc2ebb0
 +  } else {
 +    ABSL_RETURN_IF_ERROR(custom_call->CopyAllControlDepsFrom(call));
 +    ABSL_RETURN_IF_ERROR(call->DropAllControlDeps());
-+    ABSL_RETURN_IF_ERROR(call->ReplaceAllUsesWith(custom_call));
++    ABSL_RETURN_IF_ERROR(call->ReplaceAllUsesWith(replacement));
 +    removed.insert(call);
 +    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(call));
 +  }
