@@ -1261,7 +1261,7 @@ diff --git a/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_te
 index 3718381..cb581c3 100644
 --- a/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_test.cc
 +++ b/xla/hlo/transforms/collectives/while_loop_all_reduce_code_motion_test.cc
-@@ -2459,6 +2459,983 @@ TEST_F(WhileLoopAllReduceCodeMotionTest, LargeOffsetDUS) {
+@@ -2459,6 +2459,1003 @@ TEST_F(WhileLoopAllReduceCodeMotionTest, LargeOffsetDUS) {
                absl_testing::IsOkAndHolds(true));
  }
  
@@ -2097,12 +2097,16 @@ index 3718381..cb581c3 100644
 +    HloModule nested_zero_init_acc
 +
 +    %sum {
-+      ROOT %add = f32[] add(f32[] parameter(0), f32[] parameter(1))
++      %a = f32[] parameter(0)
++      %b = f32[] parameter(1)
++      ROOT %add = f32[] add(%a, %b)
 +    }
 +
 +    %inner_cond {
 +      %p = (s32[], f32[16], f32[16]) parameter(0)
-+      ROOT %lt = pred[] compare(s32[] get-tuple-element(%p), index=0, s32[] constant(3)), direction=LT
++      %i = s32[] get-tuple-element(%p), index=0
++      %c3 = s32[] constant(3)
++      ROOT %lt = pred[] compare(%i, %c3), direction=LT
 +    }
 +
 +    %inner_body {
@@ -2110,9 +2114,11 @@ index 3718381..cb581c3 100644
 +      %i = s32[] get-tuple-element(%p), index=0
 +      %acc = f32[16] get-tuple-element(%p), index=1
 +      %x = f32[16] get-tuple-element(%p), index=2
-+      %next = s32[] add(%i, s32[] constant(1))
++      %c1 = s32[] constant(1)
++      %next = s32[] add(%i, %c1)
 +      %ar = f32[16] all-reduce(%x), channel_id=1, replica_groups={{0,1,2,3}}, use_global_device_ids=true, to_apply=%sum
-+      %two = f32[16] broadcast(f32[] constant(2)), dimensions={}
++      %c2 = f32[] constant(2)
++      %two = f32[16] broadcast(%c2), dimensions={}
 +      %scaled = f32[16] multiply(%ar, %two)
 +      %acc_next = f32[16] add(%acc, %scaled)
 +      ROOT %out = (s32[], f32[16], f32[16]) tuple(%next, %acc_next, %x)
@@ -2120,7 +2126,9 @@ index 3718381..cb581c3 100644
 +
 +    %outer_cond {
 +      %p = (s32[], f32[16], f32[16]) parameter(0)
-+      ROOT %lt = pred[] compare(s32[] get-tuple-element(%p), index=0, s32[] constant(4)), direction=LT
++      %i = s32[] get-tuple-element(%p), index=0
++      %c4 = s32[] constant(4)
++      ROOT %lt = pred[] compare(%i, %c4), direction=LT
 +    }
 +
 +    %outer_body {
@@ -2128,9 +2136,12 @@ index 3718381..cb581c3 100644
 +      %i = s32[] get-tuple-element(%p), index=0
 +      %outer_acc = f32[16] get-tuple-element(%p), index=1
 +      %x = f32[16] get-tuple-element(%p), index=2
-+      %next = s32[] add(%i, s32[] constant(1))
-+      %z0 = f32[16] broadcast(f32[] constant(0)), dimensions={}
-+      %inner_init = (s32[], f32[16], f32[16]) tuple(s32[] constant(0), %z0, %x)
++      %c1 = s32[] constant(1)
++      %next = s32[] add(%i, %c1)
++      %cz = f32[] constant(0)
++      %z0 = f32[16] broadcast(%cz), dimensions={}
++      %c0 = s32[] constant(0)
++      %inner_init = (s32[], f32[16], f32[16]) tuple(%c0, %z0, %x)
 +      %inner = (s32[], f32[16], f32[16]) while(%inner_init), condition=%inner_cond, body=%inner_body
 +      %inner_dq = f32[16] get-tuple-element(%inner), index=1
 +      %outer_acc_next = f32[16] add(%outer_acc, %inner_dq)
@@ -2139,8 +2150,10 @@ index 3718381..cb581c3 100644
 +
 +    ENTRY %main {
 +      %x = f32[16] parameter(0)
-+      %z0 = f32[16] broadcast(f32[] constant(0)), dimensions={}
-+      %init = (s32[], f32[16], f32[16]) tuple(s32[] constant(0), %z0, %x)
++      %cz = f32[] constant(0)
++      %z0 = f32[16] broadcast(%cz), dimensions={}
++      %c0 = s32[] constant(0)
++      %init = (s32[], f32[16], f32[16]) tuple(%c0, %z0, %x)
 +      ROOT %outer = (s32[], f32[16], f32[16]) while(%init), condition=%outer_cond, body=%outer_body
 +    }
 +  )hlo";
@@ -2175,12 +2188,16 @@ index 3718381..cb581c3 100644
 +    HloModule multi_ar_acc
 +
 +    %sum {
-+      ROOT %add = f32[] add(f32[] parameter(0), f32[] parameter(1))
++      %a = f32[] parameter(0)
++      %b = f32[] parameter(1)
++      ROOT %add = f32[] add(%a, %b)
 +    }
 +
 +    %cond {
 +      %p = (s32[], f32[16], f32[16]) parameter(0)
-+      ROOT %lt = pred[] compare(s32[] get-tuple-element(%p), index=0, s32[] constant(4)), direction=LT
++      %i = s32[] get-tuple-element(%p), index=0
++      %c4 = s32[] constant(4)
++      ROOT %lt = pred[] compare(%i, %c4), direction=LT
 +    }
 +
 +    %body {
@@ -2188,7 +2205,8 @@ index 3718381..cb581c3 100644
 +      %i = s32[] get-tuple-element(%p), index=0
 +      %acc = f32[16] get-tuple-element(%p), index=1
 +      %x = f32[16] get-tuple-element(%p), index=2
-+      %next = s32[] add(%i, s32[] constant(1))
++      %c1 = s32[] constant(1)
++      %next = s32[] add(%i, %c1)
 +      %ar1 = f32[16] all-reduce(%x), channel_id=1, replica_groups={{0,1,2,3}}, use_global_device_ids=true, to_apply=%sum
 +      %x2 = f32[16] multiply(%x, %x)
 +      %term2 = f32[16] $0
@@ -2199,8 +2217,10 @@ index 3718381..cb581c3 100644
 +
 +    ENTRY %main {
 +      %x = f32[16] parameter(0)
-+      %z0 = f32[16] broadcast(f32[] constant(0)), dimensions={}
-+      %init = (s32[], f32[16], f32[16]) tuple(s32[] constant(0), %z0, %x)
++      %cz = f32[] constant(0)
++      %z0 = f32[16] broadcast(%cz), dimensions={}
++      %c0 = s32[] constant(0)
++      %init = (s32[], f32[16], f32[16]) tuple(%c0, %z0, %x)
 +      ROOT %loop = (s32[], f32[16], f32[16]) while(%init), condition=%cond, body=%body
 +    }
 +  )hlo";
@@ -2245,7 +2265,7 @@ index 3718381..cb581c3 100644
  TEST_F(WhileLoopAllReduceCodeMotionTest, NestedAllReduceAccumulate) {
    constexpr absl::string_view kHloModule = R"(
      HloModule nested_all_reduce_accumulate
-@@ -3984,5 +4961,370 @@ ENTRY main {
+@@ -3984,5 +4981,370 @@ ENTRY main {
    }
  }
  
