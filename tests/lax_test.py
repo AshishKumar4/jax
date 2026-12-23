@@ -6040,10 +6040,11 @@ class CompositeTest(jtu.JaxTestCase):
     self.assertAllClose(y1_1, xs1 + 1.0)
 
     # Size-1 mapped axis with mixed mapped, unmapped, and constant outputs
-    # preserves per-output mappedness (matching size > 1).
+    # preserves per-output mappedness (matching size > 1), including when
+    # unmapped operands interact with mapped operands inside the composite.
     @partial(lax.composite, name="my.mixed")
     def mixed_out(x, y):
-      return x * 2.0, y, jnp.ones((4,), dtype=jnp.float32)
+      return x * 2.0 + y, y, jnp.ones((4,), dtype=jnp.float32)
 
     y_unmapped = jnp.arange(4, dtype=jnp.float32) + 3.0
     for n in (1, 2):
@@ -6055,13 +6056,31 @@ class CompositeTest(jtu.JaxTestCase):
       if n == 1:
         self.assertIn('stablehlo.composite "my.mixed"', lowered_m.as_text())
       m0, m1, m2 = lowered_m.compile()(xn, y_unmapped)
-      self.assertAllClose(m0, xn * 2.0)
+      self.assertAllClose(m0, xn * 2.0 + y_unmapped[None, :])
       self.assertAllClose(m1, y_unmapped)
       self.assertAllClose(m2, jnp.ones((4,), dtype=jnp.float32))
 
+    # Composite with an internal lax.scan whose initial carry starts invariant
+    # (zeros) and becomes varying on the first step, plus a lax.cond branch.
+    @partial(lax.composite, name="my.scan_cond")
+    def scan_cond_comp(x):
+      def body(carry, step_val):
+        nxt = carry + x * step_val
+        return nxt, nxt
+      init = jnp.zeros_like(x)
+      final, ys = lax.scan(body, init, jnp.array([1.0, 2.0], dtype=jnp.float32))
+      picked = lax.cond(
+          jnp.sum(final) > 0.0,
+          lambda z: z + 1.0,
+          lambda z: jnp.zeros_like(z),
+          final,
+      )
+      return picked, ys
+
     # Explicit mesh axis where local mapped size == 1 (pipeline stages)
     # preserves stablehlo.composite intact inside shard_map, including mixed
-    # mapped/unmapped/constant outputs.
+    # mapped/unmapped/constant outputs, scan/cond bodies, and size-1 vmap
+    # already inside shard_map(check_vma=True).
     if jax.device_count() >= 2:
       mesh = jax.sharding.Mesh(
           np.asarray(jax.devices()[:2]),
@@ -6095,9 +6114,69 @@ class CompositeTest(jtu.JaxTestCase):
         lowered_sm = fn_stage_mixed.lower(xs_stage, y_rep)
         self.assertIn('stablehlo.composite "my.mixed"', lowered_sm.as_text())
         sm0, sm1, sm2 = lowered_sm.compile()(xs_stage, y_rep)
-        self.assertAllClose(sm0, xs_stage * 2.0)
+        self.assertAllClose(sm0, xs_stage * 2.0 + y_unmapped[None, :])
         self.assertAllClose(sm1, y_unmapped)
         self.assertAllClose(sm2, jnp.ones((4,), dtype=jnp.float32))
+
+        fn_stage_scan = jax.jit(
+            jax.vmap(scan_cond_comp, spmd_axis_name="stage")
+        )
+        lowered_sc = fn_stage_scan.lower(xs_stage)
+        self.assertIn(
+            'stablehlo.composite "my.scan_cond"', lowered_sc.as_text()
+        )
+        sc0, sc1 = lowered_sc.compile()(xs_stage)
+        self.assertAllClose(sc0, xs_stage * 3.0 + 1.0)
+        self.assertAllClose(sc1[:, 0, :], xs_stage)
+        self.assertAllClose(sc1[:, 1, :], xs_stage * 3.0)
+
+        # Size-1 vmap of staged composite inside shard_map(check_vma=True)
+        # with spmd_axis_name on a manual axis (ema is falsy).
+        def shmap_body(x_local):
+          return jax.vmap(staged, spmd_axis_name="stage")(x_local)
+
+        fn_shmap = jax.jit(
+            jax.shard_map(
+                shmap_body,
+                mesh=mesh,
+                in_specs=jax.sharding.PartitionSpec("stage"),
+                out_specs=(
+                    jax.sharding.PartitionSpec("stage"),
+                    jax.sharding.PartitionSpec("stage"),
+                ),
+                check_vma=True,
+            )
+        )
+        lowered_shmap = fn_shmap.lower(xs_stage)
+        self.assertIn('stablehlo.composite "my.pair"', lowered_shmap.as_text())
+        sh0, sh1 = lowered_shmap.compile()(xs_stage)
+        self.assertAllClose(sh0, xs_stage * 2.0)
+        self.assertAllClose(sh1, xs_stage + 1.0)
+
+      # Partial manual shard_map over (stage:Explicit, fsdp:Explicit) retains
+      # the remaining explicit sharding inside the retraced composite.
+      if jax.device_count() >= 4:
+        mesh2d = jax.sharding.Mesh(
+            np.asarray(jax.devices()[:4]).reshape(2, 2),
+            ("stage", "fsdp"),
+            axis_types=(
+                jax.sharding.AxisType.Explicit,
+                jax.sharding.AxisType.Explicit,
+            ),
+        )
+        xs_2d = jax.device_put(
+            jnp.arange(16, dtype=jnp.float32).reshape(2, 8),
+            jax.sharding.NamedSharding(
+                mesh2d, jax.sharding.PartitionSpec("stage", "fsdp")
+            ),
+        )
+        with jax.set_mesh(mesh2d):
+          fn_2d = jax.jit(jax.vmap(staged, spmd_axis_name="stage"))
+          lowered_2d = fn_2d.lower(xs_2d)
+          self.assertIn('stablehlo.composite "my.pair"', lowered_2d.as_text())
+          d0, d1 = lowered_2d.compile()(xs_2d)
+          self.assertAllClose(d0, xs_2d * 2.0)
+          self.assertAllClose(d1, xs_2d + 1.0)
 
     # Unmapped composite inside vmap preserves the stablehlo.composite op.
     def with_unmapped(a, b):

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Sequence
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -64,7 +65,8 @@ from jax._src.lax import slicing
 from jax._src.lax import utils as lax_utils
 from jax._src.lax import _reduction_order
 from jax._src.layout import Layout
-from jax._src.mesh import get_abstract_mesh, get_concrete_mesh, use_abstract_mesh
+from jax._src.mesh import (AbstractMesh, Mesh, get_abstract_mesh,
+                           get_concrete_mesh, use_abstract_mesh)
 from jax._src.lax.utils import (
   input_dtype, dtype_to_string, standard_multi_result_abstract_eval,
   standard_primitive, standard_abstract_eval)
@@ -2206,9 +2208,237 @@ def composite_transpose(*args, **_):
   )
 
 
+def _adapt_param_for_mesh(val: Any, cur_mesh: AbstractMesh) -> Any:
+  if isinstance(val, NamedSharding):
+    if (not cur_mesh.empty and not val.mesh.empty and
+        val.mesh != cur_mesh and
+        val.mesh.axis_names == cur_mesh.axis_names and
+        val.mesh.axis_sizes == cur_mesh.axis_sizes):
+      return val.update(
+          mesh=cur_mesh,
+          spec=core.modify_spec_for_auto_manual(val.spec, cur_mesh))
+    return val
+  if isinstance(val, (AbstractMesh, Mesh)):
+    if (not cur_mesh.empty and not val.empty and
+        val.abstract_mesh != cur_mesh and
+        val.axis_names == cur_mesh.axis_names and
+        val.axis_sizes == cur_mesh.axis_sizes):
+      return val.update(axis_types=cur_mesh.axis_types)
+    return val
+  if isinstance(val, tuple):
+    new = tuple(_adapt_param_for_mesh(v, cur_mesh) for v in val)
+    return new if any(a is not b for a, b in zip(new, val)) else val
+  return val
+
+
+def _retrace_jaxpr_for_avals(
+    jaxpr: core.Jaxpr, in_avals: Sequence[core.AbstractValue]
+) -> core.Jaxpr:
+  dbg = jaxpr.debug_info
+  if dbg.arg_names is not None and len(dbg.arg_names) != len(in_avals):
+    dbg = dbg.with_unknown_names()
+  out_jaxpr, _ = pe.trace_to_jaxpr(
+      partial(_replay_jaxpr_for_retrace, jaxpr),
+      ft.flatten_args(*in_avals),
+      dbg,
+  )
+  return out_jaxpr
+
+
+def _replay_jaxpr_for_retrace(jaxpr: core.Jaxpr, *args):
+  def read(v: core.Atom) -> Any:
+    return v.val if isinstance(v, core.Literal) else env[v]
+
+  env: dict[core.Var, Any] = {}
+  foreach(env.__setitem__, jaxpr.all_invars, [*jaxpr.consts, *args])
+  lu = core.last_used(jaxpr)
+  cur_mesh = get_abstract_mesh()
+  with config.debug_nans(False):
+    for eqn in jaxpr.eqns:
+      prim = eqn.primitive
+      invals = [read(v) for v in eqn.invars]
+      bind_params = {
+          k: _adapt_param_for_mesh(v, cur_mesh)
+          for k, v in prim.get_bind_params(eqn.params).items()
+      }
+      name_stack = source_info_util.current_name_stack() + eqn.source_info.name_stack
+      mesh_ctx = (use_abstract_mesh(cur_mesh) if not cur_mesh.empty
+                  else contextlib.nullcontext())
+      with (source_info_util.user_context(eqn.source_info.traceback,
+                                          name_stack=name_stack),
+            eqn.ctx.manager,
+            mesh_ctx):
+        ans = _retrace_eqn(prim, invals, bind_params)
+      if prim.multiple_results:
+        foreach(env.__setitem__, eqn.outvars, ans)
+      else:
+        env[eqn.outvars[0]] = ans
+      core.clean_up_dead_vars(eqn, env, lu)
+  return [read(v) for v in jaxpr.outvars]
+
+
+def _retrace_eqn(
+    prim: core.Primitive, invals: list[Any], bind_params: dict[str, Any]
+):
+  if any(core.jaxprs_in_params(bind_params)):
+    if prim is composite_p or prim is core.eval_jaxpr_p:
+      sub = _retrace_jaxpr_for_avals(
+          bind_params['call_jaxpr'], tuple(core.typeof(x) for x in invals))
+      sub, sub_consts = pe.separate_consts(sub)
+      return prim.bind(*sub_consts, *invals, **{**bind_params, 'call_jaxpr': sub})
+    if prim is pjit.jit_p:
+      sub = _retrace_jaxpr_for_avals(
+          bind_params['jaxpr'], tuple(core.typeof(x) for x in invals))
+      return prim.bind(*invals, **{**bind_params, 'jaxpr': sub})
+
+    from jax._src import ad_checkpoint  # pylint: disable=g-import-not-at-top
+    from jax._src.lax.control_flow import common as cf_common  # pylint: disable=g-import-not-at-top
+    from jax._src.lax.control_flow import conditionals  # pylint: disable=g-import-not-at-top
+    from jax._src.lax.control_flow import loops  # pylint: disable=g-import-not-at-top
+
+    if prim is loops.scan_p:
+      ft_in = bind_params['ft_in']
+      ft_out = bind_params['ft_out']
+      length = bind_params['length']
+      sub_jaxpr = bind_params['jaxpr']
+      consts_in, init_in, xs_in = ft_in.update(invals).unpack()
+      const_avals = [core.typeof(c) for c in consts_in]
+      xs_avals = [core.mapped_leading_aval(length, core.typeof(x)) for x in xs_in]
+      cur_init = list(init_in)
+      new_body = sub_jaxpr
+      for _ in range(1 + len(cur_init)):
+        init_avals = [core.typeof(x) for x in cur_init]
+        new_body = _retrace_jaxpr_for_avals(
+            sub_jaxpr, (*const_avals, *init_avals, *xs_avals))
+        out_carry_avals, _ = ft_out.update(new_body.out_avals).unpack()
+        changed = False
+        next_init = []
+        for x, in_a, out_a in zip(cur_init, init_avals, out_carry_avals):
+          if (isinstance(in_a, ShapedArray) and isinstance(out_a, ShapedArray) and
+              (extra := out_a.mat.varying - in_a.mat.varying)):
+            next_init.append(core.pvary(x, tuple(extra)))
+            changed = True
+          else:
+            next_init.append(x)
+        cur_init = next_init
+        if not changed:
+          break
+      new_body, extra_consts = pe.separate_consts(new_body)
+      if extra_consts:
+        consts_ft, init_ft, xs_ft = ft_in.unpack()
+        ft_in = ft.pack(
+            (ft.nones(len(extra_consts) + len(consts_ft)), init_ft, xs_ft))
+      return prim.bind(
+          *extra_consts, *consts_in, *cur_init, *xs_in,
+          **{**bind_params, 'jaxpr': new_body, 'ft_in': ft_in})
+
+    if prim is loops.while_p:
+      cond_nconsts = bind_params['cond_nconsts']
+      body_nconsts = bind_params['body_nconsts']
+      cond_jaxpr = bind_params['cond_jaxpr']
+      body_jaxpr = bind_params['body_jaxpr']
+      cconsts, bconsts, init_in = split_list(invals, [cond_nconsts, body_nconsts])
+      cconst_avals = [core.typeof(c) for c in cconsts]
+      bconst_avals = [core.typeof(c) for c in bconsts]
+      cur_init = list(init_in)
+      new_cond, new_body = cond_jaxpr, body_jaxpr
+      for _ in range(2 + len(cur_init)):
+        init_avals = [core.typeof(x) for x in cur_init]
+        new_body = _retrace_jaxpr_for_avals(
+            body_jaxpr, (*bconst_avals, *init_avals))
+        new_cond = _retrace_jaxpr_for_avals(
+            cond_jaxpr, (*cconst_avals, *init_avals))
+        pred_a = new_cond.out_avals[0]
+        pred_vma = (pred_a.mat.varying if isinstance(pred_a, ShapedArray)
+                    else frozenset())
+        changed = False
+        next_init = []
+        for x, in_a, out_a in zip(cur_init, init_avals, new_body.out_avals):
+          if isinstance(in_a, ShapedArray) and isinstance(out_a, ShapedArray):
+            extra = (out_a.mat.varying | pred_vma) - in_a.mat.varying
+            if extra:
+              next_init.append(core.pvary(x, tuple(extra)))
+              changed = True
+              continue
+          next_init.append(x)
+        cur_init = next_init
+        if not changed:
+          break
+      new_cond, extra_cconsts = pe.separate_consts(new_cond)
+      new_body, extra_bconsts = pe.separate_consts(new_body)
+      return prim.bind(
+          *extra_cconsts, *cconsts, *extra_bconsts, *bconsts, *cur_init,
+          **{**bind_params,
+             'cond_jaxpr': new_cond,
+             'body_jaxpr': new_body,
+             'cond_nconsts': cond_nconsts + len(extra_cconsts),
+             'body_nconsts': body_nconsts + len(extra_bconsts)})
+
+    if prim is conditionals.cond_p:
+      index, *operands = invals
+      op_avals = tuple(core.typeof(x) for x in operands)
+      traced = [
+          _retrace_jaxpr_for_avals(b, op_avals) for b in bind_params['branches']
+      ]
+      idx_a = core.typeof(index)
+      idx_vma = idx_a.mat.varying if isinstance(idx_a, ShapedArray) else frozenset()
+      num_outs = len(traced[0].out_avals)
+      target_vmas = [
+          idx_vma.union(*(
+              a.mat.varying for nb in traced
+              if isinstance(a := nb.out_avals[k], ShapedArray)))
+          for k in range(num_outs)
+      ]
+      aligned = []
+      for orig_b, nb in zip(bind_params['branches'], traced):
+        missing = [
+            tuple(target_vmas[k] - a.mat.varying)
+            if isinstance(a := nb.out_avals[k], ShapedArray) and
+               (target_vmas[k] - a.mat.varying)
+            else ()
+            for k in range(num_outs)
+        ]
+        if any(missing):
+          def _branch_with_pvary(*b_args, _b=orig_b, _m=tuple(missing)):
+            outs = _replay_jaxpr_for_retrace(_b, *b_args)
+            return [core.pvary(o, m) if m else o for o, m in zip(outs, _m)]
+          dbg = orig_b.debug_info
+          if dbg.arg_names is not None and len(dbg.arg_names) != len(op_avals):
+            dbg = dbg.with_unknown_names()
+          nb, _ = pe.trace_to_jaxpr(
+              _branch_with_pvary, ft.flatten_args(*op_avals), dbg)
+        aligned.append(nb)
+      sep = [pe.separate_consts(nb) for nb in aligned]
+      new_branches, branch_consts = util.unzip2(sep)
+      if any(branch_consts):
+        new_branches, extra_consts = cf_common._merge_common_consts(
+            new_branches, branch_consts)
+        operands = [*extra_consts, *operands]
+      return prim.bind(
+          index, *operands, **{**bind_params, 'branches': tuple(new_branches)})
+
+    if prim is ad_checkpoint.remat_p:
+      sub = _retrace_jaxpr_for_avals(
+          bind_params['jaxpr'], tuple(core.typeof(x) for x in invals))
+      sub, extra_consts = pe.separate_consts(sub)
+      prevent_cse = bind_params['prevent_cse']
+      if extra_consts and not isinstance(prevent_cse, bool):
+        prevent_cse = (True,) * len(extra_consts) + tuple(prevent_cse)
+      return prim.bind(
+          *extra_consts, *invals,
+          **{**bind_params, 'jaxpr': sub, 'prevent_cse': prevent_cse})
+
+  with config.auto_pcast(True):
+    invals = core.auto_insert_reshard(*invals)
+  return prim.bind(*invals, **bind_params)
+
+
 def _composite_batch(axis_data, args, dims, *, call_jaxpr, **params):
   if all(d is None for d in dims):
-    outs = composite_p.bind(*args, call_jaxpr=call_jaxpr, **params)
+    in_avals = tuple(core.typeof(x) for x in args)
+    inner_jaxpr = _retrace_jaxpr_for_avals(call_jaxpr, in_avals)
+    inner_jaxpr, consts = pe.separate_consts(inner_jaxpr)
+    outs = composite_p.bind(*consts, *args, call_jaxpr=inner_jaxpr, **params)
     return outs, [None] * len(outs)
   axis_size = axis_data.size
   ema = axis_data.explicit_mesh_axis
@@ -2225,20 +2455,11 @@ def _composite_batch(axis_data, args, dims, *, call_jaxpr, **params):
           x if d is None else squeeze(x, (d,))
           for x, d in zip(xs, dims)
       ]
-      if ema:
-        in_avals = tuple(core.typeof(x) for x in squeezed)
-        inner_jaxpr, _ = pe.trace_to_jaxpr(
-            core.jaxpr_as_fun(call_jaxpr),
-            ft.flatten_args(*in_avals),
-            call_jaxpr.jaxpr.debug_info,
-        )
-        consts = inner_jaxpr.consts
-        inner_jaxpr = pe.convert_constvars_jaxpr(inner_jaxpr)
-        bind_args = core.auto_insert_reshard(*consts, *squeezed)
-      else:
-        inner_jaxpr = call_jaxpr
-        bind_args = squeezed
-      outs = composite_p.bind(*bind_args, call_jaxpr=inner_jaxpr, **params)
+      in_avals = tuple(core.typeof(x) for x in squeezed)
+      inner_jaxpr = _retrace_jaxpr_for_avals(call_jaxpr, in_avals)
+      inner_jaxpr, consts = pe.separate_consts(inner_jaxpr)
+      outs = composite_p.bind(
+          *consts, *squeezed, call_jaxpr=inner_jaxpr, **params)
       return [
           expand_dims(o, (0,)) if mapped else o
           for o, mapped in zip(outs, out_mapped)
