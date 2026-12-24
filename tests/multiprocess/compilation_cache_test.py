@@ -238,22 +238,27 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
     # Processes that share binaries agree their reads, asked to or not. Process
     # 0 alone writes its disk, which it reads the program from at every later
     # request, and its peer's holds nothing: it answers each with the binary it
-    # compiled, compiling it again once neither holds that, as neither does
-    # that began again.
+    # compiled, compiling it again once it holds that no more, whose binary its
+    # peer loads, whether or not it holds the one before.
     self.configure(
         jax_agree_cache_reads_between_hosts=False,
         jax_share_binary_between_hosts=True,
         jax_share_binary_between_hosts_timeout_ms=60_000)
-    with mock.patch.object(
-        compiler, "backend_compile_and_load",
-        wraps=compiler.backend_compile_and_load) as compiles:
-      for restarted in (False, False, True):
-        if restarted:
+    with (mock.patch.object(
+              compiler, "backend_compile_and_load",
+              wraps=compiler.backend_compile_and_load) as compiles,
+          mock.patch.object(
+              compilation_cache, "decompress_executable",
+              wraps=compilation_cache.decompress_executable) as loads):
+      for forgetting in ((), (), (0,), (0, 1)):
+        if jax.process_index() in forgetting:
           compiler._compile_and_share_module.modules_cache.clear()
         step, = self.compiled([_step(less=3)])
         self.assertSteps(step, less=3)
         jax.clear_caches()
-    self.assertEqual(compiles.call_count, 2 * (jax.process_index() == 0))
+    self.assertEqual(
+        (compiles if jax.process_index() == 0 else loads).call_count, 3)
+    self.assertEqual(compiles.call_count, 3 * (jax.process_index() == 0))
     self.assertEqual(self.unvoted(), [])
 
   def test_a_keyless_leader_and_sharing_peers_compile_apart(self):

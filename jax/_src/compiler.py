@@ -18,9 +18,7 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable
-from collections.abc import Iterator
 from collections.abc import Sequence
-import contextlib
 import copy
 import dataclasses
 import enum
@@ -825,6 +823,14 @@ _SHARED, _HELD, _FAILED = b"+", b"=", b"-"
 the binary, the number of the round whose binary it holds, or its failure."""
 
 
+class _SharedModule(NamedTuple):
+  """A module a process holds of those shared between hosts: the binary of the
+  round `number` of the distributed session `client`."""
+  client: Any
+  number: int
+  executable: xc.LoadedExecutable
+
+
 # The process with the first_process_id should compile the module and write it
 # to the K-V storage.
 def _compile_and_share_module(
@@ -851,14 +857,17 @@ def _compile_and_share_module(
   # Every round is answered, one whose module process 0 holds too: which of a
   # process's threads holds the module as it asks is its own. An answer is
   # written once and stays, so a round answered by an earlier one's binary
-  # reads that.
-  held = _compile_and_share_module.modules_cache.get(shared)  # pyrefly: ignore[missing-attribute]
+  # reads that, where a process holds another or none: every process runs the
+  # result of one compile. One held of an earlier session, which this one's
+  # store never held, is let go.
+  held: _SharedModule | None = _compile_and_share_module.modules_cache.get(shared)  # pyrefly: ignore[missing-attribute]
+  if held is not None and held.client is not global_client:
+    held = None
   if distributed.global_state.process_id == first_process_id:
-    earlier = _occurrences.answered(global_client, shared)
-    if held is not None and earlier is not None:
+    if held is not None:
       global_client.key_value_set_bytes(
-          f"{shared}/{number}", _HELD + str(earlier).encode())
-      return held
+          f"{shared}/{number}", _HELD + str(held.number).encode())
+      return held.executable
     logger.debug("Process %d compiling and sharing module: %s",
                  first_process_id, module_name)
     try:
@@ -880,24 +889,23 @@ def _compile_and_share_module(
           f"{shared}/{number}", _FAILED + f"{type(ex).__name__}: {ex}".encode())
       raise
     global_client.key_value_set_bytes(f"{shared}/{number}", outcome)
-    _occurrences.answer(global_client, shared, number)
   else:
     logger.debug("Waiting for module: %s from process %d", module_name,
                  first_process_id)
     outcome = global_client.blocking_key_value_get_bytes(
         f"{shared}/{number}", share_timeout
     )
-    if outcome.startswith(_HELD) and held is None:
-      earlier = int(outcome.removeprefix(_HELD))
+    if outcome.startswith(_HELD):
+      number = int(outcome.removeprefix(_HELD))
+      if held is not None and held.number == number:
+        return held.executable
       outcome = global_client.blocking_key_value_get_bytes(
-          f"{shared}/{earlier}", share_timeout
+          f"{shared}/{number}", share_timeout
       )
     if outcome.startswith(_FAILED):
       raise RuntimeError(
           f"process {first_process_id}, which compiles '{module_name}' for "
           f"its peers, failed: {outcome.removeprefix(_FAILED).decode()}")
-    if held is not None:
-      return held
     serialized_executable = compilation_cache.decompress_executable(
         outcome.removeprefix(_SHARED)
     )
@@ -905,7 +913,8 @@ def _compile_and_share_module(
         serialized_executable, executable_devices, compile_options,
         host_callbacks)
 
-  _compile_and_share_module.modules_cache[shared] = executable  # pyrefly: ignore[missing-attribute]
+  _compile_and_share_module.modules_cache[shared] = _SharedModule(  # pyrefly: ignore[missing-attribute]
+      global_client, number, executable)
   return executable
 
 
@@ -1012,38 +1021,22 @@ def _program(digest: bytes, devices: xc.DeviceList) -> str:
 
 
 class _Occurrences:
-  """How many cache votes of each kind on each program a distributed session
-  has asked, from 1 for each client: a program's n-th vote of a kind is its
-  n-th on every process, whatever order the processes request their programs in
-  (one may compile a step's programs on threads at once). And which round of a
-  module this process answered with its binary in the session, if any."""
+  """How many cache votes of each kind on each program a distributed session has
+  asked, from 1 for each client: a program's n-th vote of a kind is its n-th on
+  every process, whatever order the processes request their programs in (one
+  may compile a step's programs on threads at once)."""
 
   def __init__(self):
     self.lock = threading.Lock()
     self.client: Any = None
     self.counts: collections.Counter[str] = collections.Counter()
-    self.binaries: dict[str, int] = {}
-
-  @contextlib.contextmanager
-  def _session(self, client: Any) -> Iterator[None]:
-    with self.lock:
-      if self.client is not client:
-        self.client, self.counts, self.binaries = (
-            client, collections.Counter(), {})
-      yield
 
   def next(self, client: Any, name: str) -> int:
-    with self._session(client):
+    with self.lock:
+      if self.client is not client:
+        self.client, self.counts = client, collections.Counter()
       self.counts[name] += 1
       return self.counts[name]
-
-  def answered(self, client: Any, name: str) -> int | None:
-    with self._session(client):
-      return self.binaries.get(name)
-
-  def answer(self, client: Any, name: str, number: int) -> None:
-    with self._session(client):
-      self.binaries[name] = number
 
 
 _occurrences = _Occurrences()
