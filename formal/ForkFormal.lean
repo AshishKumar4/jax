@@ -1,0 +1,9 @@
+import ForkFormal.Ra2aBarrier
+
+/-!
+# The patch stack's concurrent protocols, modelled and checked
+
+Each module models one protocol a patch of `third_party/xla/` adds or relies on, as a transition system, and proves
+what the patch needs of it: that it synchronizes, that no run deadlocks, or the run that does where the patch's
+condition fails.
+-/

@@ -1,0 +1,13 @@
+name = "fork_formal"
+defaultTargets = ["ForkFormal"]
+
+# nvgpu-lean's formal semantics of NVIDIA GPUs (and, through it, Mathlib), at the revision Rime's proofs pin.
+[[require]]
+name = "nvgpu"
+git = "https://github.com/AshishKumar4/nvgpu-lean"
+rev = "078ebdc505795d455dae3af8b981dc60990dae4f"
+
+# The models of the fork's concurrent patches and their proofs, each beside the patch it models.
+[[lean_lib]]
+name = "ForkFormal"
+leanOptions = { warningAsError = true }
