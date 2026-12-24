@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import tempfile
@@ -205,6 +206,41 @@ class LRUCacheTest(LRUCacheTestCase):
     cache.put("b", b"b")
     self.assertCacheKeys(("a", "b"))
 
+  def test_replace(self):
+    for max_size in (-1, 4):
+      cache = LRUCache(self.name, max_size=max_size)
+      cache.replace("a", b"aa")
+      cache.put("b", b"b")
+      cache.replace("a", b"ccc")
+      self.assertEqual((cache.get("a"), cache.get("b")), (b"ccc", b"b"))
+      self.assertCacheKeys(("a", "b"))
+      cache.delete("a")
+      cache.delete("b")
+
+    # One larger than the cache leaves the one it was to replace.
+    cache.put("a", b"aa")
+    with self.assertWarns(UserWarning):
+      cache.replace("a", b"ccccc")
+    self.assertEqual(cache.get("a"), b"aa")
+
+  def test_a_write_that_fails_leaves_every_entry(self):
+    # Of a cache with room for one of the two alone.
+    cache = LRUCache(self.name, max_size=3)
+    cache.put("a", b"aa")
+
+    def full(descriptor, mode):
+      os.close(descriptor)
+      raise OSError(errno.ENOSPC, "no space left on device")
+
+    for write, key in ((cache.put, "b"), (cache.replace, "b"), (cache.replace, "a")):
+      with mock.patch.object(os, "fdopen", side_effect=full), self.assertRaises(OSError):
+        write(key, b"bb")
+      self.assertEqual(cache.get("a"), b"aa")
+      self.assertCacheKeys(("a",))
+    self.assertEmpty(list(self.path.glob("*.tmp")))
+    cache.put("b", b"bb")
+    self.assertCacheKeys(("b",))
+
   def test_max_size(self):
     cache = LRUCache(self.name, max_size=1)
 
@@ -241,7 +277,7 @@ class LRUCacheTest(LRUCacheTestCase):
     observed_miss = threading.Event()
     resume = threading.Event()
 
-    def pause_after_miss(additional_size):
+    def pause_after_miss(**_):
       observed_miss.set()
       if not resume.wait(10):
         raise RuntimeError("writer not released")

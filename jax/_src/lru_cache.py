@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import logging
 import os
@@ -153,6 +154,22 @@ class LRUCache(CacheInterface):
       key: The key under which the data will be stored.
       val: The data to be stored.
     """
+    self._write(key, value, replace=False)
+
+  def replace(self, key: str, value: bytes) -> None:
+    """Adds an entry to the cache in place of the one for the key, if any.
+
+    The entry there stays until the new one is whole. A value larger than the
+    cache, or a write that fails, leaves it, and a reader or another writer
+    finds the one or the other, never a part and never neither.
+
+    Args:
+      key: The key under which the data will be stored.
+      value: The data to be stored.
+    """
+    self._write(key, value, replace=True)
+
+  def _write(self, key: str, value: bytes, *, replace: bool) -> None:
     if not key:
       raise ValueError("key cannot be empty")
 
@@ -169,10 +186,8 @@ class LRUCache(CacheInterface):
       self.lock.acquire(timeout=self.lock_timeout_secs)
 
     try:
-      if cache_path.exists():
+      if not replace and cache_path.exists():
         return
-
-      self._evict_if_needed(additional_size=len(value))
 
       if self._is_local:
         # Publish a complete entry without replacing a concurrent winner. Two unbounded
@@ -185,13 +200,20 @@ class LRUCache(CacheInterface):
         try:
           with os.fdopen(descriptor, "wb") as file:
             file.write(value)
-          try:
-            os.link(written, cache_path)
-          except FileExistsError:
-            return
+          # Other entries give way to a whole one alone, not to a write that fails.
+          self._evict_if_needed(additional_size=len(value), replaced=key)
+          if replace:
+            os.replace(written, cache_path)
+          else:
+            try:
+              os.link(written, cache_path)
+            except FileExistsError:
+              return
         finally:
-          os.unlink(written)
+          with contextlib.suppress(FileNotFoundError):  # `os.replace` moved it.
+            os.unlink(written)
       else:
+        self._evict_if_needed(additional_size=len(value), replaced=key)
         cache_path.write_bytes(value)
 
       if self.eviction_enabled:
@@ -203,7 +225,7 @@ class LRUCache(CacheInterface):
       if self.eviction_enabled:
         self.lock.release()
 
-  def _evict_if_needed(self, *, additional_size: int = 0) -> None:
+  def _evict_if_needed(self, *, additional_size: int = 0, replaced: str | None = None) -> None:
     """Evicts the least recently used items from the cache if necessary
     to ensure the cache does not exceed its maximum size.
 
@@ -211,6 +233,8 @@ class LRUCache(CacheInterface):
       additional_size: The size of the new entry being added to the cache.
         This is included to account for the new entry when checking if
         eviction is needed.
+      replaced: The key whose entry the new one replaces, which is neither
+        counted nor evicted.
     """
     if not self.eviction_enabled:
       return
@@ -227,6 +251,9 @@ class LRUCache(CacheInterface):
         file_size = cache_path.stat().length  # pyrefly: ignore[missing-attribute]
 
       key = cache_path.name.removesuffix(_CACHE_SUFFIX)
+      if key == replaced:
+        continue
+
       atime_path = self.path / f"{key}{_ATIME_SUFFIX}"
       if atime_path.exists():
         file_atime = int.from_bytes(atime_path.read_bytes(), "little")
