@@ -6,7 +6,7 @@ index e7fda5c..f1b1b7a 100644
  # TODO: publish an official version of rules_ml_toolchain to BCR
  bazel_dep(name = "rules_ml_toolchain")
  
-+bazel_dep(name = "rime_xla", version = "0.2.3")
++bazel_dep(name = "rime_xla", version = "0.2.10")
 +
  # To calculate integrity:
  # wget -O temp_module_archive.tar.gz <archive URL>
@@ -15,7 +15,15 @@ diff --git a/xla/backends/gpu/BUILD b/xla/backends/gpu/BUILD
 index 3c262ae..7e38aeb 100644
 --- a/xla/backends/gpu/BUILD
 +++ b/xla/backends/gpu/BUILD
-@@ -740,6 +740,7 @@ cc_library(
+@@ -195,6 +195,7 @@ cc_library(
+         "//xla/backends/gpu/hlo/transforms/hlo_scheduling:gpu_latency_hiding_scheduler",
+         "//xla/backends/gpu/hlo/utils:determinism",
+         "//xla/backends/gpu/hlo/utils:flag_utils",
++        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
+         "//xla/backends/gpu/runtime:early_exit_compilation_result",
+         "//xla/backends/gpu/runtime:gpu_aot_compilation_result",
+         "//xla/backends/gpu/runtime:gpu_executable",
+@@ -740,6 +741,7 @@ cc_library(
          "//xla/backends/gpu/hlo/transforms:rime_composite_rewriter",
          "//xla/backends/gpu/hlo/transforms:triangular_solve_rewriter",
          "//xla/backends/gpu/libraries/cub:cub_sort_thunk_emitter_registration",
@@ -23,6 +31,58 @@ index 3c262ae..7e38aeb 100644
          "//xla/backends/gpu/libraries/rime:rime_xla_bridge",
          "//xla/backends/gpu/target_lowering:nvptx_backend",
          "//xla/backends/gpu/target_lowering:ptx_compile_options_from_debug_options",
+diff --git a/xla/backends/gpu/gpu_compiler.cc b/xla/backends/gpu/gpu_compiler.cc
+index 3b16bbe..d8c7a21 100644
+--- a/xla/backends/gpu/gpu_compiler.cc
++++ b/xla/backends/gpu/gpu_compiler.cc
+@@ -179,6 +179,7 @@ limitations under the License.
+ #include "xla/backends/gpu/hlo/transforms/windowed_einsum_handler.h"
+ #include "xla/backends/gpu/hlo/utils/determinism.h"
+ #include "xla/backends/gpu/hlo/utils/flag_utils.h"
++#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
+ #include "xla/backends/gpu/runtime/early_exit_compilation_result.h"
+ #include "xla/backends/gpu/runtime/gpu_aot_compilation_result.h"
+ #include "xla/backends/gpu/runtime/gpu_executable.h"
+@@ -1731,27 +1732,37 @@ bool IsFfiCustomCall(const HloInstruction* hlo, se::Platform::Id platform_id) {
+     return false;
+   }
+   return ffi::FindHandler(custom_call->custom_call_target(),
+                           platform_id->ToName())
+-      .ok();
++             .ok() ||
++         NativeCustomCallHandlerRegistry::GetGlobal()
++             .Lookup(custom_call->custom_call_target())
++             .has_value();
++}
++
++bool IsTritonCustomCall(const HloInstruction* hlo) {
++  auto* custom_call = DynCast<HloCustomCallInstruction>(hlo);
++  return custom_call != nullptr &&
++         custom_call->custom_call_target() == "__gpu$xla.gpu.triton";
+ }
+ 
+ absl::Status RunDynamicSliceFusionPasses(HloModule* hlo_module,
+                                          se::Platform::Id platform_id,
+                                          CompilationStats* compilation_stats) {
+   const DebugOptions& opts = hlo_module->config().debug_options();
+ 
+   // Always annotate dynamic slice operation with statically know offsets. We
+   // rely on these annotations when running fusion dispatch pipeline to optimize
+   // DS/DUS fusions that can be replaced by a more efficient copy operation.
+   HloPassPipeline pipeline("dynamic-slice", compilation_stats);
+   pipeline.AddPass<DynamicSliceAnnotator>(
+       opts.xla_gpu_experimental_enable_dynamic_slice_table_offsets());
+ 
+   if (opts.xla_gpu_enable_dynamic_slice_fusion()) {
+     DynamicSliceFusionRewriterV2::Options opts;
+     opts.predicate = [platform_id](const HloInstruction* instr) {
+       return IsNonFusedCublasLtMatmul(*instr) ||
+-             IsFfiCustomCall(instr, platform_id);
++             IsFfiCustomCall(instr, platform_id) ||
++             IsTritonCustomCall(instr);
+     };
+     pipeline.AddPass<DynamicSliceFusionRewriterV2>(platform_id,
+                                                    std::move(opts));
 diff --git a/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD b/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD
 index 56bff9e..52a380b 100644
 --- a/xla/backends/gpu/libraries/native_custom_call_thunks/BUILD
@@ -1467,7 +1527,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,3467 @@
+@@ -0,0 +1,3659 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -4933,6 +4993,198 @@ index 0000000..9d7de5d
 +}
 +#endif
 +
++TEST_F(RimeXlaPipelineTest,
++       Stage5GraphFusionRewritesPlainHloGemmNormAndRowNormBwdHook) {
++  const rime_bridge::RimeXlaApiLoadResult loaded =
++      rime_bridge::LoadRimeXlaApi();
++  TF_ASSERT_OK(loaded.status);
++  ASSERT_NE(loaded.api, nullptr);
++  ASSERT_NE(loaded.api->rewrite_computation, nullptr)
++      << "librime_xla.so must export rime_xla_rewrite_computation";
++
++  constexpr absl::string_view kHlo = R"(
++    HloModule stage5_plain_hlo_fusion
++
++    %sum_f32 {
++      %a = f32[] parameter(0)
++      %b = f32[] parameter(1)
++      ROOT %add = f32[] add(%a, %b)
++    }
++
++    %rime.row_norm_bwd.decomp {
++      %p0 = bf16[32,256]{1,0} parameter(0)
++      %p1 = bf16[32,256]{1,0} parameter(1)
++      %p2 = f32[32]{0} parameter(2)
++      %p3 = bf16[256]{0} parameter(3)
++      %z = f32[32,256]{1,0} convert(%p0)
++      ROOT %out = (bf16[32,256]{1,0}, f32[32,256]{1,0}) tuple(%p0, %z)
++    }
++
++    ENTRY %main {
++      // 1. Plain HLO RMSNorm -> rime.row_norm_fwd (feeds chained GEMM below).
++      %nx = bf16[128,256]{1,0} parameter(0)
++      %nw = bf16[256]{0} parameter(1)
++      %nx32 = f32[128,256]{1,0} convert(%nx)
++      %nsq = f32[128,256]{1,0} multiply(%nx32, %nx32)
++      %z0 = f32[] constant(0.0)
++      %nsum = f32[128]{0} reduce(%nsq, %z0), dimensions={1}, to_apply=%sum_f32
++      %c256 = f32[128]{0} constant(256.0)
++      %nmsq = f32[128]{0} divide(%nsum, %c256)
++      %ceps = f32[128]{0} constant(1e-6)
++      %nvar = f32[128]{0} add(%nmsq, %ceps)
++      %ninv = f32[128]{0} rsqrt(%nvar)
++      %ninv_b = f32[128,256]{1,0} broadcast(%ninv), dimensions={0}
++      %nnorm = f32[128,256]{1,0} multiply(%nx32, %ninv_b)
++      %nw32 = f32[256]{0} convert(%nw)
++      %nw_b = f32[128,256]{1,0} broadcast(%nw32), dimensions={1}
++      %nscaled = f32[128,256]{1,0} multiply(%nnorm, %nw_b)
++      %norm_y = bf16[128,256]{1,0} convert(%nscaled)
++
++      // 2. Chained plain HLO GEMM(%norm_y, %b) + bf16 bias + SiLU -> hooked rime.gemm
++      %b = bf16[256,256]{1,0} parameter(2)
++      %bias = bf16[256]{0} parameter(3)
++      %dot = f32[128,256]{1,0} dot(%norm_y, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      %bias_b = bf16[128,256]{1,0} broadcast(%bias), dimensions={1}
++      %bias_f32 = f32[128,256]{1,0} convert(%bias_b)
++      %biased = f32[128,256]{1,0} add(%dot, %bias_f32)
++      %sig = f32[128,256]{1,0} logistic(%biased)
++      %silu = f32[128,256]{1,0} multiply(%biased, %sig)
++      %gemm_y = bf16[128,256]{1,0} convert(%silu)
++
++      // 3. rime.row_norm_bwd + residual cotangent add -> hooked rime.row_norm_bwd
++      %dy = bf16[32,256]{1,0} parameter(4)
++      %bx = bf16[32,256]{1,0} parameter(5)
++      %stats = f32[32]{0} parameter(6)
++      %bw = bf16[256]{0} parameter(7)
++      %dres = bf16[32,256]{1,0} parameter(8)
++      %bwd = (bf16[32,256]{1,0}, f32[32,256]{1,0}) call(%dy, %bx, %stats, %bw),
++        to_apply=%rime.row_norm_bwd.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{kind = \"rmsnorm\", has_weight = true}",
++          composite.name="rime.row_norm_bwd",
++          composite.version="1"
++        }
++      %dx = bf16[32,256]{1,0} get-tuple-element(%bwd), index=0
++      %dw = f32[32,256]{1,0} get-tuple-element(%bwd), index=1
++      %dx_sum = bf16[32,256]{1,0} add(%dx, %dres)
++
++      ROOT %out = (bf16[128,256]{1,0}, bf16[128,256]{1,0}, bf16[32,256]{1,0}, f32[32,256]{1,0})
++        tuple(%gemm_y, %norm_y, %dx_sum, %dw)
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                          ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++
++  std::vector<const HloCustomCallInstruction*> rime_calls;
++  for (const HloInstruction* inst :
++       module->entry_computation()->instructions()) {
++    if (inst->opcode() == HloOpcode::kCustomCall &&
++        inst->custom_call_target() == RIME_XLA_CUSTOM_CALL_TARGET) {
++      rime_calls.push_back(Cast<HloCustomCallInstruction>(inst));
++    }
++    EXPECT_NE(inst->opcode(), HloOpcode::kDot)
++        << "plain HLO dot should have fused into __rime$kernel";
++    EXPECT_NE(inst->opcode(), HloOpcode::kRsqrt)
++        << "plain HLO RMSNorm should have fused into __rime$kernel";
++  }
++  ASSERT_EQ(rime_calls.size(), 3);
++
++  std::string rewritten_hlo = module->ToString();
++  for (const HloCustomCallInstruction* cc : rime_calls) {
++    NativeCustomCallHandlerTester::Options opt;
++    opt.gpu_model = GpuModel::H100_SXM;
++    opt.instruction_name = std::string(cc->name());
++    TF_ASSERT_OK_AND_ASSIGN(
++        auto tester, NativeCustomCallHandlerTester::Create(rewritten_hlo, opt));
++    TF_ASSERT_OK_AND_ASSIGN(ThunkSequence thunks,
++                            EmitWithFakeProvider(*tester));
++    ASSERT_GE(thunks.size(), 1);
++  }
++}
++
++TEST_F(RimeXlaPipelineTest,
++       Stage5GraphFusionRespectsUnmappedCyclesDotAlgorithmAndTotalOrder) {
++  const rime_bridge::RimeXlaApiLoadResult loaded =
++      rime_bridge::LoadRimeXlaApi();
++  TF_ASSERT_OK(loaded.status);
++  ASSERT_NE(loaded.api, nullptr);
++  ASSERT_NE(loaded.api->rewrite_computation, nullptr);
++
++  constexpr absl::string_view kHlo = R"(
++    HloModule stage5_safety_guards
++
++    ENTRY %main {
++      // 1. Unmapped S16 dtype path from dot back into consumer: MUST NOT cycle.
++      %a = bf16[128,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      %m = f32[128,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      %m_s16 = s16[128,256]{1,0} convert(%m)
++      %side = f32[128,256]{1,0} convert(%m_s16)
++      %y_cyc = f32[128,256]{1,0} add(%m, %side)
++
++      // 2. Explicit F16_F16_F16 dot algorithm: MUST NOT fuse into F32-accum rime.gemm.
++      %fa = f16[128,256]{1,0} parameter(2)
++      %fb = f16[256,256]{1,0} parameter(3)
++      %fdot = f16[128,256]{1,0} dot(%fa, %fb),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0},
++        algorithm=dot_f16_f16_f16
++
++      // 3. Float TOTALORDER comparison after a dot: MUST stay opaque (not eq.f32 hook).
++      %m2 = f32[128,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      %z0 = f32[] constant(0.0)
++      %z0_b = f32[128,256]{1,0} broadcast(%z0), dimensions={}
++      %one = f32[] constant(1.0)
++      %one_b = f32[128,256]{1,0} broadcast(%one), dimensions={}
++      %is_pos0 = pred[128,256]{1,0} compare(%m2, %z0_b), direction=EQ, type=TOTALORDER
++      %y_ord = f32[128,256]{1,0} select(%is_pos0, %one_b, %m2)
++
++      ROOT %out = (f32[128,256]{1,0}, f16[128,256]{1,0}, f32[128,256]{1,0})
++        tuple(%y_cyc, %fdot, %y_ord)
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                          ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  TF_ASSERT_OK(rewriter.Run(module.get()).status());
++
++  // Every instruction must remain acyclic (`MakeInstructionPostOrder` / verifier)
++  // and both `dot_f16_f16_f16` and `TOTALORDER` compare must remain untouched.
++  bool saw_f16_dot = false;
++  bool saw_total_order_cmp = false;
++  for (const HloInstruction* inst :
++       module->entry_computation()->MakeInstructionPostOrder()) {
++    if (inst->opcode() == HloOpcode::kDot &&
++        inst->precision_config().algorithm() ==
++            PrecisionConfig::ALG_DOT_F16_F16_F16) {
++      saw_f16_dot = true;
++    }
++    if (inst->opcode() == HloOpcode::kCompare &&
++        Cast<HloCompareInstruction>(inst)->order() ==
++            Comparison::Order::kTotal) {
++      saw_total_order_cmp = true;
++    }
++  }
++  EXPECT_TRUE(saw_f16_dot);
++  EXPECT_TRUE(saw_total_order_cmp);
++
++  // 4. Driver PTX ceiling below target's minimum (sm90a with PTX 7.8) must
++  //    cleanly decline graph fusion on plain HLO instead of returning an error.
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> old_drv_module,
++                          ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter old_drv_rewriter(desc, /*driver_ptx_major=*/7,
++                                         /*driver_ptx_minor=*/8);
++  EXPECT_THAT(old_drv_rewriter.Run(old_drv_module.get()), IsOkAndHolds(false));
++}
++
 +}  // namespace
 +}  // namespace xla::gpu
 diff --git a/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
@@ -4940,7 +5192,7 @@ new file mode 100644
 index 0000000..61dd928
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,431 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -5014,6 +5266,9 @@ index 0000000..61dd928
 +      dlsym(handle, "rime_xla_compile_kernel"));
 +  api->free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(
 +      dlsym(handle, "rime_xla_free_buf"));
++  api->rewrite_computation = reinterpret_cast<int32_t (*)(
++      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
++      dlsym(handle, "rime_xla_rewrite_computation"));
 +  if (!api->valid()) {
 +    delete api;
 +    return {nullptr,
@@ -5807,7 +6062,24 @@ index 7cf88ec..8743e02 100644
    auto released_lock_keeper = llvm_options_lock_->TemporarilyReleaseLock();
    NativeCustomCallEmitterContextImpl ctx(this, instr);
    return handler(*instr, ctx);
-@@ -3360,7 +3547,9 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+@@ -1791,9 +1978,15 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
+                                       borrowed_context->get());
+   auto call_zeroed_outputs = call.zeroed_outputs;
+ 
++  // Resolve slices through the emitter rather than through the buffer
++  // assignment so dynamic_slice_fusion allocation overrides are applied.
++  auto slice_provider = [this](const HloInstruction& instruction,
++                               const ShapeIndex& index) {
++    return GetAllocationSlice(&instruction, index);
++  };
+   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
+                         emitters::KernelArguments::Create(
+-                            thunk_emitter_context_->buffer_assignment(),
++                            slice_provider,
+                             GetDefaultBufferAlignment(), instr));
+   std::string fingerprint = absl::StrCat(
+       "(", emitters::GetArgumentFingerprint(kernel_arguments.args()), ")",
+@@ -3360,7 +3553,9 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
      llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
      KernelCompiler* compiler,
      xla::cpu::TargetMachineOptions cpu_target_machine_options,
@@ -5818,7 +6090,7 @@ index 7cf88ec..8743e02 100644
    tsl::profiler::TraceMe traceme("CompileModuleToThunks");
    const se::DeviceDescription& device_desc =
        gpu_topology.gpu_target_config().device_description;
-@@ -3424,7 +3613,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
+@@ -3424,7 +3619,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
        results.execution_stream_assignment.get(), platform_id->ToName(),
        gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
        data_layout, compiler, std::move(cpu_target_machine_options),
