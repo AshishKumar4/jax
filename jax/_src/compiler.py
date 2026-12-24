@@ -521,14 +521,21 @@ def compile_or_get_cached(
         host_callbacks)
 
   retrieved_executable, retrieved_compile_time = None, None
-  cache_retrieval_time = 0.0
+  cache_retrieval_time, unread = 0.0, None
   if cache_key is not None:
     monitoring.record_event('/jax/compilation_cache/compile_requests_use_cache')
     # A compile-only client reads an entry back as an unloaded executable.
     cache_retrieval_start = time.monotonic()
-    retrieved_executable, retrieved_compile_time = _cache_read(
-        module_name, cache_key, compile_options, backend, executable_devices,
-        host_callbacks)
+    try:
+      retrieved_executable, retrieved_compile_time = _cache_read(
+          module_name, cache_key, compile_options, backend, executable_devices,
+          host_callbacks)
+    except Exception as ex:
+      # A read asked to raise its failure (jax_raise_persistent_cache_errors):
+      # its peers wait for its vote, which raises it on every process.
+      if agreeing is None:
+        raise
+      unread = ex
     cache_retrieval_time = time.monotonic() - cache_retrieval_start
 
   # A process with no key (its cache off, or its key's computation failed)
@@ -543,7 +550,7 @@ def compile_or_get_cached(
                 else _shared_key(cache_key, compile_options))
   vote = None if agreeing is None else agreeing.holding(
       module_name, "read", cache_key, shared_key,
-      retrieved_executable is not None)
+      retrieved_executable is not None, unread)
   if vote is not None and not vote.read:
     retrieved_executable = None
 
@@ -665,13 +672,20 @@ def _resolve_compilation_strategy(
     # The PGLE-optimized entry read where this process holds it, or, where the
     # processes of a multi-process program agree their reads, where every one
     # does: before the profiling choice, which the key decides.
-    optimized = (cache_key is not None and pgle_optimized_cache_key is not None
-                 and _is_executable_in_cache(backend, pgle_optimized_cache_key))
+    optimized, unread = False, None
+    try:
+      optimized = (
+          cache_key is not None and pgle_optimized_cache_key is not None
+          and _is_executable_in_cache(backend, pgle_optimized_cache_key))
+    except Exception as ex:
+      if agreeing is None:
+        raise
+      unread = ex  # Raised by the vote, on every process.
     if agreeing is not None:
       # Only its read is voted on: no binary is shared under this round.
       optimized = agreeing.holding(module_name, "pgle",
                                    pgle_optimized_cache_key, None,
-                                   optimized).read
+                                   optimized, unread).read
     if optimized:
       if config.compilation_cache_expect_pgle.value:
         logger.info(f"PGLE-optimized {module_name} loaded from compilation cache")
@@ -989,7 +1003,8 @@ class _Agreement:
   occurrences: _Occurrences
 
   def holding(self, module_name: str, kind: str, cache_key: str | None,
-              shared_key: str | None, held: bool) -> _Vote:
+              shared_key: str | None, held: bool,
+              unread: Exception | None = None) -> _Vote:
     """What every process of the program does with its persistent cache: each
     states over the client, in the round of the program's `kind` (a program's
     read, or a PGLE-optimized entry's) numbered by its occurrence in the
@@ -998,16 +1013,19 @@ class _Agreement:
     (`shared_key`, `_shared_key`: the key and its memory limit) and whether it
     holds it (`held`), before it reads its peers' statements. Every process
     reads it where every one holds it under one key, and shares a compiled
-    binary only where every one would share it under one key (`_Vote`). Each process counts itself done with the round once it has read
-    every statement, and the one that completes the count deletes the round:
-    no round goes while a peer, on any of its threads, has yet to read it."""
+    binary only where every one would share it under one key (`_Vote`). Where
+    a process's read ended in an exception it is to raise (`unread`), it states
+    that, and every process raises, that one its own. Each process counts
+    itself done with the round once it has read every statement, and the one
+    that completes the count deletes the round: no round goes while a peer, on
+    any of its threads, has yet to read it."""
     rounds = f"jax_cache_votes/{kind}/{self.program}"
     number = self.occurrences.next(self.client, rounds)
     logger.debug("Process %d states its %s vote %d on program %s",
                  self.process_id, kind, number, self.program)
     self.client.key_value_set(f"{rounds}/{number}/{self.process_id}",
                               f"{cache_key or ''}|{shared_key or ''}|"
-                              f"{int(held)}")
+                              f"{int(held) if unread is None else 'raises'}")
     timeout_ms = config.agree_cache_reads_between_hosts_timeout_ms.value
     deadline = time.monotonic() + timeout_ms / 1000
     stated, silent = {}, []
@@ -1028,6 +1046,15 @@ class _Agreement:
         f"{rounds}/{number}/read", 1) == len(self.processes):
       self.client.key_value_delete(f"{rounds}/{number}")
     votes = [said.rsplit("|", 2) for said in stated.values()]
+    if unread is not None:
+      raise unread
+    if raising := [process for process, (_, _, holds) in zip(stated, votes)
+                   if holds == "raises"]:
+      raise RuntimeError(
+          f"processes {raising} could not read their persistent compilation "
+          f"cache for '{module_name}' ({kind} vote {number} on program "
+          f"{self.program} in this session), and raise it "
+          "(jax_raise_persistent_cache_errors)")
     keys = {key for key, _, _ in votes}
     shared_keys = {shared for _, shared, _ in votes}
     keyed = len(keys) == 1 and "" not in keys

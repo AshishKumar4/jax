@@ -121,6 +121,29 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
         1 if jax.process_index() == 0 else 0)
     self.assertEqual(self.unvoted(), [])
 
+  def test_a_read_that_fails_on_one_process_is_raised_on_every_process(self):
+    # Process 1's entry of a program process 0 holds is a directory, which its
+    # read fails on, and JAX is asked to raise that: it raises its failure and
+    # process 0 raises too, once both voted, and the round is deleted.
+    program = _step()
+    self.compiled([program])
+    client = distributed.global_state.client
+    if jax.process_index() == 0:
+      client.key_value_set(f"{self._testMethodName}_entries",
+                           "/".join(os.listdir(self.directory)))
+    else:
+      entries = client.blocking_key_value_get(
+          f"{self._testMethodName}_entries", 60_000)
+      for name in entries.split("/"):
+        os.mkdir(os.path.join(self.directory, name))
+    jax.clear_caches()
+
+    self.configure(jax_raise_persistent_cache_errors=True)
+    with self.assertRaises(
+        RuntimeError if jax.process_index() == 0 else IsADirectoryError):
+      self.compiled([program])
+    self.assertEqual(self.unvoted(), [])
+
   def test_a_keyless_leader_and_sharing_peers_compile_apart(self):
     # Process 0, which leads a shared compile, has its cache off and keys no
     # program; process 1 keys it. Each requests one program twice at once:
