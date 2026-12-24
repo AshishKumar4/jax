@@ -82,6 +82,15 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
       return list(pool.map(
           lambda program: jax.jit(program).lower(vector).compile(), programs))
 
+  def assertSteps(self, compiled, less=1):
+    """Every process runs `compiled`, a `_step`, to what it computes."""
+    ones = np.ones((4 * jax.device_count(),), np.float32)
+    mesh = jax.make_mesh((jax.device_count(),), ("x",))
+    vector = jax.make_array_from_callback(
+        ones.shape, jax.NamedSharding(mesh, jax.P("x")), lambda at: ones[at])
+    for shard in compiled(vector).addressable_shards:
+      np.testing.assert_array_equal(shard.data, ones[shard.index] - less)
+
   def unvoted(self):
     """The votes of every process still in the coordination service's store,
     once every process is done voting."""
@@ -127,15 +136,22 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
         1 if jax.process_index() == 0 else 0)
     self.assertEqual(self.unvoted(), [])
 
-  @parameterized.named_parameters(("_plain", False), ("_expecting_pgle", True))
+  @parameterized.named_parameters(
+      ("_plain", False, False), ("_expecting_pgle", True, False),
+      ("_sharing", False, True))
   def test_a_read_that_fails_on_one_process_is_raised_on_every_process(
-      self, expect_pgle):
+      self, expect_pgle, sharing):
     # Process 1's entry of a program process 0 holds is a directory, which its
     # read fails on, and JAX is asked to raise that: it raises its failure and
     # process 0 raises too, once both voted, and every round is deleted. So
     # too where a PGLE-optimized entry is expected and only the first pass's
-    # is there.
-    self.configure(jax_compilation_cache_expect_pgle=expect_pgle)
+    # is there, and where they share binaries, not asked to agree their reads.
+    # The entry mended, both compile what they ask for again.
+    self.configure(
+        jax_compilation_cache_expect_pgle=expect_pgle,
+        jax_agree_cache_reads_between_hosts=not sharing,
+        jax_share_binary_between_hosts=sharing,
+        jax_share_binary_between_hosts_timeout_ms=60_000)
     program = _step()
     self.compiled([program])
     client = distributed.global_state.client
@@ -153,6 +169,10 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
     with self.assertRaises(
         RuntimeError if jax.process_index() == 0 else IsADirectoryError):
       self.compiled([program])
+    if jax.process_index() == 1:
+      for name in entries.split("/"):
+        os.rmdir(os.path.join(self.directory, name))
+    self.assertLen(self.compiled([program]), 1)
     self.assertEqual(self.unvoted(), [])
 
   def test_a_shared_compile_that_fails_is_raised_on_every_process_and_asked_again(self):
@@ -173,7 +193,8 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
         compiler, "backend_compile_and_load",
         wraps=compiler.backend_compile_and_load) as compiles:
       for _ in range(2):
-        self.assertLen(self.compiled([_step(less=2)]), 1)
+        step, = self.compiled([_step(less=2)])
+        self.assertSteps(step, less=2)
         jax.clear_caches()
     self.assertEqual(compiles.call_count, int(jax.process_index() == 0))
     self.assertEqual(self.unvoted(), [])
@@ -187,8 +208,7 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
         jax_share_binary_between_hosts=True,
         jax_share_binary_between_hosts_timeout_ms=60_000)
     if jax.process_index() == 0:
-      for _ in range(2):
-        self.assertLen(self.compiled([_step()]), 1)
+      steps = [step for _ in range(2) for step in self.compiled([_step()])]
     else:
       share, load = (compiler._compile_and_share_module,
                      compilation_cache.decompress_executable)
@@ -209,32 +229,32 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
       with (mock.patch.object(compiler, "_compile_and_share_module", requested),
             mock.patch.object(compilation_cache, "decompress_executable",
                               held_back)):
-        self.assertLen(self.compiled([_step(), _step()]), 2)
+        steps = self.compiled([_step(), _step()])
+    for step in steps:
+      self.assertSteps(step)
     self.assertEqual(self.unvoted(), [])
 
-  def test_a_request_one_process_reads_from_disk_is_counted_on_every_process(self):
-    # No vote agrees the reads, as by default, and process 0 alone holds the
-    # program on disk: it reads it there, while process 1 asks for a binary
-    # until its wait ends. The entry gone, both ask again, and process 0's
-    # answer is the one process 1 waits for.
-    self.configure(jax_agree_cache_reads_between_hosts=False)
-    self.assertLen(self.compiled([_step(less=3)]), 1)
-    jax.clear_caches()
+  def test_a_sharing_leader_that_reads_its_disk_answers_its_peers(self):
+    # Processes that share binaries agree their reads, asked to or not. Process
+    # 0 alone writes its disk, which it reads the program from at every later
+    # request, and its peer's holds nothing: it answers each with the binary it
+    # compiled, compiling it again once neither holds that, as neither does
+    # that began again.
     self.configure(
+        jax_agree_cache_reads_between_hosts=False,
         jax_share_binary_between_hosts=True,
-        jax_share_binary_between_hosts_timeout_ms=5_000)
-    if jax.process_index() == 0:
-      self.assertLen(self.compiled([_step(less=3)]), 1)
-    else:
-      with self.assertRaises(jax.errors.JaxRuntimeError):
-        self.compiled([_step(less=3)])
-    jax.clear_caches()
-    for entry in os.listdir(self.directory):
-      os.remove(os.path.join(self.directory, entry))
-    distributed.global_state.client.wait_at_barrier(
-        f"{self._testMethodName}_gone", 60_000)
-    self.configure(jax_share_binary_between_hosts_timeout_ms=60_000)
-    self.assertLen(self.compiled([_step(less=3)]), 1)
+        jax_share_binary_between_hosts_timeout_ms=60_000)
+    with mock.patch.object(
+        compiler, "backend_compile_and_load",
+        wraps=compiler.backend_compile_and_load) as compiles:
+      for restarted in (False, False, True):
+        if restarted:
+          compiler._compile_and_share_module.modules_cache.clear()
+        step, = self.compiled([_step(less=3)])
+        self.assertSteps(step, less=3)
+        jax.clear_caches()
+    self.assertEqual(compiles.call_count, 2 * (jax.process_index() == 0))
+    self.assertEqual(self.unvoted(), [])
 
   def test_a_keyless_leader_and_sharing_peers_compile_apart(self):
     # Process 0, which leads a shared compile, has its cache off and keys no

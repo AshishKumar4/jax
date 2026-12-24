@@ -1638,7 +1638,9 @@ share_binary_between_hosts = bool_state(
     default=False,
     help=(
         'If set to True, the compiled module will be shared between hosts '
-        'directly.'
+        'directly. The processes of a multi-process program then agree '
+        'whether to read it from the persistent compilation cache, as '
+        'jax_agree_cache_reads_between_hosts has them.'
     ),
 )
 

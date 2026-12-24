@@ -546,10 +546,10 @@ def compile_or_get_cached(
   # compile of its own.
   # The key it would share a compiled binary under: none where it shares no
   # binary (sharing off, or no key), so a peer sharing one compiles apart.
-  client = (distributed.global_state.client
-            if config.share_binary_between_hosts.value else None)
-  shared_key = (None if client is None or cache_key is None
-                else _shared_key(cache_key, compile_options))
+  shared_key = (
+      _shared_key(cache_key, compile_options)
+      if config.share_binary_between_hosts.value and cache_key is not None
+      else None)
   vote = None if agreeing is None else agreeing.holding(
       module_name, "read", cache_key, shared_key,
       retrieved_executable is not None, unread)
@@ -570,17 +570,6 @@ def compile_or_get_cached(
         backend, computation, executable_devices, compile_options,
         host_callbacks)
 
-  # A binary is shared where every process holds the one key it is shared
-  # under: a keyless process (or a peer's other key) shares none, so where
-  # the vote saw one, every process compiles its own rather than one waiting
-  # for a binary its leader never publishes. A request is counted whatever this
-  # process reads of its own cache: where no vote agrees the reads, a peer that
-  # reads nothing asks for the binary, and its next request is the next here.
-  number = (_occurrences.next(client, shared_key)
-            if (client is not None and shared_key is not None
-                and is_multi_process and (vote is None or vote.shared))
-            else None)
-
   if retrieved_executable is not None:
     assert retrieved_compile_time is not None
     log_persistent_cache_hit(module_name, cache_key)
@@ -595,7 +584,11 @@ def compile_or_get_cached(
 
     return retrieved_executable
   util.test_event("compile_after_persistent_compilation_miss")
-  if client is not None and number is not None:
+  # A binary is shared where every process holds the one key it is shared
+  # under: a keyless process (or a peer's other key) shares none, so where
+  # the vote saw one, every process compiles its own rather than one waiting
+  # for a binary its leader never publishes.
+  if agreeing is not None and vote is not None and vote.shared:
     log_persistent_cache_miss(module_name, cache_key)
     return _compile_and_share_module(
         backend,
@@ -603,11 +596,12 @@ def compile_or_get_cached(
         executable_devices,
         compile_options,
         host_callbacks,
-        client,
+        agreeing.client,
         module_name,
         cache_key,
         min(executable_devices, key=lambda device: device.id).process_index,
-        number,
+        f"{agreeing.program}/{shared_key}",
+        vote.number,
     )
   else:
     log_persistent_cache_miss(module_name, cache_key)
@@ -827,8 +821,8 @@ _share_fdo_profiles.modules_profiles = {}  # pyrefly: ignore[missing-attribute]
 
 
 _SHARED, _HELD, _FAILED = b"+", b"=", b"-"
-"""What a process that compiles for others answers a request with begins with:
-the binary, the number of the request whose binary it holds, or its failure."""
+"""What a process that compiles for others answers a round with begins with:
+the binary, the number of the round whose binary it holds, or its failure."""
 
 
 # The process with the first_process_id should compile the module and write it
@@ -843,18 +837,21 @@ def _compile_and_share_module(
     module_name: str,
     cache_key: str,
     first_process_id: int,
+    shared: str,
     number: int,
 ) -> xc.LoadedExecutable:
+  """The module every process of a program shares as `shared` (the program and
+  its `_shared_key`), in the round `number` they voted to: the process
+  `first_process_id` answers the round with what it compiled in the session or
+  compiles now, and its peers load that, or raise its failure as it does. It
+  sends no executable it loaded, from its persistent cache or of a peer: XLA
+  serializes one on a CPU without its kernels."""
   share_timeout = config.share_binary_between_hosts_timeout_ms.value
-  # What the hosts share is keyed by its memory limit too: a compile stopped at
-  # a smaller limit serves no request at a larger one, as the disk cache, which
-  # writes no stopped compile, can key without it.
-  shared = _shared_key(cache_key, compile_options)
 
-  # Every request is answered, one whose module process 0 holds too, by its
-  # `number`, alike on every process: which of a process's threads holds the
-  # module as it asks is its own. An answer is written once and stays, so a
-  # request answered by an earlier one's binary reads that.
+  # Every round is answered, one whose module process 0 holds too: which of a
+  # process's threads holds the module as it asks is its own. An answer is
+  # written once and stays, so a round answered by an earlier one's binary
+  # reads that.
   held = _compile_and_share_module.modules_cache.get(shared)  # pyrefly: ignore[missing-attribute]
   if distributed.global_state.process_id == first_process_id:
     earlier = _occurrences.answered(global_client, shared)
@@ -865,8 +862,7 @@ def _compile_and_share_module(
     logger.debug("Process %d compiling and sharing module: %s",
                  first_process_id, module_name)
     try:
-      # One it holds of an earlier session, which this one's store never held.
-      executable = held if held is not None else _compile_and_write_cache(
+      executable = _compile_and_write_cache(
           backend,
           computation,
           executable_devices,
@@ -982,9 +978,12 @@ def _agreeing(
     devices: xc.DeviceList,
 ) -> _Agreement | None:
   """How the processes of a multi-process program on `devices`, its IR's
-  `digests`, agree its persistent-cache reads
-  (`jax_agree_cache_reads_between_hosts`), None where they agree none."""
-  if (config.agree_cache_reads_between_hosts.value and is_multi_process
+  `digests`, agree its persistent-cache reads: asked to
+  (`jax_agree_cache_reads_between_hosts`), or sharing what one of them compiles
+  (`jax_share_binary_between_hosts`), as one that reads the program alone would
+  leave its peers waiting for its binary. None where they agree none."""
+  if ((config.agree_cache_reads_between_hosts.value
+       or config.share_binary_between_hosts.value) and is_multi_process
       and distributed.global_state.client is not None):
     return _Agreement(
         distributed.global_state.client, distributed.global_state.process_id,
@@ -1013,12 +1012,11 @@ def _program(digest: bytes, devices: xc.DeviceList) -> str:
 
 
 class _Occurrences:
-  """How many cache votes of each kind on each program, and shared compiles of
-  each module, a distributed session has asked, from 1 for each client: a
-  program's n-th vote of a kind is its n-th on every process, whatever order
-  the processes request their programs in (one may compile a step's programs on
-  threads at once). And which request of a module this process answered with its
-  binary in the session, if any."""
+  """How many cache votes of each kind on each program a distributed session
+  has asked, from 1 for each client: a program's n-th vote of a kind is its
+  n-th on every process, whatever order the processes request their programs in
+  (one may compile a step's programs on threads at once). And which round of a
+  module this process answered with its binary in the session, if any."""
 
   def __init__(self):
     self.lock = threading.Lock()
@@ -1131,7 +1129,7 @@ class _Agreement:
         "%s hold it, so every process %s it", module_name, kind, cache_key,
         holders, list(self.processes),
         "reads" if read else "compiles" + ("" if shared else " apart"))
-    return _Vote(read, shared)
+    return _Vote(read, shared, number)
 
   def _held_votes(self) -> str:
     """Every vote the coordination service holds, by key: where a peer that
@@ -1146,9 +1144,11 @@ class _Agreement:
 class _Vote(NamedTuple):
   """What a program's processes do with their persistent caches, as they voted
   (`_Agreement.holding`): read it, every one, or compile it, sharing one
-  binary only where every one keyed it alike (`shared`)."""
+  binary only where every one keyed it alike (`shared`). And the vote's
+  `number` among the program's of its kind in the session."""
   read: bool
   shared: bool
+  number: int
 
 
 def _is_executable_in_cache(backend, cache_key) -> bool:
