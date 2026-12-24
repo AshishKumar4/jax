@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable
+from collections.abc import Iterator
 from collections.abc import Sequence
+import contextlib
 import copy
 import dataclasses
 import enum
@@ -568,6 +570,17 @@ def compile_or_get_cached(
         backend, computation, executable_devices, compile_options,
         host_callbacks)
 
+  # A binary is shared where every process holds the one key it is shared
+  # under: a keyless process (or a peer's other key) shares none, so where
+  # the vote saw one, every process compiles its own rather than one waiting
+  # for a binary its leader never publishes. A request is counted whatever this
+  # process reads of its own cache: where no vote agrees the reads, a peer that
+  # reads nothing asks for the binary, and its next request is the next here.
+  number = (_occurrences.next(client, shared_key)
+            if (client is not None and shared_key is not None
+                and is_multi_process and (vote is None or vote.shared))
+            else None)
+
   if retrieved_executable is not None:
     assert retrieved_compile_time is not None
     log_persistent_cache_hit(module_name, cache_key)
@@ -582,12 +595,7 @@ def compile_or_get_cached(
 
     return retrieved_executable
   util.test_event("compile_after_persistent_compilation_miss")
-  # A binary is shared where every process holds the one key it is shared
-  # under: a keyless process (or a peer's other key) shares none, so where
-  # the vote saw one, every process compiles its own rather than one waiting
-  # for a binary its leader never publishes.
-  if (client is not None and cache_key is not None and is_multi_process
-      and (vote is None or vote.shared)):
+  if client is not None and number is not None:
     log_persistent_cache_miss(module_name, cache_key)
     return _compile_and_share_module(
         backend,
@@ -599,6 +607,7 @@ def compile_or_get_cached(
         module_name,
         cache_key,
         min(executable_devices, key=lambda device: device.id).process_index,
+        number,
     )
   else:
     log_persistent_cache_miss(module_name, cache_key)
@@ -817,9 +826,9 @@ def _share_fdo_profiles(
 _share_fdo_profiles.modules_profiles = {}  # pyrefly: ignore[missing-attribute]
 
 
-_SHARED, _FAILED = b"+", b"-"
-"""What the outcome of a compile shared between hosts begins with: the binary,
-or the failure of the process that compiled it."""
+_SHARED, _HELD, _FAILED = b"+", b"=", b"-"
+"""What a process that compiles for others answers a request with begins with:
+the binary, the number of the request whose binary it holds, or its failure."""
 
 
 # The process with the first_process_id should compile the module and write it
@@ -833,7 +842,8 @@ def _compile_and_share_module(
     global_client: lib._jax.DistributedRuntimeClient,
     module_name: str,
     cache_key: str,
-    first_process_id: int
+    first_process_id: int,
+    number: int,
 ) -> xc.LoadedExecutable:
   share_timeout = config.share_binary_between_hosts_timeout_ms.value
   # What the hosts share is keyed by its memory limit too: a compile stopped at
@@ -841,17 +851,22 @@ def _compile_and_share_module(
   # writes no stopped compile, can key without it.
   shared = _shared_key(cache_key, compile_options)
 
-  if shared in _compile_and_share_module.modules_cache:  # pyrefly: ignore[missing-attribute]
-    return _compile_and_share_module.modules_cache[shared]  # pyrefly: ignore[missing-attribute]
-
-  # A key of this request's own, alike on every process, which each asks for a
-  # module it does not hold in turn: a key is written once in a session.
-  sharing = f"{shared}/{_occurrences.next(global_client, shared)}"
+  # Every request is answered, one whose module process 0 holds too, by its
+  # `number`, alike on every process: which of a process's threads holds the
+  # module as it asks is its own. An answer is written once and stays, so a
+  # request answered by an earlier one's binary reads that.
+  held = _compile_and_share_module.modules_cache.get(shared)  # pyrefly: ignore[missing-attribute]
   if distributed.global_state.process_id == first_process_id:
+    earlier = _occurrences.answered(global_client, shared)
+    if held is not None and earlier is not None:
+      global_client.key_value_set_bytes(
+          f"{shared}/{number}", _HELD + str(earlier).encode())
+      return held
     logger.debug("Process %d compiling and sharing module: %s",
                  first_process_id, module_name)
     try:
-      executable = _compile_and_write_cache(
+      # One it holds of an earlier session, which this one's store never held.
+      executable = held if held is not None else _compile_and_write_cache(
           backend,
           computation,
           executable_devices,
@@ -866,19 +881,27 @@ def _compile_and_share_module(
       # Its peers wait for what it compiles: they raise as it does, and no
       # process holds the module, so a later request compiles it again.
       global_client.key_value_set_bytes(
-          sharing, _FAILED + f"{type(ex).__name__}: {ex}".encode())
+          f"{shared}/{number}", _FAILED + f"{type(ex).__name__}: {ex}".encode())
       raise
-    global_client.key_value_set_bytes(sharing, outcome)
+    global_client.key_value_set_bytes(f"{shared}/{number}", outcome)
+    _occurrences.answer(global_client, shared, number)
   else:
     logger.debug("Waiting for module: %s from process %d", module_name,
                  first_process_id)
     outcome = global_client.blocking_key_value_get_bytes(
-        sharing, share_timeout
+        f"{shared}/{number}", share_timeout
     )
+    if outcome.startswith(_HELD) and held is None:
+      earlier = int(outcome.removeprefix(_HELD))
+      outcome = global_client.blocking_key_value_get_bytes(
+          f"{shared}/{earlier}", share_timeout
+      )
     if outcome.startswith(_FAILED):
       raise RuntimeError(
           f"process {first_process_id}, which compiles '{module_name}' for "
           f"its peers, failed: {outcome.removeprefix(_FAILED).decode()}")
+    if held is not None:
+      return held
     serialized_executable = compilation_cache.decompress_executable(
         outcome.removeprefix(_SHARED)
     )
@@ -994,19 +1017,35 @@ class _Occurrences:
   each module, a distributed session has asked, from 1 for each client: a
   program's n-th vote of a kind is its n-th on every process, whatever order
   the processes request their programs in (one may compile a step's programs on
-  threads at once)."""
+  threads at once). And which request of a module this process answered with its
+  binary in the session, if any."""
 
   def __init__(self):
     self.lock = threading.Lock()
     self.client: Any = None
     self.counts: collections.Counter[str] = collections.Counter()
+    self.binaries: dict[str, int] = {}
 
-  def next(self, client: Any, name: str) -> int:
+  @contextlib.contextmanager
+  def _session(self, client: Any) -> Iterator[None]:
     with self.lock:
       if self.client is not client:
-        self.client, self.counts = client, collections.Counter()
+        self.client, self.counts, self.binaries = (
+            client, collections.Counter(), {})
+      yield
+
+  def next(self, client: Any, name: str) -> int:
+    with self._session(client):
       self.counts[name] += 1
       return self.counts[name]
+
+  def answered(self, client: Any, name: str) -> int | None:
+    with self._session(client):
+      return self.binaries.get(name)
+
+  def answer(self, client: Any, name: str, number: int) -> None:
+    with self._session(client):
+      self.binaries[name] = number
 
 
 _occurrences = _Occurrences()

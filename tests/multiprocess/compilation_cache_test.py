@@ -16,25 +16,29 @@
 
 import collections
 import concurrent.futures
+import functools
 import os
 import shutil
 import tempfile
+import threading
 from unittest import mock
 
 from absl.testing import parameterized
 import jax
 from jax._src import compilation_cache
+from jax._src import compiler
 from jax._src import distributed
 from jax._src import monitoring
 from jax._src import test_multiprocess as jt_multiprocess
 import numpy as np
 
 
-def _step():
-  """A new function of one program each call: its lowerings are distinct
-  modules of one IR, so each reaches the compiler as a request of its own."""
+def _step(less=1):
+  """A new function of one program each call, `less` taken off a vector: its
+  lowerings are distinct modules of one IR, so each reaches the compiler as a
+  request of its own."""
   def step(x):
-    return x - 1
+    return x - less
   return step
 
 
@@ -153,8 +157,9 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
 
   def test_a_shared_compile_that_fails_is_raised_on_every_process_and_asked_again(self):
     # Process 0 compiles for both and fails to write its cache, which JAX is
-    # asked to raise: both raise. The write mended, a second request compiles
-    # the program for both, and a third finds each process holding it.
+    # asked to raise: both raise. The write mended, a second request has
+    # process 0 compile the program for both, and a third compiles nothing. Its
+    # program is its own: a process holds what it shares as long as it runs.
     self.configure(
         jax_share_binary_between_hosts=True,
         jax_share_binary_between_hosts_timeout_ms=60_000,
@@ -163,11 +168,73 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
                             side_effect=OSError("no space left on device")),
           self.assertRaises(OSError if jax.process_index() == 0
                             else RuntimeError)):
-      self.compiled([_step()])
-    for _ in range(2):
-      self.assertLen(self.compiled([_step()]), 1)
-      jax.clear_caches()
+      self.compiled([_step(less=2)])
+    with mock.patch.object(
+        compiler, "backend_compile_and_load",
+        wraps=compiler.backend_compile_and_load) as compiles:
+      for _ in range(2):
+        self.assertLen(self.compiled([_step(less=2)]), 1)
+        jax.clear_caches()
+    self.assertEqual(compiles.call_count, int(jax.process_index() == 0))
     self.assertEqual(self.unvoted(), [])
+
+  def test_a_shared_compile_answers_requests_its_peer_makes_at_once(self):
+    # One program requested twice, by process 0 in turn, which holds it by its
+    # second request, and by process 1 at once, whose first request is kept
+    # from loading the binary until its second has ended: the second loads it
+    # too, waiting for no answer process 0 never gives.
+    self.configure(
+        jax_share_binary_between_hosts=True,
+        jax_share_binary_between_hosts_timeout_ms=60_000)
+    if jax.process_index() == 0:
+      for _ in range(2):
+        self.assertLen(self.compiled([_step()]), 1)
+    else:
+      share, load = (compiler._compile_and_share_module,
+                     compilation_cache.decompress_executable)
+      loading, ended = threading.Lock(), threading.Event()
+
+      @functools.wraps(share)
+      def requested(*args):
+        try:
+          return share(*args)
+        finally:
+          ended.set()
+
+      def held_back(binary):
+        if loading.acquire(blocking=False):
+          self.assertTrue(ended.wait(90))
+        return load(binary)
+
+      with (mock.patch.object(compiler, "_compile_and_share_module", requested),
+            mock.patch.object(compilation_cache, "decompress_executable",
+                              held_back)):
+        self.assertLen(self.compiled([_step(), _step()]), 2)
+    self.assertEqual(self.unvoted(), [])
+
+  def test_a_request_one_process_reads_from_disk_is_counted_on_every_process(self):
+    # No vote agrees the reads, as by default, and process 0 alone holds the
+    # program on disk: it reads it there, while process 1 asks for a binary
+    # until its wait ends. The entry gone, both ask again, and process 0's
+    # answer is the one process 1 waits for.
+    self.configure(jax_agree_cache_reads_between_hosts=False)
+    self.assertLen(self.compiled([_step(less=3)]), 1)
+    jax.clear_caches()
+    self.configure(
+        jax_share_binary_between_hosts=True,
+        jax_share_binary_between_hosts_timeout_ms=5_000)
+    if jax.process_index() == 0:
+      self.assertLen(self.compiled([_step(less=3)]), 1)
+    else:
+      with self.assertRaises(jax.errors.JaxRuntimeError):
+        self.compiled([_step(less=3)])
+    jax.clear_caches()
+    for entry in os.listdir(self.directory):
+      os.remove(os.path.join(self.directory, entry))
+    distributed.global_state.client.wait_at_barrier(
+        f"{self._testMethodName}_gone", 60_000)
+    self.configure(jax_share_binary_between_hosts_timeout_ms=60_000)
+    self.assertLen(self.compiled([_step(less=3)]), 1)
 
   def test_a_keyless_leader_and_sharing_peers_compile_apart(self):
     # Process 0, which leads a shared compile, has its cache off and keys no
