@@ -228,15 +228,19 @@ class LRUCacheTest(LRUCacheTestCase):
     cache = LRUCache(self.name, max_size=3)
     cache.put("a", b"aa")
 
-    def full(descriptor, mode):
-      os.close(descriptor)
+    def full(opened, _):
+      if isinstance(opened, int):
+        os.close(opened)
       raise OSError(errno.ENOSPC, "no space left on device")
 
-    for write, key in ((cache.put, "b"), (cache.replace, "b"), (cache.replace, "a")):
-      with mock.patch.object(os, "fdopen", side_effect=full), self.assertRaises(OSError):
-        write(key, b"bb")
-      self.assertEqual(cache.get("a"), b"aa")
-      self.assertCacheKeys(("a",))
+    # As it is written aside, and as it is published.
+    for write, key, published in ((cache.put, "b", "link"), (cache.replace, "b", "replace"),
+                                  (cache.replace, "a", "replace")):
+      for failing in ("fdopen", published):
+        with mock.patch.object(os, failing, side_effect=full), self.assertRaises(OSError):
+          write(key, b"bb")
+        self.assertEqual(cache.get("a"), b"aa")
+        self.assertCacheKeys(("a",))
     self.assertEmpty(list(self.path.glob("*.tmp")))
     cache.put("b", b"bb")
     self.assertCacheKeys(("b",))
@@ -277,12 +281,16 @@ class LRUCacheTest(LRUCacheTestCase):
     observed_miss = threading.Event()
     resume = threading.Event()
 
-    def pause_after_miss(**_):
-      observed_miss.set()
-      if not resume.wait(10):
-        raise RuntimeError("writer not released")
+    link = os.link
 
-    with mock.patch.object(late, "_evict_if_needed", side_effect=pause_after_miss):
+    def pause_after_miss(source, target):
+      if threading.current_thread() is writer:
+        observed_miss.set()
+        if not resume.wait(10):
+          raise RuntimeError("writer not released")
+      link(source, target)
+
+    with mock.patch.object(os, "link", side_effect=pause_after_miss):
       writer = threading.Thread(target=late.put, args=("same-key", b"late payload"))
       writer.start()
       try:

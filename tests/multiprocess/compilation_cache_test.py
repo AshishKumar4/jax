@@ -19,7 +19,9 @@ import concurrent.futures
 import os
 import shutil
 import tempfile
+from unittest import mock
 
+from absl.testing import parameterized
 import jax
 from jax._src import compilation_cache
 from jax._src import distributed
@@ -121,10 +123,15 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
         1 if jax.process_index() == 0 else 0)
     self.assertEqual(self.unvoted(), [])
 
-  def test_a_read_that_fails_on_one_process_is_raised_on_every_process(self):
+  @parameterized.named_parameters(("_plain", False), ("_expecting_pgle", True))
+  def test_a_read_that_fails_on_one_process_is_raised_on_every_process(
+      self, expect_pgle):
     # Process 1's entry of a program process 0 holds is a directory, which its
     # read fails on, and JAX is asked to raise that: it raises its failure and
-    # process 0 raises too, once both voted, and the round is deleted.
+    # process 0 raises too, once both voted, and every round is deleted. So
+    # too where a PGLE-optimized entry is expected and only the first pass's
+    # is there.
+    self.configure(jax_compilation_cache_expect_pgle=expect_pgle)
     program = _step()
     self.compiled([program])
     client = distributed.global_state.client
@@ -142,6 +149,23 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
     with self.assertRaises(
         RuntimeError if jax.process_index() == 0 else IsADirectoryError):
       self.compiled([program])
+    self.assertEqual(self.unvoted(), [])
+
+  def test_a_shared_binary_reaches_its_peers_though_its_write_raises(self):
+    # Process 0 compiles for both and fails to write its cache, which JAX is
+    # asked to raise: it raises, and process 1 has the binary all the same.
+    self.configure(
+        jax_share_binary_between_hosts=True,
+        jax_share_binary_between_hosts_timeout_ms=60_000,
+        jax_raise_persistent_cache_errors=True)
+    if jax.process_index() == 0:
+      self.enterContext(mock.patch.object(
+          compilation_cache, "put_executable_and_time",
+          side_effect=OSError("no space left on device")))
+      with self.assertRaises(OSError):
+        self.compiled([_step()])
+    else:
+      self.assertLen(self.compiled([_step()]), 1)
     self.assertEqual(self.unvoted(), [])
 
   def test_a_keyless_leader_and_sharing_peers_compile_apart(self):

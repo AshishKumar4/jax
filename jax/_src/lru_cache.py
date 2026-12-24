@@ -203,8 +203,6 @@ class LRUCache(CacheInterface):
         try:
           with os.fdopen(descriptor, "wb") as file:
             file.write(value)
-          # Other entries give way to a whole one alone, not to a write that fails.
-          self._evict_if_needed(additional_size=len(value), replaced=key)
           if replace:
             os.replace(written, cache_path)
           else:
@@ -216,8 +214,10 @@ class LRUCache(CacheInterface):
           with contextlib.suppress(FileNotFoundError):  # `os.replace` moved it.
             os.unlink(written)
       else:
-        self._evict_if_needed(additional_size=len(value), replaced=key)
         cache_path.write_bytes(value)
+
+      # Other entries give way to one that is there, not to a write that fails.
+      self._evict_if_needed(additional_size=len(value), added=key)
 
       if self.eviction_enabled:
         timestamp = time.time_ns().to_bytes(8, "little")
@@ -228,7 +228,7 @@ class LRUCache(CacheInterface):
       if self.eviction_enabled:
         self.lock.release()
 
-  def _evict_if_needed(self, *, additional_size: int = 0, replaced: str | None = None) -> None:
+  def _evict_if_needed(self, *, additional_size: int = 0, added: str | None = None) -> None:
     """Evicts the least recently used items from the cache if necessary
     to ensure the cache does not exceed its maximum size.
 
@@ -236,8 +236,8 @@ class LRUCache(CacheInterface):
       additional_size: The size of the new entry being added to the cache.
         This is included to account for the new entry when checking if
         eviction is needed.
-      replaced: The key whose entry the new one replaces, which is neither
-        counted nor evicted.
+      added: The new entry's key, whose file is neither counted again nor
+        evicted.
     """
     if not self.eviction_enabled:
       return
@@ -254,7 +254,7 @@ class LRUCache(CacheInterface):
         file_size = cache_path.stat().length  # pyrefly: ignore[missing-attribute]
 
       key = cache_path.name.removesuffix(_CACHE_SUFFIX)
-      if key == replaced:
+      if key == added:
         continue
 
       atime_path = self.path / f"{key}{_ATIME_SUFFIX}"

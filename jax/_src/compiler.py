@@ -503,7 +503,7 @@ def compile_or_get_cached(
   agreeing = _agreeing(is_multi_process, digests, executable_devices)
 
   # cache_key: may be None if compilation caching is disabled
-  cache_key, compile_options = _resolve_compilation_strategy(
+  cache_key, compile_options, first_pass = _resolve_compilation_strategy(
     computation,
     executable_devices,
     compile_options,
@@ -553,6 +553,15 @@ def compile_or_get_cached(
       retrieved_executable is not None, unread)
   if vote is not None and not vote.read:
     retrieved_executable = None
+
+  if (retrieved_executable is not None and first_pass
+      and config.compilation_cache_expect_pgle.value):
+    # No PGLE-optimized module found in the persistent cache, and the user
+    # asserted (expect_pgle) that this miss was unexpected. Said once the
+    # first-pass entry is read, which the processes of a program agree.
+    warnings.warn(f"PERSISTENT CACHE MISS for PGLE-optimized {module_name} "
+                  "despite non-PGLE hit; it may not have been executed "
+                  "enough times when the cache was populated")
 
   if cache_key is None:
     return backend_compile_and_load(
@@ -636,7 +645,9 @@ def _resolve_compilation_strategy(
     module_name: str,
     agreeing: _Agreement | None = None,
     digests: cache_key_lib.ComputationDigests | None = None,
-) -> tuple[str | None, xc.CompileOptions]:
+) -> tuple[str | None, xc.CompileOptions, bool]:
+  """The cache key and the options a module compiles under, and whether that
+  is its first pass, the one PGLE has not optimized."""
   is_auto_pgle_used = (
       config.enable_pgle.value and config.pgle_profiling_runs.value > 0
   )
@@ -692,14 +703,7 @@ def _resolve_compilation_strategy(
       # No need to record N profiles in this case
       if pgle_profiler is not None:
         pgle_profiler.disable()
-      return pgle_optimized_cache_key, compile_options
-    elif (config.compilation_cache_expect_pgle.value and cache_key is not None
-          and _is_executable_in_cache(backend, cache_key)):
-      # No PGLE-optimized module found in the persistent cache, and the user
-      # asserted (expect_pgle) that this miss was unexpected
-      warnings.warn(f"PERSISTENT CACHE MISS for PGLE-optimized {module_name} "
-                    "despite non-PGLE hit; it may not have been executed "
-                    "enough times when the cache was populated")
+      return pgle_optimized_cache_key, compile_options, False
 
   if (is_auto_pgle_used
       and compile_options.executable_build_options.fdo_profile is not None
@@ -717,11 +721,11 @@ def _resolve_compilation_strategy(
             min(devices, key=lambda device: device.id).process_index,
         )
       )
-    return pgle_optimized_cache_key, compile_options
+    return pgle_optimized_cache_key, compile_options, False
   else:
     # Compile for PGLE collection, store under `cache_key` if the cache is
     # enabled. This is also the AutoPGLE-disabled path.
-    return cache_key, first_pass_compile_options
+    return cache_key, first_pass_compile_options, True
 
 def _get_cache_key(
     options: xc.CompileOptions,
@@ -838,6 +842,14 @@ def _compile_and_share_module(
   if distributed.global_state.process_id == first_process_id:
     logger.debug("Process %d compiling and sharing module: %s",
                  first_process_id, module_name)
+
+    def share(executable: xc.LoadedExecutable) -> None:
+      global_client.key_value_set_bytes(
+          shared, compilation_cache.compress_executable(
+              backend.serialize_executable(executable)))
+
+    # Shared before it is written: a write that raises its failure
+    # (jax_raise_persistent_cache_errors) leaves no process waiting for it.
     executable = _compile_and_write_cache(
         backend,
         computation,
@@ -846,12 +858,8 @@ def _compile_and_share_module(
         host_callbacks,
         module_name,
         cache_key,
+        share,
     )
-    serialized_executable = backend.serialize_executable(executable)
-    serialized_executable = compilation_cache.compress_executable(
-        serialized_executable
-    )
-    global_client.key_value_set_bytes(shared, serialized_executable)
   else:
     logger.debug("Waiting for module: %s from process %d", module_name,
                  first_process_id)
@@ -895,12 +903,15 @@ def _compile_and_write_cache(
     host_callbacks: Sequence[Any],
     module_name: str,
     cache_key: str,
+    share: Callable[[xc.LoadedExecutable], None] | None = None,
 ) -> xc.LoadedExecutable:
   start_time = time.monotonic()
   executable = backend_compile_and_load(
       backend, computation, executable_devices, compile_options, host_callbacks
   )
   compile_time = time.monotonic() - start_time
+  if share is not None:
+    share(executable)
   if _memory_limit(compile_options) and not _finished(executable):
     logger.log(
         logging.WARNING if config.explain_cache_misses.value else logging.DEBUG,
