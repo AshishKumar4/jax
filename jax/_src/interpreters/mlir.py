@@ -1264,7 +1264,9 @@ class LoweringResult(NamedTuple):
   shape_poly_state: ShapePolyLoweringState
 
 
-_platforms_with_donation = ["cpu", "cuda", "rocm", "tpu", "neuron", "oneapi", "rime_cuda"]
+_platforms_with_donation = [
+    "cpu", "cuda", "rocm", "tpu", "neuron", "oneapi", "rime_cuda", "rime_host"
+]
 
 
 def add_manual_axes(axis_ctx: sharding_impls.SPMDAxisContext, sharding, ndim):

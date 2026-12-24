@@ -57,7 +57,7 @@ _cache_checked: bool = False
 # Mutex to protect _cache_initialized and _cache_checked.
 _cache_initialized_mutex = threading.Lock()
 
-_SUPPORTED_PLATFORMS = ("tpu", "gpu", "cpu", "neuron")
+_SUPPORTED_PLATFORMS = ("tpu", "gpu", "cpu", "neuron", "rime_cuda", "rime_host")
 
 _UNSUPPORTED_RUNTIMES: set[str] = set()
 

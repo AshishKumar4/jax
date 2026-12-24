@@ -1118,6 +1118,20 @@ class CompilationCacheTest(CompilationCacheTestCase):
           _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
       )
 
+  @parameterized.named_parameters(
+      ("rime_cuda", "rime_cuda"),
+      ("rime_host", "rime_host"),
+  )
+  def test_is_cache_used_rime_platforms(self, platform):
+    backend = mock.Mock(
+        platform=platform,
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    self.assertTrue(cc.is_cache_used(backend))
+    backend.supports_executable_serialization = False
+    self.assertFalse(cc.is_cache_used(backend))
+
   def test_is_cache_used_dynamic_disable(self):
     backend = mock.Mock(
         platform="cpu",

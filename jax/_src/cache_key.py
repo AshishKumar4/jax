@@ -131,7 +131,9 @@ def get(
               # In case of GPU and CPU multi-process tasks we need to strip
               # device assignment to use cache key as invariant between
               # processes.
-              strip_device_assignment=(backend.platform in ("gpu", "cpu")),
+              strip_device_assignment=(
+                  backend.platform in ("gpu", "cpu", "rime_cuda", "rime_host")
+              ),
           ),
       ),
       (
