@@ -3261,7 +3261,7 @@ index 89a517f..5e07f16 100644
  #include "absl/strings/numbers.h"
  #include "absl/strings/str_cat.h"
  #include "absl/strings/str_format.h"
-@@ -3012,6 +3013,39 @@ absl::Status SpmdPartitioningVisitor::HandleCall(HloInstruction* hlo) {
+@@ -3012,6 +3013,40 @@ absl::Status SpmdPartitioningVisitor::HandleCall(HloInstruction* hlo) {
          hlo->to_apply()));
      call->set_raw_backend_config_string(hlo->raw_backend_config_string());
      call->set_frontend_attributes(hlo->frontend_attributes());
@@ -3283,13 +3283,14 @@ index 89a517f..5e07f16 100644
 +      if (!hlo_query::IsPureLocalComputation(callee)) {
 +        return false;
 +      }
-+      if (call->shape() != callee->root_instruction()->shape() ||
++      if (!ShapeUtil::Compatible(call->shape(),
++                                 callee->root_instruction()->shape()) ||
 +          call->operand_count() != callee->num_parameters()) {
 +        return false;
 +      }
 +      for (int64_t i = 0; i < call->operand_count(); ++i) {
-+        if (call->operand(i)->shape() !=
-+            callee->parameter_instruction(i)->shape()) {
++        if (!ShapeUtil::Compatible(call->operand(i)->shape(),
++                                   callee->parameter_instruction(i)->shape())) {
 +          return false;
 +        }
 +      }
