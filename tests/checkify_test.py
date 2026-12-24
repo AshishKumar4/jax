@@ -714,6 +714,148 @@ class CheckifyTransformTests(jtu.JaxTestCase):
       self.assertIsNotNone(err_pre.get())
       self.assertIn("outer pre-check", err_pre.get())
 
+  def test_shard_map_without_checks_leaves_the_error_outside_it(self):
+    mesh = jtu.create_mesh((2,), ("d",))
+    mapped = partial(jax.shard_map, mesh=mesh, in_specs=P("d"), out_specs=P("d"))
+    unchecked = mapped(lambda y: jax.jit(jnp.square)(y))
+
+    def f(x):
+      checkify.check(jnp.all(x > -1.0), "before")
+      for _ in range(3):
+        x = unchecked(x)
+      checkify.check(jnp.all(x < 1.0), "after")
+      return x
+
+    checked_f = jax.jit(checkify.checkify(f, errors=checkify.user_checks))
+    x = jax.device_put(jnp.ones((4,), jnp.float32) / 2, NamedSharding(mesh, P("d")))
+    # No shard_map gathers the error, or gives it out one a shard.
+    self.assertNotIn("all-gather", checked_f.lower(x).compile().as_text())
+    err, out = checked_f(x)
+    self.assertIsNone(err.get())
+    self.assertArraysEqual(out, x ** 8)
+    err, _ = checked_f(-4 * x)
+    self.assertStartsWith(err.get(), "before")
+    err, _ = checked_f(8 * x)
+    self.assertStartsWith(err.get(), "after")
+
+  def test_chained_shard_maps_with_checks_give_out_one_error_a_shard(self):
+    mesh = jtu.create_mesh((2,), ("d",))
+    mapped = partial(jax.shard_map, mesh=mesh, in_specs=P("d"), out_specs=P("d"))
+
+    def body(bound, y):
+      checkify.check(jnp.all(y < bound), f"below {bound}")
+      return y + 1.0
+
+    def f(x):
+      for bound in (8.0, 9.0, 5.0):
+        x = mapped(partial(body, bound))(x)
+      return x
+
+    checked_f = jax.jit(checkify.checkify(f, errors=checkify.user_checks))
+    x = jax.device_put(jnp.arange(4, dtype=jnp.float32) / 2, NamedSharding(mesh, P("d")))
+    err, out = checked_f(x)
+    self.assertIsNone(err.get())
+    self.assertArraysEqual(out, x + 3.0)
+    for pred in jax.tree.leaves(err._pred):
+      self.assertEqual(pred.shape, (2,))
+    # The earliest failure is kept through the maps after it.
+    err, _ = checked_f(x + 7.0)
+    self.assertIn("below 8.0", err.get())
+    self.assertNotIn("below 5.0", err.get())
+    # The last map's failure names its shard.
+    err, _ = checked_f(x + 2.0)
+    self.assertEqual(err.get(), "at mapped index 1: below 5.0 (`check` failed)")
+
+  @jtu.with_explicit_mesh((2, 2), ("a", "b"))
+  def test_chained_shard_maps_with_checks_on_explicit_mesh(self, mesh):
+    def f(x):
+      x = jax.shard_map(
+          lambda y: (checkify.check(jnp.all(y > 0), "a_pos"), y + 1.0)[1],
+          out_specs=P("a", None),
+          axis_names=frozenset({"a"}),
+      )(x)
+      # Unchecked shard_map in between leaves the error untouched.
+      x = jax.shard_map(
+          lambda y: y * 2.0,
+          out_specs=P("a", None),
+          axis_names=frozenset({"a"}),
+      )(x)
+      x = jax.shard_map(
+          lambda y: (checkify.check(jnp.all(y < 10), "b_lt10"), y)[1],
+          out_specs=P(None, "b"),
+          axis_names=frozenset({"b"}),
+      )(x)
+      return x
+
+    checked_f = jax.jit(checkify.checkify(f, errors=checkify.user_checks))
+    sharding = NamedSharding(mesh, P("a", "b"))
+    base = np.ones((4, 4), np.float32)
+    v = jax.device_put(base, sharding)
+    err, out = checked_f(v)
+    self.assertIsNone(jax.device_get(err).get())
+    self.assertArraysEqual(out, (v + 1.0) * 2.0)
+
+    bad_first = base.copy()
+    bad_first[2, 0] = -1.0
+    err_first, _ = checked_f(jax.device_put(bad_first, sharding))
+    self.assertIn("a_pos", jax.device_get(err_first).get())
+
+    bad_second = base.copy()
+    bad_second[0, 3] = 8.0
+    err_second, _ = checked_f(jax.device_put(bad_second, sharding))
+    self.assertEqual(
+        jax.device_get(err_second).get(),
+        "at mapped index 1: b_lt10 (`check` failed)",
+    )
+
+    # Also verify shard_map check -> unchecked shard_map -> outer scalar check under Explicit mesh.
+    def g(x):
+      x = jax.shard_map(
+          lambda y: (checkify.check(jnp.all(y > 0), "in_a"), y + 1.0)[1],
+          out_specs=P("a", None),
+          axis_names=frozenset({"a"}),
+      )(x)
+      x = jax.shard_map(
+          lambda y: y * 2.0,
+          out_specs=P("a", None),
+          axis_names=frozenset({"a"}),
+      )(x)
+      checkify.check(jnp.all(x < 10), "outer_lt10")
+      return x
+
+    checked_g = jax.jit(checkify.checkify(g, errors=checkify.user_checks))
+    eg_ok, _ = checked_g(v)
+    self.assertIsNone(jax.device_get(eg_ok).get())
+    eg_in, _ = checked_g(jax.device_put(bad_first, sharding))
+    self.assertIn("in_a", jax.device_get(eg_in).get())
+    eg_out, _ = checked_g(jax.device_put(bad_second, sharding))
+    self.assertStartsWith(jax.device_get(eg_out).get(), "outer_lt10")
+
+    # Also verify an unreduced payload over explicit axis 'b' from a manual-'a'
+    # shard_map followed by an outer scalar check preserves PartitionSpec metadata.
+    def h(x):
+      def body(y):
+        partial = jnp.sum(y, axis=1, out_sharding=P(None, unreduced={"b"}))
+        checkify.check(jnp.all(y > 0), "partial={}", partial[0])
+        return y + 1.0
+      x = jax.shard_map(
+          body,
+          out_specs=P("a", None),
+          axis_names=frozenset({"a"}),
+      )(x)
+      checkify.check(jnp.all(x < 10), "after_partial")
+      return x
+
+    checked_h = jax.jit(checkify.checkify(h, errors=checkify.user_checks))
+    eh_ok, _ = checked_h(v)
+    payload_leaf, = jax.tree.leaves(eh_ok._payload)
+    self.assertEqual(payload_leaf.sharding.spec.unreduced, frozenset({"b"}))
+    eh_ok_red = jax.tree.map(lambda a: jax.sharding.reshard(a, P()), eh_ok)
+    self.assertIsNone(jax.device_get(eh_ok_red).get())
+    eh_bad, _ = checked_h(jax.device_put(bad_first, sharding))
+    eh_bad_red = jax.tree.map(lambda a: jax.sharding.reshard(a, P()), eh_bad)
+    self.assertIn("partial=", jax.device_get(eh_bad_red).get())
+
   @jtu.with_explicit_mesh((2, 2), ("a", "b"))
   def test_shard_map_explicit_mesh_partial_manual(self, mesh):
     def f(x):

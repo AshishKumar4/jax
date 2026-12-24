@@ -493,9 +493,16 @@ def _reduce_any_error(error: Error):
                              error._code[error_effect],
                              error._payload[error_effect])
     if leading := np.ndim(errs):
-      errs, codes, payloads = tree_map(
-          lambda x: jnp.reshape(x, (-1, *np.shape(x)[leading:])),
-          (errs, codes, payloads))
+      def _flatten(x):
+        sharding = getattr(core.typeof(x), 'sharding', None)
+        if sharding is not None:
+          parts = sharding.spec.partitions
+          if any(p is not None for p in parts[:leading]):
+            spec = sharding.spec.update(
+                partitions=(None,) * leading + parts[leading:])
+            x = pjit.reshard(x, sharding.update(spec=spec))
+        return jnp.reshape(x, (-1, *np.shape(x)[leading:]))
+      errs, codes, payloads = tree_map(_flatten, (errs, codes, payloads))
       reduced_idx = jnp.argsort(errs)[-1]
       errs, codes, payloads = tree_map(lambda x, idx=reduced_idx: x[idx],
                                        (errs, codes, payloads))
@@ -1117,27 +1124,45 @@ def shard_map_error_check(
   if (mesh := kwargs.get('mesh')) is None:
     raise ValueError('Mesh must be provided for shard_map with checkify.')
 
-  err_vals, err_tree = jtu.tree_flatten(error)
-  num_error_vals = len(err_vals)
-  # Replicated sharding for in errors.
-  new_in_specs = (*([P()] * num_error_vals), *in_specs)
-  new_vals_in = [*err_vals, *vals_in]
-  in_avals = list(map(core.typeof, new_vals_in))
   manual_axes = kwargs.get('newly_manual_axes')
   check_vma = kwargs.get('check_vma')
-  for i, v in enumerate(in_avals):
-    if not (sharder := core.shard_aval_handlers.get(type(v))):
-      raise ValueError(f'Unsupported aval type: {type(v)}')
-    in_avals[i] = sharder(mesh, manual_axes, check_vma, new_in_specs[i], v)
-
   manual_mesh = jshmap._as_manual_mesh(mesh, manual_axes)
-  with (jshmap._extend_axis_env(mesh, manual_axes),
-        mesh_lib.use_abstract_mesh(manual_mesh),
-        config._check_vma(check_vma)):
-    # jaxpr to checked_jaxpr
-    checked_jaxpr, out_tree, _ = jaxpr_to_checkify_jaxpr(
-        ctx, jaxpr, enabled_errors, err_tree, *in_avals
-    )
+
+  def checkified(ctx, error):
+    err_vals, err_tree = jtu.tree_flatten(error)
+    # Replicated sharding for in errors.
+    new_in_specs = (*([P()] * len(err_vals)), *in_specs)
+    new_vals_in = [*err_vals, *vals_in]
+    in_avals = list(map(core.typeof, new_vals_in))
+    for i, v in enumerate(in_avals):
+      if not (sharder := core.shard_aval_handlers.get(type(v))):
+        raise ValueError(f'Unsupported aval type: {type(v)}')
+      in_avals[i] = sharder(mesh, manual_axes, check_vma, new_in_specs[i], v)
+    with (jshmap._extend_axis_env(mesh, manual_axes),
+          mesh_lib.use_abstract_mesh(manual_mesh),
+          config._check_vma(check_vma)):
+      # jaxpr to checked_jaxpr
+      checked_jaxpr, out_tree, _ = jaxpr_to_checkify_jaxpr(
+          ctx, jaxpr, enabled_errors, err_tree, *in_avals
+      )
+    return new_in_specs, new_vals_in, checked_jaxpr, out_tree
+
+  sub_ctx = CheckifyContext(ctx.current_code)
+  checkified(sub_ctx, init_error)
+  if sub_ctx.current_code == ctx.current_code:
+    # Every check takes a code, however deep it is nested: the body makes none,
+    # so the call is bound as it was given and the error stays outside it. Taken
+    # in replicated and given out one a shard, an error made before a chain of
+    # such calls was gathered from every device at each, twice as large on two
+    # devices each time.
+    params = jshmap.shard_map_p.get_bind_params(dict(
+        jaxpr=jaxpr, in_specs=in_specs, out_specs=out_specs, **kwargs))
+    return error, jshmap.shard_map_p.bind(*vals_in, **params)
+
+  # The error carried in is scalar: an earlier shard_map's (one a shard) reduced
+  # on the way in, so each call's errors out are one a shard of its own.
+  new_in_specs, new_vals_in, checked_jaxpr, out_tree = checkified(
+      ctx, _reduce_any_error(error))
   num_out_error_vals = out_tree.num_leaves - len(out_specs)
 
   def expand_errors_leading_dim(*xs):
