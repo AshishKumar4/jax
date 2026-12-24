@@ -378,11 +378,11 @@ class CacheKeyTest(jtu.JaxTestCase):
     backend = xla_bridge.get_backend()
     hash_1 = cache_key.get(computation, devices, compile_options_1, backend)
     hash_2 = cache_key.get(computation, devices, compile_options_2, backend)
-    if backend.platform in ("gpu", "cpu"):
+    compile_options_2p = compiler.get_compile_options(
+        num_replicas=1, num_partitions=2, device_assignment=np.array([[0, 1]])
+    )
+    if backend.platform in ("gpu", "cpu", "rime_cuda", "rime_host"):
       self.assertEqual(hash_1, hash_2)
-      compile_options_2p = compiler.get_compile_options(
-          num_replicas=1, num_partitions=2, device_assignment=np.array([[0, 1]])
-      )
       hash_2p = cache_key.get(
           computation, devices, compile_options_2p, backend
       )
@@ -390,9 +390,6 @@ class CacheKeyTest(jtu.JaxTestCase):
     else:
       self.assertNotEqual(hash_1, hash_2)
 
-    compile_options_2p = compiler.get_compile_options(
-        num_replicas=1, num_partitions=2, device_assignment=np.array([[0, 1]])
-    )
     for platform in ("rime_cuda", "rime_host"):
       rime_backend = types.SimpleNamespace(
           platform=platform,
