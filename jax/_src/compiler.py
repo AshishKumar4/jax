@@ -817,6 +817,11 @@ def _share_fdo_profiles(
 _share_fdo_profiles.modules_profiles = {}  # pyrefly: ignore[missing-attribute]
 
 
+_SHARED, _FAILED = b"+", b"-"
+"""What the outcome of a compile shared between hosts begins with: the binary,
+or the failure of the process that compiled it."""
+
+
 # The process with the first_process_id should compile the module and write it
 # to the K-V storage.
 def _compile_and_share_module(
@@ -839,35 +844,43 @@ def _compile_and_share_module(
   if shared in _compile_and_share_module.modules_cache:  # pyrefly: ignore[missing-attribute]
     return _compile_and_share_module.modules_cache[shared]  # pyrefly: ignore[missing-attribute]
 
+  # A key of this request's own, alike on every process, which each asks for a
+  # module it does not hold in turn: a key is written once in a session.
+  sharing = f"{shared}/{_occurrences.next(global_client, shared)}"
   if distributed.global_state.process_id == first_process_id:
     logger.debug("Process %d compiling and sharing module: %s",
                  first_process_id, module_name)
-
-    def share(executable: xc.LoadedExecutable) -> None:
+    try:
+      executable = _compile_and_write_cache(
+          backend,
+          computation,
+          executable_devices,
+          compile_options,
+          host_callbacks,
+          module_name,
+          cache_key,
+      )
+      outcome = _SHARED + compilation_cache.compress_executable(
+          backend.serialize_executable(executable))
+    except Exception as ex:
+      # Its peers wait for what it compiles: they raise as it does, and no
+      # process holds the module, so a later request compiles it again.
       global_client.key_value_set_bytes(
-          shared, compilation_cache.compress_executable(
-              backend.serialize_executable(executable)))
-
-    # Shared before it is written: a write that raises its failure
-    # (jax_raise_persistent_cache_errors) leaves no process waiting for it.
-    executable = _compile_and_write_cache(
-        backend,
-        computation,
-        executable_devices,
-        compile_options,
-        host_callbacks,
-        module_name,
-        cache_key,
-        share,
-    )
+          sharing, _FAILED + f"{type(ex).__name__}: {ex}".encode())
+      raise
+    global_client.key_value_set_bytes(sharing, outcome)
   else:
     logger.debug("Waiting for module: %s from process %d", module_name,
                  first_process_id)
-    serialized_executable = global_client.blocking_key_value_get_bytes(
-        shared, share_timeout
+    outcome = global_client.blocking_key_value_get_bytes(
+        sharing, share_timeout
     )
+    if outcome.startswith(_FAILED):
+      raise RuntimeError(
+          f"process {first_process_id}, which compiles '{module_name}' for "
+          f"its peers, failed: {outcome.removeprefix(_FAILED).decode()}")
     serialized_executable = compilation_cache.decompress_executable(
-        serialized_executable
+        outcome.removeprefix(_SHARED)
     )
     executable = backend.deserialize_executable(
         serialized_executable, executable_devices, compile_options,
@@ -903,15 +916,12 @@ def _compile_and_write_cache(
     host_callbacks: Sequence[Any],
     module_name: str,
     cache_key: str,
-    share: Callable[[xc.LoadedExecutable], None] | None = None,
 ) -> xc.LoadedExecutable:
   start_time = time.monotonic()
   executable = backend_compile_and_load(
       backend, computation, executable_devices, compile_options, host_callbacks
   )
   compile_time = time.monotonic() - start_time
-  if share is not None:
-    share(executable)
   if _memory_limit(compile_options) and not _finished(executable):
     logger.log(
         logging.WARNING if config.explain_cache_misses.value else logging.DEBUG,
@@ -980,10 +990,11 @@ def _program(digest: bytes, devices: xc.DeviceList) -> str:
 
 
 class _Occurrences:
-  """How many cache votes of each kind on each program a distributed session has
-  asked, from 1 for each client: a program's n-th vote of a kind is its n-th on
-  every process, whatever order the processes request their programs in (one
-  may compile a step's programs on threads at once)."""
+  """How many cache votes of each kind on each program, and shared compiles of
+  each module, a distributed session has asked, from 1 for each client: a
+  program's n-th vote of a kind is its n-th on every process, whatever order
+  the processes request their programs in (one may compile a step's programs on
+  threads at once)."""
 
   def __init__(self):
     self.lock = threading.Lock()

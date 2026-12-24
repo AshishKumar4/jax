@@ -151,21 +151,22 @@ class CacheReadAgreementTest(jt_multiprocess.MultiProcessTest):
       self.compiled([program])
     self.assertEqual(self.unvoted(), [])
 
-  def test_a_shared_binary_reaches_its_peers_though_its_write_raises(self):
+  def test_a_shared_compile_that_fails_is_raised_on_every_process_and_asked_again(self):
     # Process 0 compiles for both and fails to write its cache, which JAX is
-    # asked to raise: it raises, and process 1 has the binary all the same.
+    # asked to raise: both raise. The write mended, a second request compiles
+    # the program for both, and a third finds each process holding it.
     self.configure(
         jax_share_binary_between_hosts=True,
         jax_share_binary_between_hosts_timeout_ms=60_000,
         jax_raise_persistent_cache_errors=True)
-    if jax.process_index() == 0:
-      self.enterContext(mock.patch.object(
-          compilation_cache, "put_executable_and_time",
-          side_effect=OSError("no space left on device")))
-      with self.assertRaises(OSError):
-        self.compiled([_step()])
-    else:
+    with (mock.patch.object(compilation_cache, "put_executable_and_time",
+                            side_effect=OSError("no space left on device")),
+          self.assertRaises(OSError if jax.process_index() == 0
+                            else RuntimeError)):
+      self.compiled([_step()])
+    for _ in range(2):
       self.assertLen(self.compiled([_step()]), 1)
+      jax.clear_caches()
     self.assertEqual(self.unvoted(), [])
 
   def test_a_keyless_leader_and_sharing_peers_compile_apart(self):
