@@ -61,6 +61,8 @@ class LRUCache(CacheInterface):
       max_size: The maximum size of the cache in bytes. Caching will be
         disabled if this value is set to ``0``. A special value of ``-1``
         indicates no limit, allowing the cache size to grow indefinitely.
+        In a local directory an entry is written before others are evicted for
+        it, so the disk needs room for one entry past this size.
       lock_timeout_secs: (optional) The timeout for acquiring a file lock.
     """
     if not _is_local_filesystem(path) and not pathlib.epath_installed:
@@ -159,9 +161,10 @@ class LRUCache(CacheInterface):
   def replace(self, key: str, value: bytes) -> None:
     """Adds an entry to the cache in place of the one for the key, if any.
 
-    The entry there stays until the new one is whole. A value larger than the
-    cache, or a write that fails, leaves it, and a reader or another writer
-    finds the one or the other, never a part and never neither.
+    A value larger than the cache leaves the entry there. So does a write that
+    fails in a local directory, where the entry stays until the new one is
+    whole: a reader or another writer finds the one or the other, never a part
+    and never neither. On another file system it is written over.
 
     Args:
       key: The key under which the data will be stored.
