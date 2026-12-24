@@ -7,6 +7,12 @@ name = "nvgpu"
 git = "https://github.com/AshishKumar4/nvgpu-lean"
 rev = "078ebdc505795d455dae3af8b981dc60990dae4f"
 
+# Mathlib, as nvgpu-lean pins it, required here so that its built files come from its cache (`lake exe cache get`).
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
 # The models of the fork's concurrent patches and their proofs, each beside the patch it models.
 [[lean_lib]]
 name = "ForkFormal"
