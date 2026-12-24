@@ -1,3 +1,4 @@
+import ForkFormal.OptionsLock
 import ForkFormal.Ra2aBarrier
 
 /-!
