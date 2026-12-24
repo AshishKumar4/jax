@@ -1,5 +1,6 @@
 import ForkFormal.OptionsLock
 import ForkFormal.Ra2aBarrier
+import ForkFormal.SharedCounter
 
 /-!
 # The patch stack's concurrent protocols, modelled and checked
