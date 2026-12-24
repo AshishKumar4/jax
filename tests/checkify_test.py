@@ -1783,6 +1783,29 @@ class AssertPrimitiveTests(jtu.JaxTestCase):
     jax.vmap(f)(jnp.ones((2,)))  # no error.
     jax.grad(f)(x)  # no error.
 
+  def test_debug_check_and_check_lowering_on_unregistered_platform(self):
+    def f_debug(x):
+      checkify.debug_check(jnp.all(x > 0), "x must be positive")
+      return x + 1
+
+    # Any platform without a dedicated check_p lowering rule (such as a custom
+    # PJRT plugin like rime_cuda) lowers debug_check as a no-op via the common
+    # rule and still rejects undischarged check() with the functionalization error.
+    lowered = jax.jit(f_debug).trace(
+        jax.ShapeDtypeStruct((), jnp.float32)
+    ).lower(lowering_platforms=("rime_cuda",))
+    self.assertIn("stablehlo.add", lowered.as_text())
+
+    def f_real(x):
+      checkify.check(jnp.all(x > 0), "x must be positive")
+      return x + 1
+
+    with self.assertRaisesRegex(
+        ValueError, "Cannot abstractly evaluate a checkify.check"):
+      jax.jit(f_real).trace(
+          jax.ShapeDtypeStruct((), jnp.float32)
+      ).lower(lowering_platforms=("rime_cuda",))
+
   @parameterized.named_parameters(("with_jit", True), ("without_jit", False))
   def test_debug_check_nonscalar_pred(self, with_jit):
     def f(x):

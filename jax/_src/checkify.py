@@ -590,8 +590,7 @@ def python_err(err_tree, *args):
   _check_error(error)
   return []
 
-mlir.register_lowering(check_p, check_lowering_rule_unsupported,
-                       platform='tpu')
+mlir.register_lowering(check_p, check_lowering_rule_unsupported)
 mlir.register_lowering(check_p, check_lowering_rule,
                        platform='cpu')
 mlir.register_lowering(check_p, check_lowering_rule,
