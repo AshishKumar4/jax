@@ -126,7 +126,7 @@ diff --git a/xla/backends/gpu/hlo/transforms/BUILD b/xla/backends/gpu/hlo/transf
 index a9a616f..1f038ca 100644
 --- a/xla/backends/gpu/hlo/transforms/BUILD
 +++ b/xla/backends/gpu/hlo/transforms/BUILD
-@@ -3057,6 +3057,38 @@ cc_library(
+@@ -3057,6 +3057,39 @@ cc_library(
      ],
  )
  
@@ -139,6 +139,7 @@ index a9a616f..1f038ca 100644
 +        "gpu",
 +    ],
 +    deps = [
++        "//xla:comparison_util",
 +        "//xla:shape_util",
 +        "//xla:xla_data_proto_cc",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
@@ -170,7 +171,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,1389 @@
+@@ -0,0 +1,2770 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -184,6 +185,7 @@ index 0000000..fc2ebb0
 +
 +#include <cmath>
 +#include <cstdint>
++#include <cstring>
 +#include <limits>
 +#include <optional>
 +#include <string>
@@ -210,6 +212,7 @@ index 0000000..fc2ebb0
 +#include "rime_xla_wire.hpp"
 +#include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 +#include "xla/backends/gpu/libraries/rime/rime_xla_bridge.h"
++#include "xla/comparison_util.h"
 +#include "xla/hlo/ir/hlo_casting_utils.h"
 +#include "xla/hlo/ir/hlo_computation.h"
 +#include "xla/hlo/ir/hlo_instruction.h"
@@ -825,6 +828,194 @@ index 0000000..fc2ebb0
 +  return src;
 +}
 +
++struct PlannedCallShapes {
++  std::vector<Shape> operand_shapes;
++  Shape result_shape;
++  Shape custom_call_shape;
++  bool tuple_result = false;
++  bool has_scratch = false;
++  std::string attrs_dict;
++};
++
++absl::StatusOr<PlannedCallShapes> PreparePlannedCallShapes(
++    const std::vector<HloInstruction*>& operands, const Shape& out_shape,
++    const rime::xla_wire::RegionPlanResponse& resp) {
++  PlannedCallShapes prepared;
++  prepared.tuple_result = out_shape.IsTuple();
++  if (resp.operand_layouts.size() != operands.size()) {
++    return absl::InternalError(
++        "Rime plan returned mismatched operand layout count");
++  }
++  prepared.operand_shapes.reserve(operands.size());
++  for (size_t i = 0; i < operands.size(); ++i) {
++    ABSL_ASSIGN_OR_RETURN(
++        Shape laid_out,
++        ApplyMinorToMajorLayout(operands[i]->shape(), resp.operand_layouts[i]));
++    prepared.operand_shapes.push_back(std::move(laid_out));
++  }
++
++  prepared.result_shape = out_shape;
++  if (prepared.tuple_result) {
++    if (resp.result_layouts.size() !=
++        prepared.result_shape.tuple_shapes().size()) {
++      return absl::InternalError(
++          "Rime plan returned mismatched tuple result layout count");
++    }
++    for (int64_t i = 0; i < prepared.result_shape.tuple_shapes().size(); ++i) {
++      ABSL_ASSIGN_OR_RETURN(
++          *prepared.result_shape.mutable_tuple_shapes(i),
++          ApplyMinorToMajorLayout(prepared.result_shape.tuple_shapes(i),
++                                  resp.result_layouts[static_cast<size_t>(i)]));
++    }
++  } else {
++    if (resp.result_layouts.size() != 1) {
++      return absl::InternalError(
++          "Rime plan returned mismatched single result layout count");
++    }
++    ABSL_ASSIGN_OR_RETURN(
++        prepared.result_shape,
++        ApplyMinorToMajorLayout(prepared.result_shape, resp.result_layouts[0]));
++  }
++
++  prepared.has_scratch = !resp.scratch_buffers.empty();
++  prepared.custom_call_shape = prepared.result_shape;
++  if (prepared.has_scratch) {
++    std::vector<Shape> tuple_elems;
++    tuple_elems.reserve(1 + resp.scratch_buffers.size());
++    tuple_elems.push_back(prepared.result_shape);
++    for (const rime::xla_wire::ScratchBufferSpec& scratch :
++         resp.scratch_buffers) {
++      if (scratch.size_bytes == 0 ||
++          scratch.size_bytes >
++              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
++        return absl::InternalError(absl::StrCat(
++            "Rime plan scratch buffer size ", scratch.size_bytes,
++            " out of range"));
++      }
++      if (scratch.align_bytes == 0 ||
++          (scratch.align_bytes & (scratch.align_bytes - 1u)) != 0 ||
++          scratch.align_bytes > rime::xla_wire::kMaxScratchAlignBytes) {
++        return absl::InternalError(absl::StrCat(
++            "Rime plan scratch buffer alignment ", scratch.align_bytes,
++            " invalid"));
++      }
++      tuple_elems.push_back(ShapeUtil::MakeShapeWithDescendingLayout(
++          U8, {static_cast<int64_t>(scratch.size_bytes)}));
++    }
++    prepared.custom_call_shape = ShapeUtil::MakeTupleShape(tuple_elems);
++  }
++
++  std::string plan_b64 = absl::Base64Escape(absl::string_view(
++      reinterpret_cast<const char*>(resp.backend_config.data()),
++      resp.backend_config.size()));
++  prepared.attrs_dict = absl::StrCat("{plan_b64 = \"", plan_b64, "\"}");
++  return prepared;
++}
++
++absl::Status ConfigurePlannedCustomCall(
++    HloCustomCallInstruction* custom_call, const HloInstruction* metadata_src,
++    size_t operand_count, const PlannedCallShapes& prepared,
++    const rime::xla_wire::RegionPlanResponse& resp) {
++  GpuBackendConfig gpu_config;
++  gpu_config.mutable_custom_call_backend_config()->set_attributes(
++      prepared.attrs_dict);
++  ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
++
++  if (prepared.has_scratch) {
++    custom_call->set_frontend_attribute(
++        kNativeCustomCallNumScratchBuffersAttr,
++        std::to_string(resp.scratch_buffers.size()));
++  }
++
++  if (!resp.output_aliases.empty()) {
++    const size_t num_results =
++        prepared.tuple_result
++            ? static_cast<size_t>(prepared.result_shape.tuple_shapes().size())
++            : 1u;
++    std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>> aliasing;
++    aliasing.reserve(resp.output_aliases.size());
++    for (const rime::xla_wire::OutputAlias& alias : resp.output_aliases) {
++      if (alias.result_index >= num_results ||
++          alias.operand_index >= operand_count) {
++        return absl::InternalError(absl::StrCat(
++            "Rime plan output alias (", alias.result_index, " -> ",
++            alias.operand_index, ") out of range"));
++      }
++      ShapeIndex out_idx;
++      if (prepared.has_scratch) {
++        out_idx = prepared.tuple_result
++                      ? ShapeIndex{0, static_cast<int64_t>(alias.result_index)}
++                      : ShapeIndex{0};
++      } else {
++        out_idx = prepared.tuple_result
++                      ? ShapeIndex{static_cast<int64_t>(alias.result_index)}
++                      : ShapeIndex{};
++      }
++      aliasing.push_back(
++          {out_idx,
++           {static_cast<int64_t>(alias.operand_index), ShapeIndex{}}});
++    }
++    custom_call->set_output_to_operand_aliasing(std::move(aliasing));
++  }
++  custom_call->set_metadata(metadata_src->metadata());
++  return absl::OkStatus();
++}
++
++struct EmittedCustomCall {
++  HloCustomCallInstruction* custom_call = nullptr;
++  HloInstruction* result_value = nullptr;
++  Shape result_shape;
++};
++
++absl::StatusOr<EmittedCustomCall> EmitPlannedRimeCustomCall(
++    HloComputation* computation, const HloInstruction* metadata_src,
++    const std::vector<HloInstruction*>& operands, const Shape& out_shape,
++    const rime::xla_wire::RegionPlanResponse& resp,
++    const HloSharding* src_sharding) {
++  ABSL_ASSIGN_OR_RETURN(PlannedCallShapes prepared,
++                        PreparePlannedCallShapes(operands, out_shape, resp));
++  auto* custom_call = Cast<HloCustomCallInstruction>(
++      computation->AddInstruction(HloInstruction::CreateCustomCall(
++          prepared.custom_call_shape, operands, resp.custom_call_target,
++          prepared.operand_shapes, /*opaque=*/"",
++          CustomCallApiVersion::API_VERSION_TYPED_FFI)));
++  ABSL_RETURN_IF_ERROR(ConfigurePlannedCustomCall(
++      custom_call, metadata_src, operands.size(), prepared, resp));
++
++  HloInstruction* result_value = custom_call;
++  if (prepared.has_scratch) {
++    result_value = computation->AddInstruction(
++        HloInstruction::CreateGetTupleElement(prepared.result_shape,
++                                              custom_call, 0));
++    result_value->set_metadata(metadata_src->metadata());
++  }
++
++  for (const auto& [k, v] : NonCompositeFrontendAttributes(metadata_src)) {
++    custom_call->set_frontend_attribute(k, v);
++  }
++  if (src_sharding != nullptr) {
++    if (!prepared.has_scratch) {
++      custom_call->set_sharding(*src_sharding);
++    } else {
++      result_value->set_sharding(*src_sharding);
++      std::vector<HloSharding> leaf_shardings;
++      if (src_sharding->IsTuple()) {
++        leaf_shardings.assign(src_sharding->tuple_elements().begin(),
++                              src_sharding->tuple_elements().end());
++      } else {
++        leaf_shardings.push_back(*src_sharding);
++      }
++      for (size_t i = 0; i < resp.scratch_buffers.size(); ++i) {
++        leaf_shardings.push_back(HloSharding::Replicate());
++      }
++      custom_call->set_sharding(
++          HloSharding::Tuple(prepared.custom_call_shape, leaf_shardings));
++    }
++  }
++  return EmittedCustomCall{custom_call, result_value,
++                           std::move(prepared.result_shape)};
++}
++
 +absl::StatusOr<bool> TryRewriteRimeComposite(
 +    HloComputation* computation, HloCallInstruction* call,
 +    const rime::xla_wire::RimeXlaApi& api,
@@ -1279,127 +1470,13 @@ index 0000000..fc2ebb0
 +    return false;
 +  }
 +
-+  const bool tuple_result = out_shape.IsTuple();
-+  if (resp.operand_layouts.size() != operands.size()) {
-+    return absl::InternalError(
-+        "Rime plan returned mismatched operand layout count");
-+  }
-+  std::vector<Shape> operand_shapes_with_layout;
-+  operand_shapes_with_layout.reserve(operands.size());
-+  for (size_t i = 0; i < operands.size(); ++i) {
-+    ABSL_ASSIGN_OR_RETURN(
-+        Shape laid_out,
-+        ApplyMinorToMajorLayout(operands[i]->shape(), resp.operand_layouts[i]));
-+    operand_shapes_with_layout.push_back(std::move(laid_out));
-+  }
-+
-+  Shape result_shape = out_shape;
-+  if (tuple_result) {
-+    if (resp.result_layouts.size() != result_shape.tuple_shapes().size()) {
-+      return absl::InternalError(
-+          "Rime plan returned mismatched tuple result layout count");
-+    }
-+    for (int64_t i = 0; i < result_shape.tuple_shapes().size(); ++i) {
-+      ABSL_ASSIGN_OR_RETURN(
-+          *result_shape.mutable_tuple_shapes(i),
-+          ApplyMinorToMajorLayout(result_shape.tuple_shapes(i),
-+                                  resp.result_layouts[static_cast<size_t>(i)]));
-+    }
-+  } else {
-+    if (resp.result_layouts.size() != 1) {
-+      return absl::InternalError(
-+          "Rime plan returned mismatched single result layout count");
-+    }
-+    ABSL_ASSIGN_OR_RETURN(
-+        result_shape,
-+        ApplyMinorToMajorLayout(result_shape, resp.result_layouts[0]));
-+  }
-+
-+  const bool has_scratch = !resp.scratch_buffers.empty();
-+  Shape custom_call_shape = result_shape;
-+  if (has_scratch) {
-+    std::vector<Shape> tuple_elems;
-+    tuple_elems.reserve(1 + resp.scratch_buffers.size());
-+    tuple_elems.push_back(result_shape);
-+    for (const rime::xla_wire::ScratchBufferSpec& scratch :
-+         resp.scratch_buffers) {
-+      if (scratch.size_bytes == 0 ||
-+          scratch.size_bytes >
-+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-+        return absl::InternalError(absl::StrCat(
-+            "Rime plan scratch buffer size ", scratch.size_bytes,
-+            " out of range"));
-+      }
-+      if (scratch.align_bytes == 0 ||
-+          (scratch.align_bytes & (scratch.align_bytes - 1u)) != 0 ||
-+          scratch.align_bytes > rime::xla_wire::kMaxScratchAlignBytes) {
-+        return absl::InternalError(absl::StrCat(
-+            "Rime plan scratch buffer alignment ", scratch.align_bytes,
-+            " invalid"));
-+      }
-+      tuple_elems.push_back(ShapeUtil::MakeShapeWithDescendingLayout(
-+          U8, {static_cast<int64_t>(scratch.size_bytes)}));
-+    }
-+    custom_call_shape = ShapeUtil::MakeTupleShape(tuple_elems);
-+  }
-+
-+  std::string plan_b64 = absl::Base64Escape(absl::string_view(
-+      reinterpret_cast<const char*>(resp.backend_config.data()),
-+      resp.backend_config.size()));
-+  std::string attrs_dict = absl::StrCat("{plan_b64 = \"", plan_b64, "\"}");
-+
-+  auto configure_custom_call =
-+      [&](HloCustomCallInstruction* custom_call) -> absl::Status {
-+    GpuBackendConfig gpu_config;
-+    gpu_config.mutable_custom_call_backend_config()->set_attributes(attrs_dict);
-+    ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
-+
-+    if (has_scratch) {
-+      custom_call->set_frontend_attribute(
-+          kNativeCustomCallNumScratchBuffersAttr,
-+          std::to_string(resp.scratch_buffers.size()));
-+    }
-+
-+    if (!resp.output_aliases.empty()) {
-+      const size_t num_results =
-+          tuple_result ? static_cast<size_t>(result_shape.tuple_shapes().size())
-+                       : 1u;
-+      std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-+          aliasing;
-+      aliasing.reserve(resp.output_aliases.size());
-+      for (const rime::xla_wire::OutputAlias& alias : resp.output_aliases) {
-+        if (alias.result_index >= num_results ||
-+            alias.operand_index >= operands.size()) {
-+          return absl::InternalError(absl::StrCat(
-+              "Rime plan output alias (", alias.result_index, " -> ",
-+              alias.operand_index, ") out of range"));
-+        }
-+        ShapeIndex out_idx;
-+        if (has_scratch) {
-+          out_idx =
-+              tuple_result
-+                  ? ShapeIndex{0, static_cast<int64_t>(alias.result_index)}
-+                  : ShapeIndex{0};
-+        } else {
-+          out_idx = tuple_result
-+                        ? ShapeIndex{static_cast<int64_t>(alias.result_index)}
-+                        : ShapeIndex{};
-+        }
-+        aliasing.push_back(
-+            {out_idx,
-+             {static_cast<int64_t>(alias.operand_index), ShapeIndex{}}});
-+      }
-+      custom_call->set_output_to_operand_aliasing(std::move(aliasing));
-+    }
-+    custom_call->set_metadata(call->metadata());
-+    return absl::OkStatus();
-+  };
-+
 +  if (is_locality_domain) {
 +    // `ExplicitStreamAnnotationAsyncWrapper` requires `locality_domain:*` on a
 +    // non-inlineable `kCall` whose body contains no nested stream annotations.
 +    // Lower `__rime$kernel` inside a fresh wrapper computation and keep all
 +    // non-composite scheduling attributes on the outer `kCall` boundary.
++    ABSL_ASSIGN_OR_RETURN(PlannedCallShapes prepared,
++                          PreparePlannedCallShapes(operands, out_shape, resp));
 +    HloComputation::Builder wrapper_builder(
 +        absl::StrCat(call->name(), ".rime_locality"));
 +    std::vector<HloInstruction*> wrapper_params;
@@ -1412,19 +1489,22 @@ index 0000000..fc2ebb0
 +    }
 +    auto* inner_cc = Cast<HloCustomCallInstruction>(
 +        wrapper_builder.AddInstruction(HloInstruction::CreateCustomCall(
-+            custom_call_shape, wrapper_params, resp.custom_call_target,
-+            operand_shapes_with_layout, /*opaque=*/"",
++            prepared.custom_call_shape, wrapper_params, resp.custom_call_target,
++            prepared.operand_shapes, /*opaque=*/"",
 +            CustomCallApiVersion::API_VERSION_TYPED_FFI)));
-+    ABSL_RETURN_IF_ERROR(configure_custom_call(inner_cc));
-+    if (has_scratch) {
++    ABSL_RETURN_IF_ERROR(ConfigurePlannedCustomCall(
++        inner_cc, call, operands.size(), prepared, resp));
++    if (prepared.has_scratch) {
 +      HloInstruction* inner_out = wrapper_builder.AddInstruction(
-+          HloInstruction::CreateGetTupleElement(result_shape, inner_cc, 0));
++          HloInstruction::CreateGetTupleElement(prepared.result_shape,
++                                                inner_cc, 0));
 +      inner_out->set_metadata(call->metadata());
 +    }
 +    HloComputation* wrapper_comp =
 +        computation->parent()->AddEmbeddedComputation(wrapper_builder.Build());
 +    HloInstruction* outer_call = computation->AddInstruction(
-+        HloInstruction::CreateCall(result_shape, operands, wrapper_comp));
++        HloInstruction::CreateCall(prepared.result_shape, operands,
++                                   wrapper_comp));
 +    outer_call->set_metadata(call->metadata());
 +    for (const auto& [k, v] : NonCompositeFrontendAttributes(call)) {
 +      outer_call->set_frontend_attribute(k, v);
@@ -1440,52 +1520,27 @@ index 0000000..fc2ebb0
 +    return true;
 +  }
 +
-+  auto* custom_call = Cast<HloCustomCallInstruction>(
-+      computation->AddInstruction(HloInstruction::CreateCustomCall(
-+          custom_call_shape, operands, resp.custom_call_target,
-+          operand_shapes_with_layout, /*opaque=*/"",
-+          CustomCallApiVersion::API_VERSION_TYPED_FFI)));
-+  ABSL_RETURN_IF_ERROR(configure_custom_call(custom_call));
-+
-+  HloInstruction* replacement = custom_call;
-+  if (has_scratch) {
-+    replacement = computation->AddInstruction(
-+        HloInstruction::CreateGetTupleElement(result_shape, custom_call, 0));
-+    replacement->set_metadata(call->metadata());
-+  }
-+
-+  // Preserve non-composite frontend attributes (e.g. `_xla_stream_annotation`)
-+  // so downstream scheduling passes see identical stream/placement metadata.
-+  for (const auto& [k, v] : NonCompositeFrontendAttributes(call)) {
-+    custom_call->set_frontend_attribute(k, v);
-+  }
 +  const HloSharding* src_sharding = nullptr;
 +  if (fused_root != nullptr && fused_root->has_sharding()) {
 +    src_sharding = &fused_root->sharding();
 +  } else if (call->has_sharding()) {
 +    src_sharding = &call->sharding();
 +  }
-+  if (src_sharding != nullptr) {
-+    if (!has_scratch) {
-+      custom_call->set_sharding(*src_sharding);
-+    } else {
-+      replacement->set_sharding(*src_sharding);
-+      std::vector<HloSharding> leaf_shardings;
-+      if (src_sharding->IsTuple()) {
-+        leaf_shardings.assign(src_sharding->tuple_elements().begin(),
-+                              src_sharding->tuple_elements().end());
-+      } else {
-+        leaf_shardings.push_back(*src_sharding);
-+      }
-+      for (size_t i = 0; i < resp.scratch_buffers.size(); ++i) {
-+        leaf_shardings.push_back(HloSharding::Replicate());
-+      }
-+      custom_call->set_sharding(
-+          HloSharding::Tuple(custom_call_shape, leaf_shardings));
++  ABSL_ASSIGN_OR_RETURN(
++      EmittedCustomCall emitted,
++      EmitPlannedRimeCustomCall(computation, call, operands, out_shape, resp,
++                                src_sharding));
++  auto replace_all_uses_and_root =
++      [&](HloInstruction* old_inst, HloInstruction* new_inst) -> absl::Status {
++    ABSL_RETURN_IF_ERROR(old_inst->ReplaceAllUsesWith(new_inst));
++    if (old_inst == computation->root_instruction()) {
++      computation->set_root_instruction(new_inst);
 +    }
-+  }
++    return absl::OkStatus();
++  };
 +  if (fused_root != nullptr) {
-+    ABSL_RETURN_IF_ERROR(fused_root->ReplaceAllUsesWith(replacement));
++    ABSL_RETURN_IF_ERROR(
++        replace_all_uses_and_root(fused_root, emitted.result_value));
 +    for (auto it = fused_chain.rbegin(); it != fused_chain.rend(); ++it) {
 +      removed.insert(*it);
 +      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(*it));
@@ -1493,19 +1548,1302 @@ index 0000000..fc2ebb0
 +    removed.insert(call);
 +    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(call));
 +  } else {
-+    ABSL_RETURN_IF_ERROR(custom_call->CopyAllControlDepsFrom(call));
++    ABSL_RETURN_IF_ERROR(emitted.custom_call->CopyAllControlDepsFrom(call));
 +    ABSL_RETURN_IF_ERROR(call->DropAllControlDeps());
-+    ABSL_RETURN_IF_ERROR(call->ReplaceAllUsesWith(replacement));
++    ABSL_RETURN_IF_ERROR(replace_all_uses_and_root(call, emitted.result_value));
 +    removed.insert(call);
 +    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(call));
 +  }
 +  return true;
 +}
 +
++std::optional<uint8_t> GraphDtypeFromPrimitiveType(PrimitiveType ty) {
++  switch (ty) {
++    case BF16: return 1;
++    case F16: return 2;
++    case F32: return 3;
++    case F64: return 4;
++    case F8E4M3FN: return 5;
++    case F8E5M2: return 6;
++    case S32: return 7;
++    case U32: return 8;
++    case S64: return 9;
++    case U64: return 10;
++    case PRED: return 11;
++    case U8: return 12;
++    case S8: return 13;
++    case F8E8M0FNU: return 14;
++    default: return std::nullopt;
++  }
++}
++
++std::optional<PrimitiveType> PrimitiveTypeFromGraphDtype(uint8_t tag) {
++  switch (tag) {
++    case 1: return BF16;
++    case 2: return F16;
++    case 3: return F32;
++    case 4: return F64;
++    case 5: return F8E4M3FN;
++    case 6: return F8E5M2;
++    case 7: return S32;
++    case 8: return U32;
++    case 9: return S64;
++    case 10: return U64;
++    case 11: return PRED;
++    case 12: return U8;
++    case 13: return S8;
++    case 14: return F8E8M0FNU;
++    default: return std::nullopt;
++  }
++}
++
++bool ShapeMatchesCompositeDims(const Shape& shape,
++                               const std::vector<uint64_t>& dims) {
++  if (!shape.IsArray() ||
++      static_cast<size_t>(shape.dimensions().size()) != dims.size()) {
++    return false;
++  }
++  for (size_t i = 0; i < dims.size(); ++i) {
++    if (shape.dimensions(static_cast<int64_t>(i)) !=
++        static_cast<int64_t>(dims[i])) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool CanReshapePreservingSharding(const HloInstruction* inst) {
++  return !inst->has_sharding() || inst->sharding().IsReplicated() ||
++         inst->sharding().IsManual();
++}
++
++std::optional<rime::xla_wire::GraphReduceKind> ClassifyReduceComputation(
++    const HloInstruction* reduce) {
++  if (reduce->opcode() != HloOpcode::kReduce || reduce->operand_count() != 2 ||
++      !reduce->shape().IsArray()) {
++    return std::nullopt;
++  }
++  const HloComputation* body = reduce->to_apply();
++  if (body == nullptr || body->num_parameters() != 2) {
++    return std::nullopt;
++  }
++  const HloInstruction* root = body->root_instruction();
++  if (root->operand_count() != 2) {
++    return std::nullopt;
++  }
++  const HloInstruction* p0 = body->parameter_instruction(0);
++  const HloInstruction* p1 = body->parameter_instruction(1);
++  if (!((root->operand(0) == p0 && root->operand(1) == p1) ||
++        (root->operand(0) == p1 && root->operand(1) == p0))) {
++    return std::nullopt;
++  }
++  const HloInstruction* init = reduce->operand(1);
++  if (init->opcode() != HloOpcode::kConstant || !init->shape().IsArray() ||
++      init->literal().element_count() != 1) {
++    return rime::xla_wire::GraphReduceKind::kOther;
++  }
++  auto init_as_f64 = [&]() -> std::optional<double> {
++    switch (init->shape().element_type()) {
++      case F32:
++        return static_cast<double>(init->literal().GetFirstElement<float>());
++      case F64:
++        return init->literal().GetFirstElement<double>();
++      case BF16:
++        return static_cast<double>(
++            static_cast<float>(init->literal().GetFirstElement<bfloat16>()));
++      case F16:
++        return static_cast<double>(
++            static_cast<float>(init->literal().GetFirstElement<Eigen::half>()));
++      default:
++        return std::nullopt;
++    }
++  };
++  std::optional<double> init_val = init_as_f64();
++  switch (root->opcode()) {
++    case HloOpcode::kAdd:
++      if (init_val.has_value() && *init_val == 0.0) {
++        return rime::xla_wire::GraphReduceKind::kSum;
++      }
++      return rime::xla_wire::GraphReduceKind::kOther;
++    case HloOpcode::kMaximum:
++      if (init_val.has_value() &&
++          (std::isinf(*init_val) && *init_val < 0.0)) {
++        return rime::xla_wire::GraphReduceKind::kMax;
++      }
++      return rime::xla_wire::GraphReduceKind::kOther;
++    case HloOpcode::kMinimum:
++      if (init_val.has_value() &&
++          (std::isinf(*init_val) && *init_val > 0.0)) {
++        return rime::xla_wire::GraphReduceKind::kMin;
++      }
++      return rime::xla_wire::GraphReduceKind::kOther;
++    case HloOpcode::kMultiply:
++      if (init_val.has_value() && *init_val == 1.0) {
++        return rime::xla_wire::GraphReduceKind::kProd;
++      }
++      return rime::xla_wire::GraphReduceKind::kOther;
++    default:
++      return rime::xla_wire::GraphReduceKind::kOther;
++  }
++}
++
++bool TryExtractSplatConstant(const HloInstruction* inst, uint8_t& sub_op,
++                             uint64_t& scalar_bits) {
++  if (inst->opcode() != HloOpcode::kConstant || !inst->shape().IsArray()) {
++    return false;
++  }
++  const Literal& lit = inst->literal();
++  if (lit.element_count() == 0) {
++    return false;
++  }
++  switch (inst->shape().element_type()) {
++    case F32: {
++      if (!lit.IsAllFirst()) return false;
++      float v = lit.GetFirstElement<float>();
++      uint32_t bits = 0;
++      std::memcpy(&bits, &v, sizeof(bits));
++      sub_op = 1;
++      scalar_bits = bits;
++      return true;
++    }
++    case F64: {
++      if (!lit.IsAllFirst()) return false;
++      double v = lit.GetFirstElement<double>();
++      uint64_t bits = 0;
++      std::memcpy(&bits, &v, sizeof(bits));
++      sub_op = 2;
++      scalar_bits = bits;
++      return true;
++    }
++    case BF16: {
++      if (!lit.IsAllFirst()) return false;
++      float v = static_cast<float>(lit.GetFirstElement<bfloat16>());
++      uint32_t bits = 0;
++      std::memcpy(&bits, &v, sizeof(bits));
++      sub_op = 1;
++      scalar_bits = bits;
++      return true;
++    }
++    case F16: {
++      if (!lit.IsAllFirst()) return false;
++      float v = static_cast<float>(lit.GetFirstElement<Eigen::half>());
++      uint32_t bits = 0;
++      std::memcpy(&bits, &v, sizeof(bits));
++      sub_op = 1;
++      scalar_bits = bits;
++      return true;
++    }
++    case S64: {
++      int64_t v = lit.GetFirstElement<int64_t>();
++      if (!lit.IsAllFirst()) return false;
++      uint64_t bits = 0;
++      std::memcpy(&bits, &v, sizeof(bits));
++      sub_op = 3;
++      scalar_bits = bits;
++      return true;
++    }
++    case S32: {
++      int32_t v = lit.GetFirstElement<int32_t>();
++      if (!lit.IsAllFirst()) return false;
++      int64_t v64 = static_cast<int64_t>(v);
++      uint64_t bits = 0;
++      std::memcpy(&bits, &v64, sizeof(bits));
++      sub_op = 3;
++      scalar_bits = bits;
++      return true;
++    }
++    case U32: {
++      uint32_t v = lit.GetFirstElement<uint32_t>();
++      if (!lit.IsAllFirst()) return false;
++      sub_op = 4;
++      scalar_bits = v;
++      return true;
++    }
++    case PRED: {
++      bool v = lit.GetFirstElement<bool>();
++      if (!lit.IsAllFirst()) return false;
++      sub_op = 5;
++      scalar_bits = v ? 1u : 0u;
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++bool ComputationHasFusionAnchor(const HloComputation* computation) {
++  for (const HloInstruction* inst : computation->instructions()) {
++    switch (inst->opcode()) {
++      case HloOpcode::kDot:
++      case HloOpcode::kReduce:
++      case HloOpcode::kMultiply:
++        return true;
++      default:
++        if (IsRimeCompositeCall(inst)) {
++          return true;
++        }
++        break;
++    }
++  }
++  return false;
++}
++
++bool HasAdmissibleCompositeEpilogue(
++    HloInstruction* call,
++    const std::vector<rime::xla_wire::NamedAttr>& base_attrs) {
++  // Reserve `rime.gemm` for `TryRewriteRimeComposite` ONLY when it matches a
++  // genuine F32 rank-2 quantized (`rime.block_quantize`) or packed SwiGLU
++  // (`rime.swiglu`) epilogue chain that `TryRewriteRimeComposite` collapses
++  // into a single kernel. Never block BF16/F16 or apart-SwiGLU chains.
++  if (call->IsRoot() || (call->user_count() != 1 && call->user_count() != 2) ||
++      !call->control_predecessors().empty() ||
++      !call->control_successors().empty() || !call->shape().IsArray() ||
++      call->shape().dimensions().size() != 2 ||
++      call->shape().element_type() != F32 ||
++      !rime_bridge::TensorDescFromShape(call->shape()).ok()) {
++    return false;
++  }
++  for (const rime::xla_wire::NamedAttr& a : base_attrs) {
++    if (a.key == "epilogue") {
++      const auto* s = std::get_if<std::string>(&a.value);
++      if (s == nullptr || (*s != "plain" && *s != "none")) return false;
++    } else if (a.key == "accumulate") {
++      const auto* b = std::get_if<bool>(&a.value);
++      if (b != nullptr && *b) return false;
++    } else if (a.key == "output_dtype") {
++      const auto* s = std::get_if<std::string>(&a.value);
++      if (s != nullptr && *s != "f32" && *s != "float32") return false;
++    } else if (a.key == "hook") {
++      return false;
++    }
++  }
++  auto has_bq_user = [](HloInstruction* tail) {
++    return !tail->IsRoot() && tail->user_count() == 1 &&
++           TryMatchFusableBlockQuantize(tail, tail->users().front(),
++                                        /*allow_fused_swiglu=*/false,
++                                        /*allow_dynamic_tensor_scale=*/true)
++               .has_value();
++  };
++  if (auto silu = TryMatchF32HloSilu(call); silu.has_value()) {
++    return has_bq_user(silu->back());
++  }
++  if (call->user_count() != 1) {
++    return false;
++  }
++  HloInstruction* user1 = call->users().front();
++  if (TryMatchFusableSwiglu(call, user1).has_value()) {
++    return true;
++  }
++  if (auto relu_sq = TryMatchF32HloReluSq(call); relu_sq.has_value()) {
++    return has_bq_user(relu_sq->back());
++  }
++  if (TryMatchFusableBlockQuantize(call, user1, /*allow_fused_swiglu=*/true,
++                                   /*allow_dynamic_tensor_scale=*/true)
++          .has_value()) {
++    return true;
++  }
++  if (user1->opcode() == HloOpcode::kAdd &&
++      user1->operand(0) != user1->operand(1) && !user1->HasSideEffect() &&
++      user1->control_predecessors().empty() &&
++      user1->control_successors().empty() &&
++      SamePlacementAndAttrs(call, user1) &&
++      ShapeUtil::Compatible(user1->shape(), call->shape())) {
++    HloInstruction* other1 = user1->operand(0) == call
++                                 ? user1->mutable_operand(1)
++                                 : user1->mutable_operand(0);
++    if (other1 != call &&
++        ExtractExactF32ColBias(other1, call->shape().dimensions(1), call) !=
++            nullptr) {
++      return has_bq_user(user1);
++    }
++  }
++  return false;
++}
++
++bool TargetSupportsRimeFusion(const rime::xla_wire::DeviceTarget& target) {
++  // Exact mirror of `rime_ptx::isa_family_for` + `rime_xla::driver_ptx_supports_target`
++  // so unsupported GPUs (e.g., sm_75, base sm_90) or drivers below a target's
++  // minimum PTX ISA cleanly skip graph fusion without failing plain XLA HLO.
++  const bool is_base = target.arch_suffix == rime::xla_wire::ArchSuffix::kBase;
++  const bool is_accel =
++      target.arch_suffix == rime::xla_wire::ArchSuffix::kAccelerated;
++  uint16_t min_major = 0;
++  uint16_t min_minor = 0;
++  if (target.sm_major == 8 && target.sm_minor == 0 && is_base) {
++    min_major = 7; min_minor = 0;
++  } else if (target.sm_major == 8 && target.sm_minor == 6 && is_base) {
++    min_major = 7; min_minor = 1;
++  } else if (target.sm_major == 8 && target.sm_minor == 7 && is_base) {
++    min_major = 7; min_minor = 4;
++  } else if (target.sm_major == 8 && target.sm_minor == 9 && is_base) {
++    min_major = 7; min_minor = 8;
++  } else if (target.sm_major == 9 && target.sm_minor == 0 && is_accel) {
++    min_major = 8; min_minor = 0;
++  } else if (((target.sm_major == 10 && target.sm_minor == 0) ||
++              (target.sm_major == 12 && target.sm_minor == 0)) && is_accel) {
++    min_major = 8; min_minor = 6;
++  } else if (((target.sm_major == 10 && target.sm_minor == 3) ||
++              (target.sm_major == 12 && target.sm_minor == 1)) && is_accel) {
++    min_major = 8; min_minor = 8;
++  } else {
++    return false;
++  }
++  if (target.driver_ptx_major == 0 && target.driver_ptx_minor == 0) {
++    return true;
++  }
++  return target.driver_ptx_major > min_major ||
++         (target.driver_ptx_major == min_major &&
++          target.driver_ptx_minor >= min_minor);
++}
++
++// Serializes `computation` into `rime::xla_wire::GraphRewriteRequest`, queries
++// `rime_xla_rewrite_computation` (shared Rust `rime-fusion` gated by exact
++// `plan_region` admission), and splices admitted replacements directly into
++// layout-constrained `__rime$kernel` custom calls.
++absl::StatusOr<bool> TryRewriteComputationWithRimeFusion(
++    HloComputation* computation, const rime::xla_wire::RimeXlaApi& api,
++    const rime::xla_wire::DeviceTarget& target) {
++  if (api.rewrite_computation == nullptr ||
++      !TargetSupportsRimeFusion(target) ||
++      !ComputationHasFusionAnchor(computation)) {
++    return false;
++  }
++
++  rime::xla_wire::GraphRewriteRequest rw_req;
++  rw_req.target = target;
++
++  struct BoundValue {
++    HloInstruction* inst = nullptr;
++    std::optional<int64_t> tuple_index;
++  };
++  std::vector<HloInstruction*> node_to_inst;
++  std::vector<BoundValue> val_to_hlo;
++  absl::flat_hash_map<const HloInstruction*, uint32_t> inst_to_val;
++  absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>, uint32_t>
++      tuple_elem_to_val;
++  absl::flat_hash_map<uint32_t, std::vector<HloInstruction*>> gte_users_for_val;
++
++  auto alloc_value = [&](const Shape& sh, HloInstruction* inst,
++                         std::optional<int64_t> tuple_idx)
++      -> std::optional<uint32_t> {
++    if (!sh.IsArray() || !sh.is_static()) {
++      return std::nullopt;
++    }
++    std::optional<uint8_t> dt = GraphDtypeFromPrimitiveType(sh.element_type());
++    if (!dt.has_value()) {
++      return std::nullopt;
++    }
++    rime::xla_wire::GraphShape gsh;
++    gsh.dtype = *dt;
++    gsh.dims.reserve(sh.dimensions().size());
++    for (int64_t d : sh.dimensions()) {
++      if (d < 0) return std::nullopt;
++      gsh.dims.push_back(static_cast<uint64_t>(d));
++    }
++    uint32_t vid = static_cast<uint32_t>(rw_req.values.size());
++    rw_req.values.push_back(std::move(gsh));
++    val_to_hlo.push_back({inst, tuple_idx});
++    return vid;
++  };
++
++  auto shape_allowed_for_rime = [](const Shape& sh) -> bool {
++    bool ok = true;
++    ShapeUtil::ForEachSubshape(
++        sh, [&](const Shape& sub, const ShapeIndex&) {
++          if (sub.IsArray() && !rime_bridge::TensorDescFromShape(sub).ok()) {
++            ok = false;
++          }
++        });
++    return ok;
++  };
++
++  std::vector<HloInstruction*> post_order =
++      computation->MakeInstructionPostOrder();
++  for (HloInstruction* inst : post_order) {
++    // Alias GTEs of multi-result `rime.*` composites straight to their composite
++    // result ValueIds so downstream row-hook fusion sees direct consumers.
++    if (inst->opcode() == HloOpcode::kGetTupleElement &&
++        !inst->HasSideEffect() && inst->control_predecessors().empty() &&
++        inst->control_successors().empty() &&
++        shape_allowed_for_rime(inst->shape())) {
++      auto key = std::make_pair(inst->operand(0), inst->tuple_index());
++      if (auto it = tuple_elem_to_val.find(key);
++          it != tuple_elem_to_val.end()) {
++        inst_to_val.emplace(inst, it->second);
++        gte_users_for_val[it->second].push_back(inst);
++        continue;
++      }
++    }
++
++    // Collect result ValueIds (multi-result for tuple `rime.*` composites,
++    // single-result for supported static arrays).
++    std::vector<uint32_t> result_vids;
++    bool is_rime_comp = IsRimeCompositeCall(inst);
++    if (is_rime_comp && inst->shape().IsTuple()) {
++      bool all_ok = true;
++      for (int64_t i = 0; i < inst->shape().tuple_shapes().size(); ++i) {
++        if (!inst->shape().tuple_shapes(i).IsArray() ||
++            !inst->shape().tuple_shapes(i).is_static() ||
++            !GraphDtypeFromPrimitiveType(
++                 inst->shape().tuple_shapes(i).element_type())
++                 .has_value()) {
++          all_ok = false;
++          break;
++        }
++      }
++      if (!all_ok) {
++        continue;
++      }
++      for (int64_t i = 0; i < inst->shape().tuple_shapes().size(); ++i) {
++        std::optional<uint32_t> vid =
++            alloc_value(inst->shape().tuple_shapes(i), inst, i);
++        if (!vid.has_value()) {
++          all_ok = false;
++          break;
++        }
++        tuple_elem_to_val.emplace(std::make_pair(inst, i), *vid);
++        result_vids.push_back(*vid);
++      }
++      if (!all_ok) {
++        continue;
++      }
++    } else if (inst->shape().IsArray()) {
++      std::optional<uint32_t> vid = alloc_value(inst->shape(), inst, std::nullopt);
++      if (!vid.has_value()) {
++        continue;
++      }
++      inst_to_val.emplace(inst, *vid);
++      result_vids.push_back(*vid);
++    } else {
++      continue;
++    }
++
++    rime::xla_wire::GraphNode node;
++    node.id = static_cast<uint32_t>(rw_req.nodes.size());
++    node.results = std::move(result_vids);
++    node.tag = rime::xla_wire::GraphOpTag::kOpaque;
++    node.text = std::string(HloOpcodeString(inst->opcode()));
++
++    std::optional<rime::xla_wire::GraphReduceKind> std_reduce_kind;
++    if (inst->opcode() == HloOpcode::kReduce) {
++      if (auto rk = ClassifyReduceComputation(inst);
++          rk.has_value() && *rk != rime::xla_wire::GraphReduceKind::kOther) {
++        std_reduce_kind = rk;
++      }
++    }
++    bool all_operands_mapped = true;
++    const int64_t mapped_op_limit =
++        std_reduce_kind.has_value() ? 1 : inst->operand_count();
++    node.operands.reserve(static_cast<size_t>(mapped_op_limit));
++    for (int64_t i = 0; i < mapped_op_limit; ++i) {
++      auto it = inst_to_val.find(inst->operand(i));
++      if (it == inst_to_val.end()) {
++        all_operands_mapped = false;
++      } else {
++        node.operands.push_back(it->second);
++      }
++    }
++
++    const bool pure_unconstrained =
++        all_operands_mapped && !inst->HasSideEffect() &&
++        inst->control_predecessors().empty() &&
++        inst->control_successors().empty() &&
++        !HasLocalityDomainStreamAnnotation(inst) &&
++        shape_allowed_for_rime(inst->shape());
++
++    if (pure_unconstrained) {
++      if (is_rime_comp) {
++        auto meta_or = ParseRimeCompositeMetadata(inst);
++        if (meta_or.ok() && meta_or->has_value() &&
++            !((*meta_or)->name == "rime.gemm" && (*meta_or)->version == 1 &&
++              HasAdmissibleCompositeEpilogue(inst, (*meta_or)->attrs))) {
++          node.tag = rime::xla_wire::GraphOpTag::kComposite;
++          node.text = std::move((*meta_or)->name);
++          node.param_or_dim = (*meta_or)->version;
++          node.attrs = std::move((*meta_or)->attrs);
++        }
++      } else {
++        switch (inst->opcode()) {
++          case HloOpcode::kParameter:
++            node.tag = rime::xla_wire::GraphOpTag::kParameter;
++            node.param_or_dim =
++                static_cast<uint32_t>(inst->parameter_number());
++            break;
++          case HloOpcode::kIota:
++            node.tag = rime::xla_wire::GraphOpTag::kIota;
++            node.param_or_dim = static_cast<uint32_t>(
++                Cast<HloIotaInstruction>(inst)->iota_dimension());
++            break;
++          case HloOpcode::kConstant: {
++            uint8_t sub = 0;
++            uint64_t bits = 0;
++            if (TryExtractSplatConstant(inst, sub, bits)) {
++              node.tag = rime::xla_wire::GraphOpTag::kConstant;
++              node.sub_op = sub;
++              node.scalar_bits = bits;
++            }
++            break;
++          }
++          case HloOpcode::kNegate:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kNeg);
++            break;
++          case HloOpcode::kAbs:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kAbs);
++            break;
++          case HloOpcode::kExp:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kExp);
++            break;
++          case HloOpcode::kLog:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kLog);
++            break;
++          case HloOpcode::kSqrt:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kSqrt);
++            break;
++          case HloOpcode::kRsqrt:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kRsqrt);
++            break;
++          case HloOpcode::kTanh:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kTanh);
++            break;
++          case HloOpcode::kLogistic:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kSigmoid);
++            break;
++          case HloOpcode::kFloor:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kFloor);
++            break;
++          case HloOpcode::kCeil:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kCeil);
++            break;
++          case HloOpcode::kRoundNearestEven:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kRoundEven);
++            break;
++          case HloOpcode::kNot:
++            node.tag = rime::xla_wire::GraphOpTag::kUnary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphUnaryOp::kNot);
++            break;
++          case HloOpcode::kAdd:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kAdd);
++            break;
++          case HloOpcode::kSubtract:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kSub);
++            break;
++          case HloOpcode::kMultiply:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kMul);
++            break;
++          case HloOpcode::kDivide:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kDiv);
++            break;
++          case HloOpcode::kMaximum:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kMax);
++            break;
++          case HloOpcode::kMinimum:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kMin);
++            break;
++          case HloOpcode::kAnd:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kAnd);
++            break;
++          case HloOpcode::kOr:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kOr);
++            break;
++          case HloOpcode::kXor:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kXor);
++            break;
++          case HloOpcode::kShiftLeft:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kShl);
++            break;
++          case HloOpcode::kShiftRightLogical:
++            node.tag = rime::xla_wire::GraphOpTag::kBinary;
++            node.sub_op =
++                static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kShr);
++            break;
++          case HloOpcode::kCompare: {
++            auto* cmp = Cast<HloCompareInstruction>(inst);
++            // `hooks/emit.rs` lowers float comparisons to IEEE `setp.<op>.f32`,
++            // which does not distinguish -0.0 from +0.0 or NaN payloads. Leave
++            // non-partial float comparisons (TOTALORDER) opaque.
++            if (inst->operand_count() == 2 &&
++                ShapeUtil::ElementIsFloating(inst->operand(0)->shape()) &&
++                cmp->order() != Comparison::Order::kPartial) {
++              break;
++            }
++            node.tag = rime::xla_wire::GraphOpTag::kCompare;
++            switch (cmp->direction()) {
++              case ComparisonDirection::kLt:
++                node.sub_op =
++                    static_cast<uint8_t>(rime::xla_wire::GraphCompareOp::kLt);
++                break;
++              case ComparisonDirection::kLe:
++                node.sub_op =
++                    static_cast<uint8_t>(rime::xla_wire::GraphCompareOp::kLe);
++                break;
++              case ComparisonDirection::kGt:
++                node.sub_op =
++                    static_cast<uint8_t>(rime::xla_wire::GraphCompareOp::kGt);
++                break;
++              case ComparisonDirection::kGe:
++                node.sub_op =
++                    static_cast<uint8_t>(rime::xla_wire::GraphCompareOp::kGe);
++                break;
++              case ComparisonDirection::kEq:
++                node.sub_op =
++                    static_cast<uint8_t>(rime::xla_wire::GraphCompareOp::kEq);
++                break;
++              case ComparisonDirection::kNe:
++                node.sub_op =
++                    static_cast<uint8_t>(rime::xla_wire::GraphCompareOp::kNe);
++                break;
++            }
++            break;
++          }
++          case HloOpcode::kSelect:
++            node.tag = rime::xla_wire::GraphOpTag::kSelect;
++            break;
++          case HloOpcode::kClamp:
++            node.tag = rime::xla_wire::GraphOpTag::kClamp;
++            break;
++          case HloOpcode::kConvert:
++            node.tag = rime::xla_wire::GraphOpTag::kConvert;
++            break;
++          case HloOpcode::kReducePrecision: {
++            const PrimitiveType et = inst->shape().element_type();
++            const int eb = inst->exponent_bits();
++            const int mb = inst->mantissa_bits();
++            const bool is_identity =
++                (et == BF16 && eb == 8 && mb == 7) ||
++                (et == F16 && eb == 5 && mb == 10) ||
++                (et == F32 && eb == 8 && mb == 23) ||
++                (et == F64 && eb == 11 && mb == 52);
++            if (is_identity) {
++              node.tag = rime::xla_wire::GraphOpTag::kConvert;
++            }
++            break;
++          }
++          case HloOpcode::kBitcast:
++            node.tag = rime::xla_wire::GraphOpTag::kBitcast;
++            break;
++          case HloOpcode::kBroadcast:
++            node.tag = rime::xla_wire::GraphOpTag::kBroadcast;
++            for (int64_t d : inst->dimensions()) {
++              node.axes.push_back(static_cast<uint32_t>(d));
++            }
++            break;
++          case HloOpcode::kReshape:
++            node.tag = rime::xla_wire::GraphOpTag::kReshape;
++            break;
++          case HloOpcode::kTranspose:
++            node.tag = rime::xla_wire::GraphOpTag::kTranspose;
++            for (int64_t d : inst->dimensions()) {
++              node.axes.push_back(static_cast<uint32_t>(d));
++            }
++            break;
++          case HloOpcode::kSlice:
++            node.tag = rime::xla_wire::GraphOpTag::kSlice;
++            for (int64_t v : inst->slice_starts()) {
++              node.slice_starts.push_back(static_cast<uint64_t>(v));
++            }
++            for (int64_t v : inst->slice_limits()) {
++              node.slice_limits.push_back(static_cast<uint64_t>(v));
++            }
++            for (int64_t v : inst->slice_strides()) {
++              node.slice_strides.push_back(static_cast<uint64_t>(v));
++            }
++            break;
++          case HloOpcode::kConcatenate:
++            node.tag = rime::xla_wire::GraphOpTag::kConcatenate;
++            node.param_or_dim =
++                static_cast<uint32_t>(inst->concatenate_dimension());
++            break;
++          case HloOpcode::kDot: {
++            bool precision_compatible = false;
++            if (inst->operand_count() == 2) {
++              const PrimitiveType lhs_t = inst->operand(0)->shape().element_type();
++              const PrimitiveType rhs_t = inst->operand(1)->shape().element_type();
++              const PrecisionConfig& pc = inst->precision_config();
++              switch (pc.algorithm()) {
++                case PrecisionConfig::ALG_UNSET: {
++                  if (lhs_t == BF16 || lhs_t == F16 || lhs_t == F8E4M3FN ||
++                      lhs_t == F8E5M2) {
++                    precision_compatible = (rhs_t == BF16 || rhs_t == F16 ||
++                                            rhs_t == F8E4M3FN || rhs_t == F8E5M2);
++                  } else if (lhs_t == F32 && rhs_t == F32) {
++                    precision_compatible = true;
++                    for (int p : pc.operand_precision()) {
++                      if (p == PrecisionConfig::HIGH ||
++                          p == PrecisionConfig::HIGHEST) {
++                        precision_compatible = false;
++                      }
++                    }
++                  }
++                  break;
++                }
++                case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
++                  precision_compatible = (lhs_t == BF16 && rhs_t == BF16);
++                  break;
++                case PrecisionConfig::ALG_DOT_F16_F16_F32:
++                  precision_compatible = (lhs_t == F16 && rhs_t == F16);
++                  break;
++                case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
++                  precision_compatible = (lhs_t == F32 && rhs_t == F32);
++                  break;
++                default:
++                  // Keep explicit low-precision (F16_F16_F16, BF16_BF16_BF16)
++                  // and multi-pass / exact FP32/FP64 algorithms opaque.
++                  precision_compatible = false;
++                  break;
++              }
++            }
++            if (precision_compatible) {
++              const DotDimensionNumbers& dn = inst->dot_dimension_numbers();
++              node.tag = rime::xla_wire::GraphOpTag::kDot;
++              for (int64_t d : dn.lhs_batch_dimensions()) {
++                node.axes.push_back(static_cast<uint32_t>(d));
++              }
++              for (int64_t d : dn.rhs_batch_dimensions()) {
++                node.rhs_batch.push_back(static_cast<uint32_t>(d));
++              }
++              for (int64_t d : dn.lhs_contracting_dimensions()) {
++                node.lhs_contract.push_back(static_cast<uint32_t>(d));
++              }
++              for (int64_t d : dn.rhs_contracting_dimensions()) {
++                node.rhs_contract.push_back(static_cast<uint32_t>(d));
++              }
++            }
++            break;
++          }
++          case HloOpcode::kReduce: {
++            if (std_reduce_kind.has_value()) {
++              node.tag = rime::xla_wire::GraphOpTag::kReduce;
++              node.sub_op = static_cast<uint8_t>(*std_reduce_kind);
++              for (int64_t d : inst->dimensions()) {
++                node.axes.push_back(static_cast<uint32_t>(d));
++              }
++            }
++            break;
++          }
++          default:
++            break;
++        }
++      }
++    }
++
++    node_to_inst.push_back(inst);
++    rw_req.nodes.push_back(std::move(node));
++  }
++
++  if (rw_req.nodes.empty()) {
++    return false;
++  }
++
++  // Record computation root values as graph outputs so live outputs are never
++  // treated as private intermediates by `rime-fusion`.
++  HloInstruction* root = computation->root_instruction();
++  auto record_output = [&](const HloInstruction* inst) {
++    if (auto it = inst_to_val.find(inst); it != inst_to_val.end()) {
++      rw_req.outputs.push_back(it->second);
++    }
++  };
++  if (root->opcode() == HloOpcode::kTuple) {
++    for (const HloInstruction* op : root->operands()) {
++      record_output(op);
++    }
++  } else if (IsRimeCompositeCall(root) && root->shape().IsTuple()) {
++    for (int64_t i = 0; i < root->shape().tuple_shapes().size(); ++i) {
++      if (auto it = tuple_elem_to_val.find(std::make_pair(root, i));
++          it != tuple_elem_to_val.end()) {
++        rw_req.outputs.push_back(it->second);
++      }
++    }
++  } else {
++    record_output(root);
++  }
++  // Any mapped value consumed by an unmapped HLO instruction (e.g., kTuple,
++  // kWhile, kCall, or unsupported dtype op) also escapes the serialized graph.
++  absl::flat_hash_set<const HloInstruction*> serialized_set(
++      node_to_inst.begin(), node_to_inst.end());
++  for (const auto& [inst, vid] : inst_to_val) {
++    for (const HloInstruction* user : inst->users()) {
++      if (!serialized_set.contains(user) &&
++          !inst_to_val.contains(user)) {
++        rw_req.outputs.push_back(vid);
++        break;
++      }
++    }
++  }
++  for (const auto& [key, vid] : tuple_elem_to_val) {
++    for (const HloInstruction* user : key.first->users()) {
++      if (user->opcode() != HloOpcode::kGetTupleElement) {
++        rw_req.outputs.push_back(vid);
++        break;
++      }
++    }
++  }
++
++  rime::xla_wire::GraphRewriteResponse rw_resp;
++  std::string err;
++  RimeXlaStatus rw_status =
++      rime::xla_wire::RewriteComputation(api, rw_req, rw_resp, err);
++  if (rw_status == RIME_XLA_STATUS_DECLINED) {
++    VLOG(2) << "Rime graph fusion declined computation " << computation->name()
++            << ": " << err;
++    return false;
++  }
++  if (rw_status != RIME_XLA_STATUS_OK) {
++    return rime_bridge::RimeStatusToAbslStatus(
++        rw_status, "rime_xla_rewrite_computation", err);
++  }
++  if (rw_resp.replacements.empty()) {
++    return false;
++  }
++
++  bool changed = false;
++  absl::flat_hash_set<const HloInstruction*> removed;
++  for (const rime::xla_wire::GraphReplacement& rep : rw_resp.replacements) {
++    if (rep.anchor >= node_to_inst.size() || rep.operands.empty() ||
++        rep.results.empty()) {
++      continue;
++    }
++    HloInstruction* anchor = node_to_inst[rep.anchor];
++    if (removed.contains(anchor)) {
++      continue;
++    }
++
++    // Verify every replaced node is still live, unconstrained, and shares
++    // identical sharding & non-composite placement attributes with `anchor`.
++    absl::flat_hash_set<const HloInstruction*> rep_inst_set;
++    bool safe_region = true;
++    for (uint32_t nid : rep.replaced_nodes) {
++      if (nid >= node_to_inst.size()) {
++        safe_region = false;
++        break;
++      }
++      HloInstruction* inst = node_to_inst[nid];
++      if (removed.contains(inst) || inst->HasSideEffect() ||
++          !inst->control_predecessors().empty() ||
++          !inst->control_successors().empty() ||
++          HasLocalityDomainStreamAnnotation(inst) ||
++          !SamePlacementAndAttrs(anchor, inst)) {
++        safe_region = false;
++        break;
++      }
++      if (inst->shape().IsTuple()) {
++        if (inst->IsRoot()) {
++          safe_region = false;
++          break;
++        }
++        for (const HloInstruction* u : inst->users()) {
++          if (u->opcode() != HloOpcode::kGetTupleElement) {
++            safe_region = false;
++            break;
++          }
++        }
++        if (!safe_region) {
++          break;
++        }
++      }
++      rep_inst_set.insert(inst);
++    }
++    if (!safe_region || rep_inst_set.empty()) {
++      continue;
++    }
++
++    // Validate operands and build `RegionPlanRequest` BEFORE mutating the graph.
++    struct PlannedOperand {
++      BoundValue src;
++      Shape composite_shape;
++      bool needs_reshape = false;
++    };
++    std::vector<PlannedOperand> planned_ops;
++    planned_ops.reserve(rep.operands.size());
++    rime::xla_wire::RegionPlanRequest plan_req;
++    plan_req.composite_name = rep.composite_name;
++    plan_req.composite_version = 1;
++    plan_req.target = target;
++    plan_req.attrs = rep.attrs;
++    plan_req.has_inplace_accumulator = false;
++
++    bool ops_ok = true;
++    for (const rime::xla_wire::GraphSlotShape& slot : rep.operands) {
++      if (!slot.value.has_value() || *slot.value >= val_to_hlo.size()) {
++        ops_ok = false;
++        break;
++      }
++      BoundValue bv = val_to_hlo[*slot.value];
++      if (removed.contains(bv.inst) || rep_inst_set.contains(bv.inst)) {
++        ops_ok = false;
++        break;
++      }
++      const Shape& src_shape = bv.tuple_index.has_value()
++                                   ? bv.inst->shape().tuple_shapes(*bv.tuple_index)
++                                   : bv.inst->shape();
++      std::optional<PrimitiveType> pt = PrimitiveTypeFromGraphDtype(slot.dtype);
++      if (!pt.has_value() || src_shape.element_type() != *pt) {
++        ops_ok = false;
++        break;
++      }
++      std::vector<int64_t> cdims;
++      cdims.reserve(slot.composite_dims.size());
++      for (uint64_t d : slot.composite_dims) {
++        cdims.push_back(static_cast<int64_t>(d));
++      }
++      Shape cshape = ShapeUtil::MakeShapeWithDescendingLayout(*pt, cdims);
++      if (src_shape.has_layout()) {
++        cshape.mutable_layout()->set_memory_space(
++            src_shape.layout().memory_space());
++      }
++      if (ShapeUtil::ElementsIn(src_shape) != ShapeUtil::ElementsIn(cshape)) {
++        ops_ok = false;
++        break;
++      }
++      if (!rime_bridge::TensorDescFromShape(src_shape).ok()) {
++        ops_ok = false;
++        break;
++      }
++      bool needs_reshape = !ShapeMatchesCompositeDims(src_shape, slot.composite_dims);
++      if (needs_reshape && !CanReshapePreservingSharding(bv.inst)) {
++        ops_ok = false;
++        break;
++      }
++      absl::StatusOr<rime::xla_wire::TensorDesc> td =
++          rime_bridge::TensorDescFromShape(needs_reshape ? cshape : src_shape);
++      if (!td.ok()) {
++        ops_ok = false;
++        break;
++      }
++      plan_req.operands.push_back(std::move(*td));
++      planned_ops.push_back({bv, std::move(cshape), needs_reshape});
++    }
++    if (!ops_ok) {
++      continue;
++    }
++
++    std::vector<Shape> result_shapes;
++    result_shapes.reserve(rep.results.size());
++    bool rets_ok = true;
++    for (const rime::xla_wire::GraphSlotShape& slot : rep.results) {
++      std::optional<PrimitiveType> pt = PrimitiveTypeFromGraphDtype(slot.dtype);
++      if (!pt.has_value()) {
++        rets_ok = false;
++        break;
++      }
++      std::vector<int64_t> cdims;
++      cdims.reserve(slot.composite_dims.size());
++      for (uint64_t d : slot.composite_dims) {
++        cdims.push_back(static_cast<int64_t>(d));
++      }
++      Shape rshape = ShapeUtil::MakeShapeWithDescendingLayout(*pt, cdims);
++      if (slot.value.has_value()) {
++        if (*slot.value >= val_to_hlo.size()) {
++          rets_ok = false;
++          break;
++        }
++        BoundValue orig = val_to_hlo[*slot.value];
++        const Shape& orig_shape =
++            orig.tuple_index.has_value()
++                ? orig.inst->shape().tuple_shapes(*orig.tuple_index)
++                : orig.inst->shape();
++        if (orig_shape.element_type() != *pt ||
++            ShapeUtil::ElementsIn(orig_shape) != ShapeUtil::ElementsIn(rshape) ||
++            !rime_bridge::TensorDescFromShape(orig_shape).ok()) {
++          rets_ok = false;
++          break;
++        }
++        if (orig_shape.has_layout()) {
++          rshape.mutable_layout()->set_memory_space(
++              orig_shape.layout().memory_space());
++        }
++        if (!ShapeMatchesCompositeDims(orig_shape, slot.composite_dims) &&
++            !CanReshapePreservingSharding(orig.inst)) {
++          rets_ok = false;
++          break;
++        }
++      }
++      absl::StatusOr<rime::xla_wire::TensorDesc> td =
++          rime_bridge::TensorDescFromShape(rshape);
++      if (!td.ok()) {
++        rets_ok = false;
++        break;
++      }
++      plan_req.results.push_back(std::move(*td));
++      result_shapes.push_back(std::move(rshape));
++    }
++    if (!rets_ok) {
++      continue;
++    }
++
++    // Verify full live-HLO acyclicity across ALL data operands and control
++    // predecessors before planning or mutating (catches paths through unmapped
++    // dtypes such as S16, tuple-valued ops, or control dependencies).
++    absl::flat_hash_set<const HloInstruction*> forbidden(rep_inst_set.begin(),
++                                                         rep_inst_set.end());
++    for (const rime::xla_wire::GraphSlotShape& slot : rep.results) {
++      if (!slot.value.has_value()) {
++        continue;
++      }
++      const BoundValue& orig = val_to_hlo[*slot.value];
++      forbidden.insert(orig.inst);
++      if (orig.tuple_index.has_value()) {
++        if (auto it = gte_users_for_val.find(*slot.value);
++            it != gte_users_for_val.end()) {
++          for (HloInstruction* gte : it->second) {
++            if (!removed.contains(gte)) {
++              forbidden.insert(gte);
++            }
++          }
++        }
++      }
++    }
++    bool creates_cycle = false;
++    absl::flat_hash_set<const HloInstruction*> visited_ancestors;
++    std::vector<const HloInstruction*> worklist;
++    for (const PlannedOperand& po : planned_ops) {
++      if (visited_ancestors.insert(po.src.inst).second) {
++        worklist.push_back(po.src.inst);
++      }
++    }
++    while (!worklist.empty()) {
++      const HloInstruction* cur = worklist.back();
++      worklist.pop_back();
++      if (forbidden.contains(cur)) {
++        creates_cycle = true;
++        break;
++      }
++      for (const HloInstruction* pred : cur->operands()) {
++        if (visited_ancestors.insert(pred).second) {
++          worklist.push_back(pred);
++        }
++      }
++      for (const HloInstruction* ctrl : cur->control_predecessors()) {
++        if (visited_ancestors.insert(ctrl).second) {
++          worklist.push_back(ctrl);
++        }
++      }
++    }
++    if (creates_cycle) {
++      VLOG(2) << "Skipping Rime graph replacement on " << anchor->name()
++              << ": live HLO operand dependency would create a cycle";
++      continue;
++    }
++
++    rime::xla_wire::RegionPlanResponse plan_resp;
++    std::string plan_err;
++    RimeXlaStatus plan_status =
++        rime::xla_wire::PlanRegion(api, plan_req, plan_resp, plan_err);
++    if (plan_status == RIME_XLA_STATUS_DECLINED) {
++      VLOG(2) << "Rime plan_region declined fused " << rep.composite_name
++              << ": " << plan_err;
++      continue;
++    }
++    if (plan_status != RIME_XLA_STATUS_OK) {
++      return rime_bridge::RimeStatusToAbslStatus(
++          plan_status, "rime_xla_plan_region", plan_err);
++    }
++
++    // Materialize operand HLO instructions (inserting reshapes only after plan
++    // acceptance so declines leave the computation untouched).
++    std::vector<HloInstruction*> op_insts;
++    op_insts.reserve(planned_ops.size());
++    for (const PlannedOperand& po : planned_ops) {
++      HloInstruction* src_inst = po.src.inst;
++      if (po.src.tuple_index.has_value()) {
++        src_inst = computation->AddInstruction(
++            HloInstruction::CreateGetTupleElement(
++                po.src.inst->shape().tuple_shapes(*po.src.tuple_index),
++                po.src.inst, *po.src.tuple_index));
++        src_inst->set_metadata(anchor->metadata());
++      }
++      if (po.needs_reshape) {
++        HloInstruction* reshaped = computation->AddInstruction(
++            HloInstruction::CreateReshape(po.composite_shape, src_inst));
++        reshaped->set_metadata(anchor->metadata());
++        if (src_inst->has_sharding()) {
++          reshaped->set_sharding(src_inst->sharding());
++        }
++        src_inst = reshaped;
++      }
++      op_insts.push_back(src_inst);
++    }
++
++    Shape out_shape = result_shapes.size() == 1
++                          ? result_shapes[0]
++                          : ShapeUtil::MakeTupleShape(result_shapes);
++    std::optional<HloSharding> out_sharding;
++    if (anchor->has_sharding()) {
++      if (result_shapes.size() == 1) {
++        out_sharding = anchor->sharding();
++      } else {
++        std::vector<HloSharding> elem_shardings;
++        elem_shardings.reserve(result_shapes.size());
++        for (const rime::xla_wire::GraphSlotShape& slot : rep.results) {
++          if (slot.value.has_value()) {
++            const BoundValue& orig = val_to_hlo[*slot.value];
++            if (orig.inst->has_sharding()) {
++              if (orig.tuple_index.has_value() &&
++                  orig.inst->sharding().IsTuple()) {
++                elem_shardings.push_back(
++                    orig.inst->sharding().tuple_elements()[static_cast<size_t>(
++                        *orig.tuple_index)]);
++              } else if (!orig.inst->sharding().IsTuple()) {
++                elem_shardings.push_back(orig.inst->sharding());
++              } else {
++                elem_shardings.push_back(HloSharding::Replicate());
++              }
++              continue;
++            }
++          }
++          elem_shardings.push_back(HloSharding::Replicate());
++        }
++        out_sharding = HloSharding::Tuple(out_shape, elem_shardings);
++      }
++    }
++
++    ABSL_ASSIGN_OR_RETURN(
++        EmittedCustomCall emitted,
++        EmitPlannedRimeCustomCall(
++            computation, anchor, op_insts, out_shape, plan_resp,
++            out_sharding.has_value() ? &*out_sharding : nullptr));
++
++    // Rewire every bound result slot back to original HLO users and update
++    // `val_to_hlo` so chained replacements in the same batch see `res_i`.
++    auto replace_all_uses_and_root =
++        [&](HloInstruction* old_inst, HloInstruction* new_inst) -> absl::Status {
++      ABSL_RETURN_IF_ERROR(old_inst->ReplaceAllUsesWith(new_inst));
++      if (old_inst == computation->root_instruction()) {
++        computation->set_root_instruction(new_inst);
++      }
++      return absl::OkStatus();
++    };
++    std::vector<HloInstruction*> replaced_gtes;
++    for (size_t i = 0; i < rep.results.size(); ++i) {
++      const rime::xla_wire::GraphSlotShape& slot = rep.results[i];
++      if (!slot.value.has_value()) {
++        continue;
++      }
++      HloInstruction* res_i = emitted.result_value;
++      if (result_shapes.size() > 1) {
++        res_i = computation->AddInstruction(
++            HloInstruction::CreateGetTupleElement(
++                emitted.result_shape.tuple_shapes(static_cast<int64_t>(i)),
++                emitted.result_value, static_cast<int64_t>(i)));
++        res_i->set_metadata(anchor->metadata());
++        if (out_sharding.has_value() && out_sharding->IsTuple()) {
++          res_i->set_sharding(out_sharding->tuple_elements()[i]);
++        }
++      }
++      const BoundValue orig = val_to_hlo[*slot.value];
++      const Shape& orig_shape =
++          orig.tuple_index.has_value()
++              ? orig.inst->shape().tuple_shapes(*orig.tuple_index)
++              : orig.inst->shape();
++      if (!ShapeMatchesCompositeDims(orig_shape, slot.composite_dims)) {
++        HloInstruction* reshaped = computation->AddInstruction(
++            HloInstruction::CreateReshape(orig_shape, res_i));
++        reshaped->set_metadata(anchor->metadata());
++        if (orig.inst->has_sharding() && !orig.inst->sharding().IsTuple()) {
++          reshaped->set_sharding(orig.inst->sharding());
++        }
++        res_i = reshaped;
++      }
++      if (orig.tuple_index.has_value()) {
++        if (auto it = gte_users_for_val.find(*slot.value);
++            it != gte_users_for_val.end()) {
++          for (HloInstruction* gte : it->second) {
++            if (!removed.contains(gte)) {
++              ABSL_RETURN_IF_ERROR(replace_all_uses_and_root(gte, res_i));
++              replaced_gtes.push_back(gte);
++            }
++          }
++          gte_users_for_val.erase(it);
++        }
++      } else {
++        ABSL_RETURN_IF_ERROR(replace_all_uses_and_root(orig.inst, res_i));
++      }
++      val_to_hlo[*slot.value] = BoundValue{res_i, std::nullopt};
++    }
++
++    // Remove dead replaced instructions and dead GTEs in reverse topological
++    // order (never removing shared producers that still have external users).
++    for (HloInstruction* gte : replaced_gtes) {
++      if (!removed.contains(gte) && gte->IsDead() && !gte->IsRoot()) {
++        removed.insert(gte);
++        ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(gte));
++      }
++    }
++    for (auto it = rep.replaced_nodes.rbegin();
++         it != rep.replaced_nodes.rend(); ++it) {
++      HloInstruction* inst = node_to_inst[*it];
++      if (removed.contains(inst)) {
++        continue;
++      }
++      if (inst->shape().IsTuple()) {
++        std::vector<HloInstruction*> tuple_users(inst->users().begin(),
++                                                 inst->users().end());
++        for (HloInstruction* u : tuple_users) {
++          if (!removed.contains(u) &&
++              u->opcode() == HloOpcode::kGetTupleElement && u->IsDead() &&
++              !u->IsRoot()) {
++            removed.insert(u);
++            ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(u));
++          }
++        }
++      }
++      if (inst->IsDead() && !inst->IsRoot()) {
++        removed.insert(inst);
++        ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(inst));
++      }
++    }
++    changed = true;
++  }
++
++  return changed;
++}
++
 +}  // namespace
 +
 +absl::StatusOr<bool> RimeCompositeRewriter::RewriteComputation(
-+    HloComputation* computation) {
++    HloComputation* computation, bool allow_graph_fusion) {
 +  if (!device_description_.gpu_compute_capability().IsCuda()) {
 +    return false;
 +  }
@@ -1516,7 +2854,9 @@ index 0000000..fc2ebb0
 +      break;
 +    }
 +  }
-+  if (!has_composite) {
++  const bool may_fuse =
++      allow_graph_fusion && ComputationHasFusionAnchor(computation);
++  if (!has_composite && !may_fuse) {
 +    return false;
 +  }
 +  const rime_bridge::RimeXlaApiLoadResult loaded =
@@ -1525,12 +2865,23 @@ index 0000000..fc2ebb0
 +  if (loaded.api == nullptr) {
 +    return false;
 +  }
++  if (!has_composite && loaded.api->rewrite_computation == nullptr) {
++    return false;
++  }
 +  ABSL_ASSIGN_OR_RETURN(rime::xla_wire::DeviceTarget target,
 +                        rime_bridge::DeviceTargetFromDescription(
 +                            device_description_, driver_ptx_major_,
 +                            driver_ptx_minor_));
-+  absl::flat_hash_set<const HloInstruction*> removed;
++
 +  bool changed = false;
++  if (may_fuse && loaded.api->rewrite_computation != nullptr) {
++    ABSL_ASSIGN_OR_RETURN(
++        bool fused,
++        TryRewriteComputationWithRimeFusion(computation, *loaded.api, target));
++    changed |= fused;
++  }
++
++  absl::flat_hash_set<const HloInstruction*> removed;
 +  for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
 +    if (removed.contains(instruction)) {
 +      continue;
@@ -1550,10 +2901,41 @@ index 0000000..fc2ebb0
 +absl::StatusOr<bool> RimeCompositeRewriter::RunImpl(
 +    HloModule* module,
 +    const absl::flat_hash_set<absl::string_view>& execution_threads) {
++  // Never run plain-HLO graph fusion inside a composite's portable fallback
++  // decomposition or inside scalar combiner bodies (reduce/scatter/map/sort).
++  absl::flat_hash_set<const HloComputation*> skip_fusion_comps;
++  for (const HloComputation* comp : module->computations()) {
++    for (const HloInstruction* inst : comp->instructions()) {
++      switch (inst->opcode()) {
++        case HloOpcode::kCall:
++          if (inst->is_composite() && inst->to_apply() != nullptr) {
++            skip_fusion_comps.insert(inst->to_apply());
++          }
++          break;
++        case HloOpcode::kReduce:
++        case HloOpcode::kReduceWindow:
++        case HloOpcode::kScatter:
++        case HloOpcode::kAllReduce:
++        case HloOpcode::kReduceScatter:
++        case HloOpcode::kSort:
++        case HloOpcode::kMap:
++        case HloOpcode::kSelectAndScatter:
++          for (const HloComputation* callee : inst->called_computations()) {
++            skip_fusion_comps.insert(callee);
++          }
++          break;
++        default:
++          break;
++      }
++    }
++  }
++
 +  bool changed = false;
 +  for (HloComputation* computation :
 +       module->MakeNonfusionComputations(execution_threads)) {
-+    ABSL_ASSIGN_OR_RETURN(bool result, RewriteComputation(computation));
++    const bool allow_fusion = !skip_fusion_comps.contains(computation);
++    ABSL_ASSIGN_OR_RETURN(bool result,
++                          RewriteComputation(computation, allow_fusion));
 +    changed |= result;
 +  }
 +  return changed;
@@ -1565,7 +2947,7 @@ new file mode 100644
 index 0000000..c147636
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1606,7 +2988,8 @@ index 0000000..c147636
 +
 +  absl::string_view name() const override { return "rime-composite-rewriter"; }
 +
-+  absl::StatusOr<bool> RewriteComputation(HloComputation* computation);
++  absl::StatusOr<bool> RewriteComputation(HloComputation* computation,
++                                          bool allow_graph_fusion = true);
 +
 + protected:
 +  absl::StatusOr<bool> RunImpl(
@@ -1636,7 +3019,7 @@ index ef7bbdb..6ddc2f5 100644
  #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
  #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
  #include "xla/backends/gpu/target_lowering/target_constants.h"
-@@ -162,6 +164,54 @@ class MatmulBfloat16Support : public FloatSupport {
+@@ -162,6 +164,78 @@ class MatmulBfloat16Support : public FloatSupport {
  
  }  // namespace
  
@@ -1658,13 +3041,37 @@ index ef7bbdb..6ddc2f5 100644
 +  return false;
 +}
 +
++bool ModuleHasRimeFusionAnchor(const HloModule& module) {
++  for (const HloComputation* comp : module.MakeNonfusionComputations()) {
++    for (const HloInstruction* inst : comp->instructions()) {
++      switch (inst->opcode()) {
++        case HloOpcode::kDot:
++        case HloOpcode::kReduce:
++        case HloOpcode::kMultiply:
++          return true;
++        default:
++          break;
++      }
++    }
++  }
++  return false;
++}
++
 +}  // namespace
 +
 +absl::Status NVPTXCompiler::AddBackendSpecificPreInlinePasses(
 +    HloPassPipeline* pipeline, const HloModule& hlo_module,
 +    const GpuTargetConfig& gpu_target_config,
 +    se::StreamExecutor* absl_nullable stream_exec) {
-+  if (!ModuleHasRimeComposite(hlo_module)) {
++  bool run_rewriter = ModuleHasRimeComposite(hlo_module);
++  if (!run_rewriter && ModuleHasRimeFusionAnchor(hlo_module)) {
++    const rime_bridge::RimeXlaApiLoadResult loaded =
++        rime_bridge::LoadRimeXlaApi();
++    ABSL_RETURN_IF_ERROR(loaded.status);
++    run_rewriter =
++        loaded.api != nullptr && loaded.api->rewrite_computation != nullptr;
++  }
++  if (!run_rewriter) {
 +    return absl::OkStatus();
 +  }
 +  // Use this NVPTXCompiler's actual CompilationProvider (preserving live-device
