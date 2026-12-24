@@ -1,3 +1,4 @@
+import ForkFormal.CliqueCommit
 import ForkFormal.OptionsLock
 import ForkFormal.Ra2aBarrier
 import ForkFormal.SharedCounter
