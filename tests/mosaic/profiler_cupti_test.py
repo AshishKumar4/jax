@@ -56,6 +56,16 @@ def _cupti_v2_available():
       mosaic_gpu_lib._mosaic_gpu_ext._cupti_v2_available())
 
 
+class ProfilerErrorsTest(absltest.TestCase):
+
+  def test_an_error_of_the_extension_keeps_its_type_and_words(self):
+    if not HAS_MOSAIC_GPU:
+      self.skipTest("jaxlib built without Mosaic GPU")
+    ext = mosaic_gpu_lib._mosaic_gpu_ext
+    with self.assertRaisesRegex(ext.MosaicGpuError, "profiling is not active"):
+      ext._cupti_get_timings()
+
+
 @jtu.thread_unsafe_test_class()
 class ProfilerCuptiTest(parameterized.TestCase):
 
