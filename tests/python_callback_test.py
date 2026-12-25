@@ -1670,5 +1670,35 @@ class IOCallbackTest(jtu.JaxTestCase):
     capsule = client.create_hlo_output_callback(123, 2, lambda *_args: None)
     self.assertIsNotNone(capsule)
 
+  def test_host_send_recv_lowering_on_rime_pjrt_platforms(self):
+    from unittest import mock
+    from jax._src.interpreters import mlir
+
+    client = xla_client.make_cpu_client(asynchronous=False)
+    for platform in ("rime_cuda", "rime_host"):
+      with mock.patch.object(mlir.ModuleContext, "get_backend", return_value=client):
+        def f_io(x):
+          return io_callback(lambda a: a + 1.0, x, x, ordered=True)
+
+        lowered_io = jax.jit(f_io).trace(
+            jax.ShapeDtypeStruct((2,), jnp.float32)
+        ).lower(lowering_platforms=(platform,))
+        io_mlir = lowered_io.as_text()
+        self.assertIn("stablehlo.send", io_mlir)
+        self.assertIn("stablehlo.recv", io_mlir)
+        self.assertIn("is_host_transfer = true", io_mlir)
+
+        def f_dbg(x):
+          jax.debug.callback(lambda a: None, x)
+          return x + 1.0
+
+        lowered_dbg = jax.jit(f_dbg).trace(
+            jax.ShapeDtypeStruct((2,), jnp.float32)
+        ).lower(lowering_platforms=(platform,))
+        dbg_mlir = lowered_dbg.as_text()
+        self.assertIn("stablehlo.send", dbg_mlir)
+        self.assertIn("stablehlo.recv", dbg_mlir)
+        self.assertIn("is_host_transfer = true", dbg_mlir)
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

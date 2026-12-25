@@ -3307,3 +3307,13 @@ index 89a517f..5e07f16 100644
      return call;
    });
    return absl::OkStatus();
+@@ -6563,6 +6598,9 @@
+ }
+ 
+ absl::Status SpmdPartitioningVisitor::HandlePad(HloInstruction* hlo) {
++  if (hlo->sharding().IsReplicatedOrSingleDevice()) {
++    return DefaultAction(hlo);
++  }
+   auto result = PadHelper(*this, GetPartitionedHlo(hlo->operand(0)),
+                           GetPartitionedHlo(hlo->operand(1)).Replicate().hlo(),
+                           hlo->padding_config(), hlo->shape(), hlo->sharding());

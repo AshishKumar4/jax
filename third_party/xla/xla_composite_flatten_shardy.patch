@@ -315,7 +315,7 @@ diff --git a/xla/service/spmd/spmd_partitioner_test.cc b/xla/service/spmd/spmd_p
 index 1c3a8d10..7b4e91f2 100644
 --- a/xla/service/spmd/spmd_partitioner_test.cc
 +++ b/xla/service/spmd/spmd_partitioner_test.cc
-@@ -505,6 +505,109 @@ ENTRY main {
+@@ -505,6 +505,136 @@ ENTRY main {
                                      op::Shape("s32[4,1]")));
  }
  
@@ -420,6 +420,33 @@ index 1c3a8d10..7b4e91f2 100644
 +  HloInstruction* root = module->entry_computation()->root_instruction();
 +  EXPECT_THAT(root, AllOf(op::Call(), op::Shape("f32[3,8,16]")));
 +  EXPECT_FALSE(root->is_composite());
++}
++
++TEST_P(SpmdPartitioningTest,
++       PartitionManualCompositeCallWithPadPreservesIsComposite) {
++  absl::string_view hlo_string = R"(
++HloModule jit_manual_composite_pad
++
++decomp {
++  param = f32[4,8,16]{2,1,0} parameter(0), sharding={manual}
++  zero = f32[] constant(0), sharding={manual}
++  ROOT padded = f32[4,8,23]{2,1,0} pad(param, zero), padding=0_0x0_0x0_7,
++    sharding={manual}
++}
++
++ENTRY main {
++  input = f32[4,8,16]{2,1,0} parameter(0), sharding={manual}
++  ROOT call = f32[4,8,23]{2,1,0} call(input), to_apply=decomp,
++    is_composite=true, sharding={manual},
++    frontend_attributes={composite.attributes="{}",composite.name="rime.attention_decode_split_kv",composite.version="1"}
++})";
++  ASSERT_OK_AND_ASSIGN(auto module,
++                       PartitionComputation(hlo_string, /*num_devices=*/2));
++  HloInstruction* root = module->entry_computation()->root_instruction();
++  EXPECT_THAT(root, AllOf(op::Call(), op::Shape("f32[4,8,23]")));
++  EXPECT_TRUE(root->is_composite());
++  EXPECT_EQ(root->get_frontend_attribute("composite.name"),
++            "rime.attention_decode_split_kv");
 +}
 +
  TEST_P(SpmdPartitioningTest, PartitionCallMultipleCallsites) {

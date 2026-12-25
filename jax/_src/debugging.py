@@ -219,9 +219,10 @@ mlir.register_lowering(debug_callback_p, debug_callback_lowering,
                        platform="cpu")
 mlir.register_lowering(
     debug_callback_p, debug_callback_lowering, platform="gpu")
-# Debug callbacks use channel IDs on TPU, which require non-caching.
+# Debug callbacks use channel IDs on TPU and host send/recv PJRT plugins, which
+# require non-caching.
 mlir.register_lowering(
-    debug_callback_p, debug_callback_lowering, platform="tpu",
+    debug_callback_p, debug_callback_lowering,
     cacheable=False)
 
 

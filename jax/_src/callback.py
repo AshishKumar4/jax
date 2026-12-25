@@ -820,6 +820,9 @@ def _emit_tpu_python_callback(
   return outputs, token
 
 
+_HOST_SEND_RECV_PLATFORMS = frozenset({"tpu", "rime_cuda", "rime_host"})
+
+
 def emit_python_callback(
     ctx: mlir.LoweringRuleContext,
     callback,
@@ -855,7 +858,7 @@ def emit_python_callback(
   if len(ctx.module_context.platforms) > 1:
     raise NotImplementedError("multi-platform lowering for python_callback")
   platform = ctx.module_context.platforms[0]
-  if platform not in {"cpu", "cuda", "rocm", "tpu", "oneapi"}:
+  if platform not in {"cpu", "cuda", "rocm", "oneapi"} | _HOST_SEND_RECV_PLATFORMS:
     raise ValueError(
         f"`EmitPythonCallback` not supported on {platform} backend.")
   if partitioned:
@@ -891,10 +894,10 @@ def emit_python_callback(
             f"Incorrect output dtype for return value #{i}: "
             f"Expected: {out_aval.dtype}, Actual: {out_val.dtype}")
 
-    if platform == "tpu":
-      # On TPU we cannot receive empty arrays. So, we return from the wrapped
-      # callback only the non-empty results, and we will create empty constants
-      # in the receiving computation.
+    if platform in _HOST_SEND_RECV_PLATFORMS:
+      # On host send/recv platforms we cannot receive empty arrays. So, we
+      # return from the wrapped callback only the non-empty results, and we
+      # will create empty constants in the receiving computation.
       # TODO(b/238239458): fix TPU Recv to work with empty arrays.
       non_empty_out_vals = tuple(
           out_val
@@ -904,7 +907,7 @@ def emit_python_callback(
     else:
       return out_vals
 
-  if platform == "tpu":
+  if platform in _HOST_SEND_RECV_PLATFORMS:
     non_empty_result_avals, non_empty_result_shapes = util.unzip2([
         (aval, shape)
         for aval, shape in zip(result_avals, result_shapes)
