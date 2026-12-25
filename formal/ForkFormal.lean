@@ -2,6 +2,7 @@ import ForkFormal.CliqueCommit
 import ForkFormal.GraphPreparation
 import ForkFormal.OptionsLock
 import ForkFormal.Ra2aBarrier
+import ForkFormal.RunConcurrently
 import ForkFormal.SharedCounter
 
 /-!
