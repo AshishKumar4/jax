@@ -171,7 +171,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2770 @@
+@@ -0,0 +1,2733 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1860,42 +1860,6 @@ index 0000000..fc2ebb0
 +  return false;
 +}
 +
-+bool TargetSupportsRimeFusion(const rime::xla_wire::DeviceTarget& target) {
-+  // Exact mirror of `rime_ptx::isa_family_for` + `rime_xla::driver_ptx_supports_target`
-+  // so unsupported GPUs (e.g., sm_75, base sm_90) or drivers below a target's
-+  // minimum PTX ISA cleanly skip graph fusion without failing plain XLA HLO.
-+  const bool is_base = target.arch_suffix == rime::xla_wire::ArchSuffix::kBase;
-+  const bool is_accel =
-+      target.arch_suffix == rime::xla_wire::ArchSuffix::kAccelerated;
-+  uint16_t min_major = 0;
-+  uint16_t min_minor = 0;
-+  if (target.sm_major == 8 && target.sm_minor == 0 && is_base) {
-+    min_major = 7; min_minor = 0;
-+  } else if (target.sm_major == 8 && target.sm_minor == 6 && is_base) {
-+    min_major = 7; min_minor = 1;
-+  } else if (target.sm_major == 8 && target.sm_minor == 7 && is_base) {
-+    min_major = 7; min_minor = 4;
-+  } else if (target.sm_major == 8 && target.sm_minor == 9 && is_base) {
-+    min_major = 7; min_minor = 8;
-+  } else if (target.sm_major == 9 && target.sm_minor == 0 && is_accel) {
-+    min_major = 8; min_minor = 0;
-+  } else if (((target.sm_major == 10 && target.sm_minor == 0) ||
-+              (target.sm_major == 12 && target.sm_minor == 0)) && is_accel) {
-+    min_major = 8; min_minor = 6;
-+  } else if (((target.sm_major == 10 && target.sm_minor == 3) ||
-+              (target.sm_major == 12 && target.sm_minor == 1)) && is_accel) {
-+    min_major = 8; min_minor = 8;
-+  } else {
-+    return false;
-+  }
-+  if (target.driver_ptx_major == 0 && target.driver_ptx_minor == 0) {
-+    return true;
-+  }
-+  return target.driver_ptx_major > min_major ||
-+         (target.driver_ptx_major == min_major &&
-+          target.driver_ptx_minor >= min_minor);
-+}
-+
 +// Serializes `computation` into `rime::xla_wire::GraphRewriteRequest`, queries
 +// `rime_xla_rewrite_computation` (shared Rust `rime-fusion` gated by exact
 +// `plan_region` admission), and splices admitted replacements directly into
@@ -1904,7 +1868,6 @@ index 0000000..fc2ebb0
 +    HloComputation* computation, const rime::xla_wire::RimeXlaApi& api,
 +    const rime::xla_wire::DeviceTarget& target) {
 +  if (api.rewrite_computation == nullptr ||
-+      !TargetSupportsRimeFusion(target) ||
 +      !ComputationHasFusionAnchor(computation)) {
 +    return false;
 +  }
@@ -3175,17 +3138,18 @@ diff --git a/xla/hlo/utils/hlo_query.cc b/xla/hlo/utils/hlo_query.cc
 index e0f3f29..6baf29f 100644
 --- a/xla/hlo/utils/hlo_query.cc
 +++ b/xla/hlo/utils/hlo_query.cc
-@@ -16,7 +16,9 @@ limitations under the License.
+@@ -16,7 +16,10 @@ limitations under the License.
  #include "xla/hlo/utils/hlo_query.h"
  
  #include <algorithm>
 +#include <array>
  #include <cstdint>
 +#include <functional>
++#include <vector>
  
  #include "absl/algorithm/container.h"
  #include "absl/container/flat_hash_set.h"
-@@ -417,5 +419,47 @@ bool IsSparseConvolution(const HloInstruction& instruction) {
+@@ -417,5 +420,88 @@ bool IsSparseConvolution(const HloInstruction& instruction) {
            instruction.sparsity_config().has_rhs());
  }
  
@@ -3195,40 +3159,81 @@ index e0f3f29..6baf29f 100644
 +  }
 +  constexpr std::array<absl::string_view, 3> kSpmdBoundaryCalls = {
 +      "Sharding", "SPMDFullToShardShape", "SPMDShardToFullShape"};
-+  absl::flat_hash_set<const HloComputation*> visited;
-+  std::function<bool(const HloComputation*)> is_local_pure =
++  // Reject any collective, send/recv, or side-effecting instruction anywhere in
++  // `computation` or its callees (DCE never removes these).
++  absl::flat_hash_set<const HloComputation*> effect_visited;
++  std::function<bool(const HloComputation*)> has_nonlocal_or_side_effect =
 +      [&](const HloComputation* comp) -> bool {
-+    if (!visited.insert(comp).second) {
-+      return true;
++    if (!effect_visited.insert(comp).second) {
++      return false;
 +    }
 +    for (const HloInstruction* inst : comp->instructions()) {
 +      const HloOpcode op = inst->opcode();
-+      // SpmdPartitioningVisitor unconditionally creates a synthetic
-+      // kPartitionId in every partitioned computation before spmd-cleanup DCE;
-+      // ignore it only when dead and free of control dependencies.
-+      const bool is_unused_partition_id =
-+          op == HloOpcode::kPartitionId && inst->IsDead() &&
-+          !inst->HasControlDependencies();
 +      if (IsCollectiveCommunicationOp(op) ||
 +          IsAsyncCollectiveStartOp(inst, /*include_send_recv=*/true) ||
 +          IsAsyncCollectiveDoneOp(inst, /*include_send_recv=*/true) ||
 +          op == HloOpcode::kSend || op == HloOpcode::kSendDone ||
 +          op == HloOpcode::kRecv || op == HloOpcode::kRecvDone ||
-+          (op == HloOpcode::kPartitionId && !is_unused_partition_id) ||
-+          op == HloOpcode::kReplicaId ||
-+          inst->HasSideEffectNoRecurse() ||
++          inst->HasSideEffectNoRecurse()) {
++        return true;
++      }
++      for (const HloComputation* sub : inst->called_computations()) {
++        if (has_nonlocal_or_side_effect(sub)) {
++          return true;
++        }
++      }
++    }
++    return false;
++  };
++  if (has_nonlocal_or_side_effect(computation)) {
++    return false;
++  }
++  // Pure SPMD-sensitive ops (kPartitionId, kReplicaId, sharding-boundary custom
++  // calls) matter only when reachable from `root_instruction` via operands or
++  // control predecessors; SpmdPartitioningVisitor helpers (e.g.
++  // ReshardAsWindowedInput -> MakeTiledPartitionOrdinals on an unsharded Pad)
++  // leave dead chains reading kPartitionId until spmd-cleanup DCE runs.
++  absl::flat_hash_set<const HloComputation*> live_visited;
++  std::function<bool(const HloComputation*)> is_live_local_pure =
++      [&](const HloComputation* comp) -> bool {
++    if (!live_visited.insert(comp).second) {
++      return true;
++    }
++    const HloInstruction* root = comp->root_instruction();
++    if (root == nullptr) {
++      return false;
++    }
++    absl::flat_hash_set<const HloInstruction*> live;
++    std::vector<const HloInstruction*> worklist;
++    live.insert(root);
++    worklist.push_back(root);
++    while (!worklist.empty()) {
++      const HloInstruction* inst = worklist.back();
++      worklist.pop_back();
++      const HloOpcode op = inst->opcode();
++      if (op == HloOpcode::kPartitionId || op == HloOpcode::kReplicaId ||
 +          inst->IsCustomCall(kSpmdBoundaryCalls)) {
 +        return false;
 +      }
 +      for (const HloComputation* sub : inst->called_computations()) {
-+        if (!is_local_pure(sub)) {
++        if (!is_live_local_pure(sub)) {
 +          return false;
++        }
++      }
++      for (const HloInstruction* operand : inst->operands()) {
++        if (live.insert(operand).second) {
++          worklist.push_back(operand);
++        }
++      }
++      for (const HloInstruction* pred : inst->control_predecessors()) {
++        if (live.insert(pred).second) {
++          worklist.push_back(pred);
 +        }
 +      }
 +    }
 +    return true;
 +  };
-+  return is_local_pure(computation);
++  return is_live_local_pure(computation);
 +}
 +
  }  // namespace hlo_query
