@@ -1,3 +1,4 @@
+import ForkFormal.CacheEntry
 import ForkFormal.CacheVote
 import ForkFormal.CliqueCommit
 import ForkFormal.GraphPreparation
