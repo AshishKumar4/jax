@@ -126,7 +126,7 @@ diff --git a/xla/backends/gpu/hlo/transforms/BUILD b/xla/backends/gpu/hlo/transf
 index a9a616f..1f038ca 100644
 --- a/xla/backends/gpu/hlo/transforms/BUILD
 +++ b/xla/backends/gpu/hlo/transforms/BUILD
-@@ -3057,6 +3057,39 @@ cc_library(
+@@ -3057,6 +3057,40 @@ cc_library(
      ],
  )
  
@@ -142,6 +142,7 @@ index a9a616f..1f038ca 100644
 +        "//xla:comparison_util",
 +        "//xla:shape_util",
 +        "//xla:xla_data_proto_cc",
++        "//xla:xla_proto_cc",
 +        "//xla/backends/gpu/libraries/native_custom_call_thunks:native_custom_call_handler_registry",
 +        "//xla/backends/gpu/libraries/rime:rime_xla_bridge",
 +        "//xla/hlo/ir:hlo",
@@ -171,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2886 @@
+@@ -0,0 +1,2941 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -223,6 +224,7 @@ index 0000000..fc2ebb0
 +#include "xla/layout_util.h"
 +#include "xla/service/gpu/backend_configs.pb.h"
 +#include "xla/shape.h"
++#include "xla/xla.pb.h"
 +#include "xla/shape_util.h"
 +#include "xla/xla_data.pb.h"
 +
@@ -438,6 +440,42 @@ index 0000000..fc2ebb0
 +    }
 +  }
 +  return default_val;
++}
++
++// Enforces `--xla_gpu_deterministic_ops` on a Rime composite's plan request:
++// disables atomic Split-K (`red.global.add.f32`) on `rime.gemm` and
++// `rime.grouped_tgmm` via `requested_splits=1`, and declines composites whose
++// backward kernels unconditionally rely on global float atomics.
++bool ApplyDeterministicOpsPolicy(
++    const HloComputation* computation, absl::string_view composite_name,
++    std::vector<rime::xla_wire::NamedAttr>& attrs) {
++  if (computation == nullptr || computation->parent() == nullptr ||
++      !computation->parent()
++           ->config()
++           .debug_options()
++           .xla_gpu_deterministic_ops()) {
++    return true;
++  }
++  if (composite_name == "rime.gemm" ||
++      composite_name == "rime.grouped_tgmm") {
++    UpsertAttr(attrs, "requested_splits", int64_t{1});
++    return true;
++  }
++  if (composite_name == "rime.qsa_attention_bwd") {
++    return false;
++  }
++  if (composite_name == "rime.attention") {
++    const rime::xla_wire::NamedAttr* dir = FindAttr(attrs, "direction");
++    const std::string* dir_s =
++        dir != nullptr ? std::get_if<std::string>(&dir->value) : nullptr;
++    const bool is_bwd =
++        dir_s != nullptr &&
++        (*dir_s == "backward" || *dir_s == "bwd" || *dir_s == "delta");
++    if (is_bwd && !GetBoolAttr(attrs, "deterministic", false)) {
++      return false;
++    }
++  }
++  return true;
 +}
 +
 +std::optional<std::string> OutputDTypeTag(PrimitiveType ty) {
@@ -1133,8 +1171,14 @@ index 0000000..fc2ebb0
 +  }
 +  const std::string composite_name = std::move(maybe_meta->name);
 +  const uint32_t version = maybe_meta->version;
-+  const std::vector<rime::xla_wire::NamedAttr> base_attrs =
++  std::vector<rime::xla_wire::NamedAttr> base_attrs =
 +      std::move(maybe_meta->attrs);
++  if (!ApplyDeterministicOpsPolicy(computation, composite_name, base_attrs)) {
++    VLOG(2) << "Rime declined non-deterministic " << composite_name
++            << " under xla_gpu_deterministic_ops";
++    record_decline(composite_name, "deterministic_ops_required");
++    return false;
++  }
 +
 +  // Build candidate fusion plans in priority order (most-fused first, unfused
 +  // last) and consult `librime_xla.a` as the single source of truth for
@@ -1978,6 +2022,12 @@ index 0000000..fc2ebb0
 +
 +  rime::xla_wire::GraphRewriteRequest rw_req;
 +  rw_req.target = target;
++  rw_req.options.deterministic =
++      computation->parent() != nullptr &&
++      computation->parent()
++          ->config()
++          .debug_options()
++          .xla_gpu_deterministic_ops();
 +
 +  struct BoundValue {
 +    HloInstruction* inst = nullptr;
@@ -2570,6 +2620,12 @@ index 0000000..fc2ebb0
 +    plan_req.target = target;
 +    plan_req.attrs = rep.attrs;
 +    plan_req.has_inplace_accumulator = false;
++    if (!ApplyDeterministicOpsPolicy(computation, plan_req.composite_name,
++                                     plan_req.attrs)) {
++      VLOG(2) << "Rime fusion skipped non-deterministic "
++              << plan_req.composite_name << " under xla_gpu_deterministic_ops";
++      continue;
++    }
 +
 +    bool ops_ok = true;
 +    for (const rime::xla_wire::GraphSlotShape& slot : rep.operands) {
