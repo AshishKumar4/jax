@@ -144,11 +144,16 @@ absl::StatusOr<std::vector<int64_t>> StridesToLayout(
   return minor_to_major;
 }
 
+bool IsCudaPlatform(const xla::PjRtClient& client) {
+  return client.platform_id() == xla::CudaId() ||
+         client.platform_name() == "rime_cuda";
+}
+
 absl::StatusOr<DLDeviceType> DLDeviceTypeForDevice(
     const xla::PjRtDevice& device) {
   if (device.client()->platform_id() == xla::CpuId()) {
     return kDLCPU;
-  } else if (device.client()->platform_id() == xla::CudaId()) {
+  } else if (IsCudaPlatform(*device.client())) {
     return kDLCUDA;
   } else if (device.client()->platform_id() == xla::RocmId()) {
     return kDLROCM;
@@ -164,7 +169,7 @@ absl::StatusOr<DLDevice> DLDeviceForBuffer(const xla::PjRtBuffer& buffer) {
   const xla::PjRtMemorySpace* memory_space = buffer.memory_space();
   if (memory_space != nullptr &&
       memory_space->kind() == xla::PinnedHostMemorySpace::kKind &&
-      buffer.device()->client()->platform_id() == xla::CudaId()) {
+      IsCudaPlatform(*buffer.device()->client())) {
     context.device_type = kDLCUDAHost;
   } else if (memory_space != nullptr &&
              memory_space->kind() == xla::PinnedHostMemorySpace::kKind &&

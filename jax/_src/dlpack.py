@@ -101,6 +101,30 @@ _DL_DEVICE_TO_PLATFORM = {
 }
 
 
+def _is_cuda_capable_device(device: _jax.Device) -> bool:
+  if device.platform == "rime_cuda":
+    return True
+  return (
+      device.platform == "gpu"
+      and "cuda" in device.client.platform_version.lower()
+  )
+
+
+def _dlpack_backend(
+    dl_device_type: DLDeviceType,
+    preferred_device: _jax.Device | None = None,
+):
+  """Returns the PJRT backend for `dl_device_type`, preferring an explicit
+  CUDA-capable client (such as `rime_cuda`) or the active `rime_cuda` backend
+  for CUDA device and pinned-host transfers."""
+  if dl_device_type in (DLDeviceType.kDLCUDA, DLDeviceType.kDLCUDAHost):
+    if preferred_device is not None and _is_cuda_capable_device(preferred_device):
+      return preferred_device.client
+    if xla_bridge.default_backend() == "rime_cuda":
+      return xla_bridge.get_backend("rime_cuda")
+  return xla_bridge.get_backend(_DL_DEVICE_TO_PLATFORM[dl_device_type])
+
+
 def to_dlpack(x: Array, stream: int | Any | None = None,
               src_device: _jax.Device | None = None,
               dl_device: tuple[DLDeviceType, int] | None = None,
@@ -144,9 +168,12 @@ def to_dlpack(x: Array, stream: int | Any | None = None,
   device = None
   dl_device_type, local_hardware_id = dl_device if dl_device else (None, None)
   if dl_device_type:
+    if src_device is None:
+      devices = x.devices()
+      if len(devices) == 1:
+        src_device, = devices
     try:
-      dl_device_platform = _DL_DEVICE_TO_PLATFORM[dl_device_type]
-      backend = xla_bridge.get_backend(dl_device_platform)
+      backend = _dlpack_backend(dl_device_type, preferred_device=src_device)
       device = backend.device_from_local_hardware_id(local_hardware_id)
     except KeyError:
       # https://data-apis.org/array-api/latest/API_specification/generated/array_api.array.__dlpack__.html
@@ -296,14 +323,13 @@ def from_dlpack(
 
   dl_device_type, device_id = external_array.__dlpack_device__()
   try:
-    dl_device_platform = _DL_DEVICE_TO_PLATFORM[dl_device_type]
+    backend = _dlpack_backend(dl_device_type, preferred_device=device)
   except KeyError:
     raise TypeError(
         "Array passed to from_dlpack is on unsupported device type "
         f"(DLDeviceType: {dl_device_type}, array: {external_array}"
     ) from None
 
-  backend = xla_bridge.get_backend(dl_device_platform)
   dlpack_device = backend.device_from_local_hardware_id(device_id)
   _check_device(device, dlpack_device, copy)
   if _is_tensorflow_tensor(external_array):
