@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2977 @@
+@@ -0,0 +1,2984 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -186,6 +186,7 @@ index 0000000..fc2ebb0
 +
 +#include <cmath>
 +#include <cstdint>
++#include <cstdio>
 +#include <cstring>
 +#include <limits>
 +#include <optional>
@@ -377,6 +378,12 @@ index 0000000..fc2ebb0
 +    return false;
 +  }
 +  return !a->has_sharding() || a->sharding() == b->sharding();
++}
++
++std::string FormatExactDouble(double value) {
++  char buf[32];
++  const int n = std::snprintf(buf, sizeof(buf), "%.17g", value);
++  return n > 0 ? std::string(buf, static_cast<size_t>(n)) : absl::StrCat(value);
 +}
 +
 +// Per-op telemetry and output-dimension metadata stamped by frontends onto
@@ -2896,12 +2903,12 @@ index 0000000..fc2ebb0
 +    if (!emitted.custom_call->get_frontend_attribute("dew_model_flops")
 +             .has_value()) {
 +      emitted.custom_call->set_frontend_attribute(
-+          "dew_model_flops", absl::StrCat(rep.model_flops));
++          "dew_model_flops", FormatExactDouble(rep.model_flops));
 +    }
 +    if (!emitted.custom_call->get_frontend_attribute("dew_hardware_flops")
 +             .has_value()) {
 +      emitted.custom_call->set_frontend_attribute(
-+          "dew_hardware_flops", absl::StrCat(rep.hardware_flops));
++          "dew_hardware_flops", FormatExactDouble(rep.hardware_flops));
 +    }
 +
 +    // Rewire every bound result slot back to original HLO users and update
