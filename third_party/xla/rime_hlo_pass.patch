@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2941 @@
+@@ -0,0 +1,2957 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1003,6 +1003,9 @@ index 0000000..fc2ebb0
 +    }
 +    custom_call->set_output_to_operand_aliasing(std::move(aliasing));
 +  }
++  if (resp.output_dims_json.has_value()) {
++    custom_call->set_frontend_attribute("output_dims", *resp.output_dims_json);
++  }
 +  custom_call->set_metadata(metadata_src->metadata());
 +  return absl::OkStatus();
 +}
@@ -1038,6 +1041,9 @@ index 0000000..fc2ebb0
 +
 +  for (const auto& [k, v] : NonCompositeFrontendAttributes(metadata_src)) {
 +    custom_call->set_frontend_attribute(k, v);
++  }
++  if (resp.output_dims_json.has_value()) {
++    custom_call->set_frontend_attribute("output_dims", *resp.output_dims_json);
 +  }
 +  if (src_sharding != nullptr) {
 +    if (!prepared.has_scratch) {
@@ -2867,6 +2873,16 @@ index 0000000..fc2ebb0
 +        EmitPlannedRimeCustomCall(
 +            computation, anchor, op_insts, out_shape, plan_resp,
 +            out_sharding.has_value() ? &*out_sharding : nullptr));
++    if (!emitted.custom_call->get_frontend_attribute("dew_model_flops")
++             .has_value()) {
++      emitted.custom_call->set_frontend_attribute(
++          "dew_model_flops", absl::StrCat(rep.model_flops));
++    }
++    if (!emitted.custom_call->get_frontend_attribute("dew_hardware_flops")
++             .has_value()) {
++      emitted.custom_call->set_frontend_attribute(
++          "dew_hardware_flops", absl::StrCat(rep.hardware_flops));
++    }
 +
 +    // Rewire every bound result slot back to original HLO users and update
 +    // `val_to_hlo` so chained replacements in the same batch see `res_i`.
