@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2984 @@
+@@ -0,0 +1,3001 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -3080,14 +3080,22 @@ index 0000000..fc2ebb0
 +    HloModule* module,
 +    const absl::flat_hash_set<absl::string_view>& execution_threads) {
 +  // Never run plain-HLO graph fusion inside a composite's portable fallback
-+  // decomposition or inside scalar combiner bodies (reduce/scatter/map/sort).
++  // decomposition (or any nested loop/call/branch computation spawned inside
++  // it, such as an expanded ragged-dot while body) or inside scalar combiner
++  // bodies (reduce/scatter/map/sort).
 +  absl::flat_hash_set<const HloComputation*> skip_fusion_comps;
++  std::vector<const HloComputation*> skip_worklist;
++  auto mark_skip = [&](const HloComputation* callee) {
++    if (callee != nullptr && skip_fusion_comps.insert(callee).second) {
++      skip_worklist.push_back(callee);
++    }
++  };
 +  for (const HloComputation* comp : module->computations()) {
 +    for (const HloInstruction* inst : comp->instructions()) {
 +      switch (inst->opcode()) {
 +        case HloOpcode::kCall:
-+          if (inst->is_composite() && inst->to_apply() != nullptr) {
-+            skip_fusion_comps.insert(inst->to_apply());
++          if (inst->is_composite()) {
++            mark_skip(inst->to_apply());
 +          }
 +          break;
 +        case HloOpcode::kReduce:
@@ -3099,11 +3107,20 @@ index 0000000..fc2ebb0
 +        case HloOpcode::kMap:
 +        case HloOpcode::kSelectAndScatter:
 +          for (const HloComputation* callee : inst->called_computations()) {
-+            skip_fusion_comps.insert(callee);
++            mark_skip(callee);
 +          }
 +          break;
 +        default:
 +          break;
++      }
++    }
++  }
++  while (!skip_worklist.empty()) {
++    const HloComputation* skipped = skip_worklist.back();
++    skip_worklist.pop_back();
++    for (const HloInstruction* inst : skipped->instructions()) {
++      for (const HloComputation* callee : inst->called_computations()) {
++        mark_skip(callee);
 +      }
 +    }
 +  }
