@@ -72,7 +72,7 @@ diff --git a/xla/backends/cpu/target_machine_options_test.cc b/xla/backends/cpu/
  #include "tsl/platform/cpu_info.h"
  #include "xla/debug_options_flags.h"
  #include "xla/service/cpu/executable.pb.h"
-@@ -223,6 +226,38 @@ TEST(TargetMachineOptionsTest, DefaultMaxIsaCapsToNeonOnAArch64) {
+@@ -223,6 +226,43 @@ TEST(TargetMachineOptionsTest, DefaultMaxIsaCapsToNeonOnAArch64) {
              TargetMachineOptions(explicit_neon));
  }
  
