@@ -9680,6 +9680,11 @@ for platform in ['tpu', 'gpu']:
       partial(_ragged_dot_general_lower, platform=platform),
       platform=platform,
   )
+mlir.register_lowering(
+    ragged_dot_general_p,
+    partial(_ragged_dot_general_lower, platform='gpu'),
+    platform='rime_cuda',
+)
 
 
 def _broadcast_in_dim_shape_rule(operand, *, shape, broadcast_dimensions,

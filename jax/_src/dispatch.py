@@ -841,6 +841,8 @@ mlir.register_lowering(
     device_put_p, _tpu_gpu_device_put_lowering, platform='tpu')
 mlir.register_lowering(
     device_put_p, _tpu_gpu_device_put_lowering, platform='gpu')
+mlir.register_lowering(
+    device_put_p, _tpu_gpu_device_put_lowering, platform='rime_cuda')
 
 
 def _common_device_put_lowering(ctx, *xs, devices, srcs, copy_semantics):
