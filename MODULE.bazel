@@ -59,7 +59,7 @@ archive_override(
     patches = ["//third_party:rules_ml_toolchain/dependency_file.patch"],
 )
 
-bazel_dep(name = "rime_xla", version = "0.2.10")
+bazel_dep(name = "rime_xla", version = "0.0.6")
 local_path_override(
     module_name = "rime_xla",
     path = "third_party/rime_xla",
@@ -383,6 +383,11 @@ archive_override(
         # link statically under JAX's POSIX `-fvisibility=hidden` copt.
         # Delete when upstream `strict_cc_test` handles `linkstatic == None`.
         "//third_party:xla/xla_test_default_linkstatic.patch",
+        # Guard CoordinationServiceImpl::StartRpcThread() on a live gRPC Server and drain the
+        # unstarted completion queue cleanly when BuildAndStart() fails (e.g. Address already in
+        # use), returning an error naming the bind address instead of SIGSEGV (Dew row 20351).
+        # Delete when upstream XLA fixes DistributedRuntimeService bind-failure teardown.
+        "//third_party:xla/distributed_service_bind_failure.patch",
         # `xla_cpu_max_isa` left an x86 host its own features beyond the stated one's (AMD's SSE4a, AVX-VNNI and VAES
         # under AVX2), and one that has nothing wider its own CPU name, so hosts it makes alike compiled for targets
         # of their own, and no program one kept was another's (Dew row 20257). A host that has the ISA keeps the

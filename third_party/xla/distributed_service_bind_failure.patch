@@ -1,0 +1,77 @@
+diff --git a/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.cc b/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.cc
+index ea2a683..d2ec694 100644
+--- a/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.cc
++++ b/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.cc
+@@ -93,4 +93,16 @@ void GrpcCoordinationServiceImpl::Shutdown() {
+       cq_.get(), gpr_now(GPR_CLOCK_MONOTONIC), nullptr);
+ }
+ 
++void GrpcCoordinationServiceImpl::ShutdownUnstarted() {
++  absl::MutexLock l(shutdown_mu_);
++  shutdown_ = true;
++  if (cq_ != nullptr) {
++    cq_->Shutdown();
++    void* tag = nullptr;
++    bool ok = false;
++    while (cq_->Next(&tag, &ok)) {
++    }
++  }
++}
++
+ }  // namespace xla
+diff --git a/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.h b/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.h
+index e3f87e5..69e1ad0 100644
+--- a/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.h
++++ b/xla/pjrt/distributed/coordination/grpc_coordination_service_impl.h
+@@ -50,6 +50,7 @@ class GrpcCoordinationServiceImpl : public tsl::AsyncServiceInterface {
+ 
+   void HandleRPCsLoop() override;
+   void Shutdown() override;
++  void ShutdownUnstarted();
+   void SetCoordinationServiceAgentInstance(CoordinationServiceAgent* agent) {
+     rpc_handler_.SetAgentInstance(agent);
+   }
+diff --git a/xla/pjrt/distributed/service.cc b/xla/pjrt/distributed/service.cc
+index 9c995c6..f15ea79 100644
+--- a/xla/pjrt/distributed/service.cc
++++ b/xla/pjrt/distributed/service.cc
+@@ -70,9 +70,14 @@ CoordinationServiceImpl::~CoordinationServiceImpl() {
+   // Service object must be destroyed to clear all pending RPCs before shutting
+   // down the RPC service.
+   coord_service_ = nullptr;
+-  static_cast<GrpcCoordinationServiceImpl*>(coord_rpc_service_.get())
+-      ->SetCoordinationServiceInstance(nullptr);
+-  coord_rpc_service_->Shutdown();
++  auto* grpc_coord_service =
++      static_cast<GrpcCoordinationServiceImpl*>(coord_rpc_service_.get());
++  grpc_coord_service->SetCoordinationServiceInstance(nullptr);
++  if (coord_rpc_thread_ != nullptr) {
++    coord_rpc_service_->Shutdown();
++  } else {
++    grpc_coord_service->ShutdownUnstarted();
++  }
+ }
+ 
+ void CoordinationServiceImpl::StartRpcThread() {
+@@ -93,7 +98,9 @@ DistributedRuntimeService::Get(
+   VLOG(1) << "Distributed runtime service address " << address;
+   auto service = std::make_unique<DistributedRuntimeService>(options, &builder);
+   if (!service->server_) {
+-    return xla::Unknown("Failed to start RPC server");
++    return xla::Unknown(
++        "Failed to start RPC server on %s (address may already be in use)",
++        address);
+   }
+   LOG(INFO) << "Jax service listening on " << address;
+   return service;
+@@ -104,7 +111,9 @@ DistributedRuntimeService::DistributedRuntimeService(
+     ::grpc::ServerBuilder* builder) {
+   coord_impl_ = std::make_unique<CoordinationServiceImpl>(options, builder);
+   server_ = builder->BuildAndStart();
+-  coord_impl_->StartRpcThread();
++  if (server_) {
++    coord_impl_->StartRpcThread();
++  }
+ }
+ 
+ DistributedRuntimeService::~DistributedRuntimeService() { Shutdown(); }

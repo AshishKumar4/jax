@@ -12,47 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-config_setting(
-    name = "linux_x86_64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:x86_64",
-    ],
-)
+load("@rules_cc//cc:defs.bzl", "cc_library")
 
-config_setting(
-    name = "linux_aarch64",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:aarch64",
-    ],
-)
-
-config_setting(
-    name = "macos_aarch64",
-    constraint_values = [
-        "@platforms//os:macos",
-        "@platforms//cpu:aarch64",
-    ],
-)
-
-alias(
+cc_library(
     name = "rime_xla_headers",
-    actual = select({
-        ":linux_x86_64": "@rime_xla_linux_x86_64//:rime_xla_headers",
-        ":linux_aarch64": "@rime_xla_linux_aarch64//:rime_xla_headers",
-        ":macos_aarch64": "@rime_xla_macos_aarch64//:rime_xla_headers",
-    }),
-    visibility = ["//visibility:public"],
-)
-
-alias(
-    name = "rime_xla_cdylib",
-    actual = select({
-        ":linux_x86_64": "@rime_xla_linux_x86_64//:rime_xla_cdylib",
-        ":linux_aarch64": "@rime_xla_linux_aarch64//:rime_xla_cdylib",
-        ":macos_aarch64": "@rime_xla_macos_aarch64//:rime_xla_cdylib",
-    }),
+    hdrs = [
+        "include/rime_xla.h",
+        "include/rime_xla_wire.hpp",
+    ],
+    strip_include_prefix = "include",
     visibility = ["//visibility:public"],
 )
 

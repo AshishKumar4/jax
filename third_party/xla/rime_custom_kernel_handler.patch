@@ -352,7 +352,7 @@ new file mode 100644
 index 0000000..2a34778
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/BUILD
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,174 @@
 +# Copyright 2026 The Dew Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -464,10 +464,8 @@ index 0000000..2a34778
 +    srcs = ["rime_thunk_emitter_test.cc"],
 +    data = [
 +        ":wrong_abi_rime_xla_stub.so",
-+        "@rime_xla//:rime_xla_cdylib",
 +    ],
 +    env = {
-+        "RIME_XLA_LIB_PATH": "$(rootpath @rime_xla//:rime_xla_cdylib)",
 +        "RIME_WRONG_ABI_STUB_PATH": "$(rootpath :wrong_abi_rime_xla_stub.so)",
 +    },
 +    tags = [
@@ -1527,7 +1525,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,3854 @@
+@@ -0,0 +1,3860 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -4717,8 +4715,11 @@ index 0000000..9d7de5d
 +    w.WriteU64(512);
 +    w.WriteU32(256);
 +    const std::string cfg = "MULTI_SCRATCH_PLAN";
-+    if (!w.WriteBytes(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(), err) ||
-+        !w.Finish(err)) {
++    if (!w.WriteBytes(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(), err)) {
++      return RIME_XLA_STATUS_COMPILE_FAILED;
++    }
++    w.WriteU8(0);  // ABI v6: output_dims_json absent.
++    if (!w.Finish(err)) {
 +      return RIME_XLA_STATUS_COMPILE_FAILED;
 +    }
 +    *out_plan = alloc_buf(raw);
@@ -4923,8 +4924,11 @@ index 0000000..9d7de5d
 +    w.WriteU32(0);
 +    w.WriteU32(0);
 +    const std::string cfg = "CUBIN_CACHE_PLAN";
-+    if (!w.WriteBytes(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(), err) ||
-+        !w.Finish(err)) {
++    if (!w.WriteBytes(reinterpret_cast<const uint8_t*>(cfg.data()), cfg.size(), err)) {
++      return RIME_XLA_STATUS_COMPILE_FAILED;
++    }
++    w.WriteU8(0);  // ABI v6: output_dims_json absent.
++    if (!w.Finish(err)) {
 +      return RIME_XLA_STATUS_COMPILE_FAILED;
 +    }
 +    uint8_t* p = static_cast<uint8_t*>(std::malloc(raw.size()));

@@ -23,7 +23,7 @@ import os
 import pathlib
 import threading
 
-RIME_XLA_ABI_VERSION = 4
+RIME_XLA_ABI_VERSION = 6
 _LIB_FILENAME = "librime_xla.so"
 _LOADED_PATH_ENV = "_JAX_RIME_XLA_LOADED_PATH"
 _ABSENT_SENTINEL = "none"
