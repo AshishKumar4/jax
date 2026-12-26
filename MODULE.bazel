@@ -383,6 +383,11 @@ archive_override(
         # link statically under JAX's POSIX `-fvisibility=hidden` copt.
         # Delete when upstream `strict_cc_test` handles `linkstatic == None`.
         "//third_party:xla/xla_test_default_linkstatic.patch",
+        # `xla_cpu_max_isa` left an x86 host its own features beyond the stated one's (AMD's SSE4a, AVX-VNNI and VAES
+        # under AVX2), and one that has nothing wider its own CPU name, so hosts it makes alike compiled for targets
+        # of their own, and no program one kept was another's (Dew row 20257). A host that has the ISA keeps the
+        # features of the CPU XLA names after it alone, and is that CPU. Delete when upstream's does so.
+        "//third_party:xla/cpu_max_isa_named_cpu.patch",
     ],
 )
 

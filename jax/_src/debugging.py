@@ -389,8 +389,10 @@ def debug_print_lowering_rule(
 
 mlir.register_lowering(debug_print_p, debug_print_lowering_rule, platform="cpu")
 mlir.register_lowering(debug_print_p, debug_print_lowering_rule, platform="gpu")
+# Debug print lowers via debug_callback_lowering, which uses channel IDs on TPU
+# and host send/recv PJRT plugins and therefore requires non-caching.
 mlir.register_lowering(
-    debug_print_p, debug_print_lowering_rule, platform="tpu", cacheable=False
+    debug_print_p, debug_print_lowering_rule, cacheable=False
 )
 
 pe.partial_eval_jaxpr_custom_rules[debug_print_p] = partial(

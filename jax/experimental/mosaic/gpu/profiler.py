@@ -44,6 +44,9 @@ if mosaic_gpu_lib is not None:
   # CUPTI's one subscription is another's (Nsight Systems' or Compute's), so
   # the CUPTI profiler cannot measure: raised by `Cupti.measure`.
   CuptiHeldError = mosaic_gpu_lib._mosaic_gpu_ext.CuptiHeldError
+else:
+  class CuptiHeldError(RuntimeError):
+    """Raised when CUPTI's subscription is held by another subscriber."""
 
 
 # ruff: noqa: F405

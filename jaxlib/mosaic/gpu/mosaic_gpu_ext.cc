@@ -23,13 +23,13 @@ limitations under the License.
 #include <vector>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "nanobind/nanobind.h"
 #include "nanobind/stl/string.h"  // IWYU pragma: keep
 #include "nanobind/stl/tuple.h"  // IWYU pragma: keep
 #include "nanobind/stl/optional.h"  // IWYU pragma: keep
 #include "nanobind/stl/vector.h"  // IWYU pragma: keep
-#include "jaxlib/absl_status_casters.h"
 #include "jaxlib/gpu/vendor.h"
 #include "jaxlib/mosaic/gpu/assembly_report.h"
 #include "jaxlib/mosaic/gpu/mosaic_gpu.pb.h"
@@ -42,23 +42,39 @@ namespace {
 
 namespace nb = nanobind;
 
-// The compilation provider that assembles a kernel's PTX, or a Python
-// RuntimeError carrying the status its construction reported
-// (`GetAssemblyToBinaryCompilationProvider`).
-auto* AssemblerOrThrow() {
-  return jax::ValueOrThrow(mosaic::gpu::GetAssemblyToBinaryCompilationProvider());
-}
-
-// CUPTI's one subscription is another's (Nsight Systems' or Compute's, a
-// profile capture's): raised to Python as CuptiHeldError.
-class CuptiHeld : public std::runtime_error {
+// An error of this extension's, raised to Python as MosaicGpuError, a
+// RuntimeError. A class of its own, as nanobind's registry of exceptions is
+// shared with `_jax`, which knows std::runtime_error by its own library's
+// type: one thrown here reached Python as a SystemError without its message.
+class MosaicGpuError : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
 
+template <typename T>
+T ValueOrThrow(absl::StatusOr<T> value) {
+  if (!value.ok()) {
+    throw MosaicGpuError(value.status().ToString());
+  }
+  return *std::move(value);
+}
+
+// The compilation provider that assembles a kernel's PTX, or the status its
+// construction reported (`GetAssemblyToBinaryCompilationProvider`).
+auto* AssemblerOrThrow() {
+  return ValueOrThrow(mosaic::gpu::GetAssemblyToBinaryCompilationProvider());
+}
+
+// CUPTI's one subscription is another's (Nsight Systems' or Compute's, a
+// profile capture's): raised to Python as CuptiHeldError.
+class CuptiHeld : public MosaicGpuError {
+ public:
+  using MosaicGpuError::MosaicGpuError;
+};
+
 #define THROW(...)                                                 \
   do {                                                             \
-    throw std::runtime_error(                                      \
+    throw MosaicGpuError(                                          \
         absl::StrCat("Mosaic GPU profiler error: ", __VA_ARGS__)); \
   } while (0)
 
@@ -67,14 +83,18 @@ class CuptiHeld : public std::runtime_error {
     if (expr) THROW(__VA_ARGS__); \
   } while (0)
 
-#define THROW_IF_CUPTI_ERROR(expr, ...)          \
-  do {                                           \
-    CUptiResult _result = (expr);                \
-    if (_result != CUPTI_SUCCESS) {              \
-      const char* s;                             \
-      cuptiGetErrorMessage(_result, &s);         \
-      THROW(s, ": " __VA_OPT__(, ) __VA_ARGS__); \
-    }                                            \
+#define THROW_IF_CUPTI_ERROR(expr, ...)                            \
+  do {                                                             \
+    CUptiResult _result = (expr);                                  \
+    if (_result != CUPTI_SUCCESS) {                                \
+      const char* s;                                               \
+      cuptiGetErrorMessage(_result, &s);                           \
+      if (_result == CUPTI_ERROR_MULTIPLE_SUBSCRIBERS_NOT_SUPPORTED) { \
+        throw CuptiHeld(absl::StrCat("Mosaic GPU profiler error: ", \
+                                     s, ": " __VA_OPT__(, ) __VA_ARGS__)); \
+      }                                                            \
+      THROW(s, ": " __VA_OPT__(, ) __VA_ARGS__);                   \
+    }                                                              \
   } while (0)
 
 using CuptiBuffersCallbackRequestFuncV2 = void(CUPTIAPI*)(
@@ -459,10 +479,10 @@ NB_MODULE(_mosaic_gpu_ext, m) {
       [](std::string ptx, std::string compute_capability, std::string ptxas) {
         stream_executor::cuda::SubprocessCompilationProvider provider(
             std::move(ptxas), /*path_to_nvlink=*/"");
-        stream_executor::CudaComputeCapability cc = jax::ValueOrThrow(
+        stream_executor::CudaComputeCapability cc = ValueOrThrow(
             stream_executor::CudaComputeCapability::FromString(
                 compute_capability));
-        mosaic::gpu::AssemblyReport report = jax::ValueOrThrow(
+        mosaic::gpu::AssemblyReport report = ValueOrThrow(
             mosaic::gpu::AssembleReported(provider, cc, ptx));
         nb::list notes;
         for (const mosaic::gpu::PtxasNote& note : report.notes) {
@@ -483,18 +503,21 @@ NB_MODULE(_mosaic_gpu_ext, m) {
   m.def("_sync_all_devices", []() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess) {
-      throw std::runtime_error("Failed to get device count");
+      throw MosaicGpuError("Failed to get device count");
     }
     for (int i = 0; i < devices; ++i) {
       if (cudaSetDevice(i) != cudaSuccess) {
-        throw std::runtime_error("Failed to set device");
+        throw MosaicGpuError("Failed to set device");
       }
       if (cudaDeviceSynchronize() != cudaSuccess) {
-        throw std::runtime_error("Failed to synchronize device");
+        throw MosaicGpuError("Failed to synchronize device");
       }
     }
   });
-  nb::exception<CuptiHeld>(m, "CuptiHeldError", PyExc_RuntimeError);
+  // The last registered is tried first: the held subscription's own type.
+  nb::object error =
+      nb::exception<MosaicGpuError>(m, "MosaicGpuError", PyExc_RuntimeError);
+  nb::exception<CuptiHeld>(m, "CuptiHeldError", error.ptr());
   m.def("_cupti_v2_available", [] { return CanUseCuptiV2(); });
   // Detaches CUPTI from the process, as a finalizing measurement's end does,
   // so another subscriber may take its one subscription: none to detach where
@@ -559,7 +582,7 @@ NB_MODULE(_mosaic_gpu_ext, m) {
   m.def(
       "_get_ptxas_isa_version",
       []() -> int {
-        return jax::ValueOrThrow(AssemblerOrThrow()->GetLatestPtxIsaVersion());
+        return ValueOrThrow(AssemblerOrThrow()->GetLatestPtxIsaVersion());
       },
       "Returns the latest PTX ISA version supported by `ptxas`.\n\n"
       "NOTE: This PTX ISA version may not be supported by the LLVM compiler. "

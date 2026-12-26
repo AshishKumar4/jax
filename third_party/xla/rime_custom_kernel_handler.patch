@@ -1527,7 +1527,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,3772 @@
+@@ -0,0 +1,3854 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -2177,6 +2177,8 @@ index 0000000..9d7de5d
 +      EXPECT_EQ(surviving_rime_composites, 0);
 +    }
 +    HloPassPipeline post_pipe("rime-post-spmd");
++    post_pipe.AddPass<RimeFusionRewriter>(desc, /*driver_ptx_major=*/8,
++                                          /*driver_ptx_minor=*/8);
 +    post_pipe.AddPass<RimeCompositeRewriter>(desc, /*driver_ptx_major=*/8,
 +                                             /*driver_ptx_minor=*/8);
 +    post_pipe.AddPass<CallInliner>(/*single_call_site=*/false,
@@ -2317,6 +2319,7 @@ index 0000000..9d7de5d
 +    TF_ASSERT_OK(spmd_pipe.Run(mod.get()).status());
 +    EXPECT_EQ(count_rime_composites(*mod), 0);
 +    HloPassPipeline post_pipe("rime-post-spmd");
++    post_pipe.AddPass<RimeFusionRewriter>(desc);
 +    post_pipe.AddPass<RimeCompositeRewriter>(desc);
 +    post_pipe.AddPass<CallInliner>(/*single_call_site=*/false,
 +                                   absl::flat_hash_set<std::string>{});
@@ -2376,6 +2379,7 @@ index 0000000..9d7de5d
 +    TF_ASSERT_OK(spmd_pipe.Run(mod.get()).status());
 +    EXPECT_EQ(count_rime_composites(*mod), 0);
 +    HloPassPipeline post_pipe("rime-post-spmd");
++    post_pipe.AddPass<RimeFusionRewriter>(desc);
 +    post_pipe.AddPass<RimeCompositeRewriter>(desc);
 +    post_pipe.AddPass<CallInliner>(/*single_call_site=*/false,
 +                                   absl::flat_hash_set<std::string>{});
@@ -3125,6 +3129,7 @@ index 0000000..9d7de5d
 +
 +  // BF16-rounded GEMM + bias + residual now fuses bit-exact via Stage 5's
 +  // general epilogue hook program (explicit BF16 rounding after dot and add).
++  RimeFusionRewriter fusion_rewriter(desc);
 +  constexpr absl::string_view kBf16NoFuseHlo = R"(
 +    HloModule rime_stage4_gemm_bf16_rounding_nofuse
 +
@@ -3157,7 +3162,7 @@ index 0000000..9d7de5d
 +  {
 +    TF_ASSERT_OK_AND_ASSIGN(auto mod,
 +                         ParseAndReturnVerifiedModule(kBf16NoFuseHlo));
-+    EXPECT_THAT(rewriter.Run(mod.get()), IsOkAndHolds(true));
++    EXPECT_THAT(fusion_rewriter.Run(mod.get()), IsOkAndHolds(true));
 +    const HloInstruction* root = mod->entry_computation()->root_instruction();
 +    ASSERT_EQ(root->opcode(), HloOpcode::kCustomCall);
 +    EXPECT_EQ(root->operand_count(), 4);
@@ -3196,7 +3201,7 @@ index 0000000..9d7de5d
 +  {
 +    TF_ASSERT_OK_AND_ASSIGN(auto rev_mod,
 +                         ParseAndReturnVerifiedModule(kRevOrderHlo));
-+    EXPECT_THAT(rewriter.Run(rev_mod.get()), IsOkAndHolds(true));
++    EXPECT_THAT(fusion_rewriter.Run(rev_mod.get()), IsOkAndHolds(true));
 +    const HloInstruction* root = rev_mod->entry_computation()->root_instruction();
 +    ASSERT_EQ(root->opcode(), HloOpcode::kCustomCall);
 +    EXPECT_EQ(root->operand_count(), 4);
@@ -3235,7 +3240,7 @@ index 0000000..9d7de5d
 +  {
 +    TF_ASSERT_OK_AND_ASSIGN(auto self_mod,
 +                         ParseAndReturnVerifiedModule(kSelfAddAfterBiasHlo));
-+    EXPECT_THAT(rewriter.Run(self_mod.get()), IsOkAndHolds(true));
++    EXPECT_THAT(fusion_rewriter.Run(self_mod.get()), IsOkAndHolds(true));
 +    TF_ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
 +                          /*allow_mixed_precision=*/false)
 +                  .Run(self_mod.get())
@@ -3275,7 +3280,7 @@ index 0000000..9d7de5d
 +  {
 +    TF_ASSERT_OK_AND_ASSIGN(auto self_mod,
 +                         ParseAndReturnVerifiedModule(kGemmSelfAddHlo));
-+    EXPECT_THAT(rewriter.Run(self_mod.get()), IsOkAndHolds(true));
++    EXPECT_THAT(fusion_rewriter.Run(self_mod.get()), IsOkAndHolds(true));
 +    TF_ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
 +                          /*allow_mixed_precision=*/false)
 +                  .Run(self_mod.get())
@@ -3319,7 +3324,7 @@ index 0000000..9d7de5d
 +  {
 +    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> mu_mod,
 +                         ParseAndReturnVerifiedModule(kMultiUseHlo));
-+    EXPECT_THAT(rewriter.Run(mu_mod.get()), IsOkAndHolds(true));
++    EXPECT_THAT(fusion_rewriter.Run(mu_mod.get()), IsOkAndHolds(true));
 +    TF_ASSERT_OK(HloVerifier(/*layout_sensitive=*/false,
 +                          /*allow_mixed_precision=*/false)
 +                  .Run(mu_mod.get())
@@ -4479,9 +4484,37 @@ index 0000000..9d7de5d
 +                       HasSubstr("ABI version mismatch")));
 +}
 +
-+TEST_F(RimeXlaPipelineTest, F8E8M0FNUScalesMapToWireU8) {
++TEST_F(RimeXlaPipelineTest, NativeS8F8E8M0FnuAndF4E2M1FnMapToWireDtypes) {
++#if RIME_XLA_ABI_VERSION >= 5
++  EXPECT_THAT(rime_bridge::RimeDtypeFromPrimitiveType(S8),
++              IsOkAndHolds(rime::xla_wire::Dtype::kS8));
++  EXPECT_THAT(rime_bridge::RimeDtypeFromPrimitiveType(F8E8M0FNU),
++              IsOkAndHolds(rime::xla_wire::Dtype::kF8E8M0Fnu));
++  EXPECT_THAT(rime_bridge::RimeDtypeFromPrimitiveType(F4E2M1FN),
++              IsOkAndHolds(rime::xla_wire::Dtype::kF4E2M1Fn));
++
++  Shape fp4_unpacked = ShapeUtil::MakeShapeWithDenseLayout(F4E2M1FN, {128, 256}, {1, 0});
++  TF_ASSERT_OK_AND_ASSIGN(auto desc_zero, rime_bridge::TensorDescFromShape(fp4_unpacked));
++  EXPECT_EQ(desc_zero.dtype, rime::xla_wire::Dtype::kF4E2M1Fn);
++
++  Shape fp4_packed = fp4_unpacked;
++  fp4_packed.mutable_layout()->set_element_size_in_bits(4);
++  TF_ASSERT_OK_AND_ASSIGN(auto desc_four, rime_bridge::TensorDescFromShape(fp4_packed));
++  EXPECT_EQ(desc_four.dtype, rime::xla_wire::Dtype::kF4E2M1Fn);
++
++  Shape fp4_bad_bits = fp4_unpacked;
++  fp4_bad_bits.mutable_layout()->set_element_size_in_bits(8);
++  EXPECT_THAT(rime_bridge::TensorDescFromShape(fp4_bad_bits),
++              StatusIs(absl::StatusCode::kUnimplemented));
++
++  Shape u8_bad_bits = ShapeUtil::MakeShapeWithDenseLayout(U8, {128, 256}, {1, 0});
++  u8_bad_bits.mutable_layout()->set_element_size_in_bits(4);
++  EXPECT_THAT(rime_bridge::TensorDescFromShape(u8_bad_bits),
++              StatusIs(absl::StatusCode::kUnimplemented));
++#else
 +  EXPECT_THAT(rime_bridge::RimeDtypeFromPrimitiveType(F8E8M0FNU),
 +              IsOkAndHolds(rime::xla_wire::Dtype::kU8));
++#endif
 +}
 +
 +TEST_F(RimeXlaPipelineTest,
@@ -5190,7 +5223,7 @@ index 0000000..9d7de5d
 +  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
 +  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
 +                          ParseAndReturnVerifiedModule(kHlo));
-+  RimeCompositeRewriter rewriter(desc);
++  RimeFusionRewriter rewriter(desc);
 +  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
 +
 +  std::vector<const HloCustomCallInstruction*> rime_calls;
@@ -5266,7 +5299,7 @@ index 0000000..9d7de5d
 +  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
 +  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
 +                          ParseAndReturnVerifiedModule(kHlo));
-+  RimeCompositeRewriter rewriter(desc);
++  RimeFusionRewriter rewriter(desc);
 +  TF_ASSERT_OK(rewriter.Run(module.get()).status());
 +
 +  // Every instruction must remain acyclic (`MakeInstructionPostOrder` / verifier)
@@ -5293,9 +5326,58 @@ index 0000000..9d7de5d
 +  //    cleanly decline graph fusion on plain HLO instead of returning an error.
 +  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> old_drv_module,
 +                          ParseAndReturnVerifiedModule(kHlo));
-+  RimeCompositeRewriter old_drv_rewriter(desc, /*driver_ptx_major=*/7,
-+                                         /*driver_ptx_minor=*/8);
++  RimeFusionRewriter old_drv_rewriter(desc, /*driver_ptx_major=*/7,
++                                      /*driver_ptx_minor=*/8);
 +  EXPECT_THAT(old_drv_rewriter.Run(old_drv_module.get()), IsOkAndHolds(false));
++}
++
++TEST_F(RimeXlaPipelineTest,
++       DisablingRimeFusionRewriterPreservesExplicitCompositesAndPlainDots) {
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_split_pass_disable_test
++
++    %rime.gemm.decomp {
++      %a = bf16[256,256]{1,0} parameter(0)
++      %b = bf16[256,256]{1,0} parameter(1)
++      %dot = f32[256,256]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      ROOT %out = bf16[256,256]{1,0} convert(%dot)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[256,256]{1,0} parameter(0)
++      %p1 = bf16[256,256]{1,0} parameter(1)
++      %explicit = bf16[256,256]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1"
++        }
++      %plain_dot = f32[256,256]{1,0} dot(%p0, %p1),
++        lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      %plain = bf16[256,256]{1,0} convert(%plain_dot)
++      ROOT %out = (bf16[256,256]{1,0}, bf16[256,256]{1,0}) tuple(%explicit, %plain)
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  HloModuleConfig cfg = GetModuleConfigForTest();
++  cfg.mutable_debug_options().add_xla_disable_hlo_passes(
++      "rime-fusion-rewriter");
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                          ParseAndReturnVerifiedModule(kHlo, cfg));
++  HloPassPipeline pipeline("rime-pre-inline");
++  pipeline.AddPass<RimeFusionRewriter>(desc);
++  pipeline.AddPass<RimeCompositeRewriter>(desc);
++  EXPECT_THAT(pipeline.Run(module.get()), IsOkAndHolds(true));
++
++  const HloInstruction* root = module->entry_computation()->root_instruction();
++  ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
++  EXPECT_TRUE(root->operand(0)->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kConvert);
++  EXPECT_EQ(root->operand(1)->operand(0)->opcode(), HloOpcode::kDot);
++  EXPECT_EQ(CountRimeCustomCalls(*module), 1);
 +}
 +
 +}  // namespace
@@ -5305,7 +5387,7 @@ new file mode 100644
 index 0000000..61dd928
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,445 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -5643,8 +5725,18 @@ index 0000000..61dd928
 +      return rime::xla_wire::Dtype::kPred;
 +#if RIME_XLA_ABI_VERSION >= 2
 +    case U8:
++      return rime::xla_wire::Dtype::kU8;
++#if RIME_XLA_ABI_VERSION >= 5
++    case S8:
++      return rime::xla_wire::Dtype::kS8;
++    case F8E8M0FNU:
++      return rime::xla_wire::Dtype::kF8E8M0Fnu;
++    case F4E2M1FN:
++      return rime::xla_wire::Dtype::kF4E2M1Fn;
++#else
 +    case F8E8M0FNU:
 +      return rime::xla_wire::Dtype::kU8;
++#endif
 +#endif
 +    default:
 +      return absl::UnimplementedError(
@@ -5689,8 +5781,12 @@ index 0000000..61dd928
 +  }
 +  if (shape.has_layout()) {
 +    const Layout& layout = shape.layout();
++    const int64_t elem_bits = layout.element_size_in_bits();
++    const bool valid_elem_bits =
++        elem_bits == 0 ||
++        (shape.element_type() == F4E2M1FN && elem_bits == 4);
 +    if (!IsDeviceMemorySpace(layout.memory_space()) ||
-+        !layout.tiles().empty() || layout.element_size_in_bits() != 0 ||
++        !layout.tiles().empty() || !valid_elem_bits ||
 +        layout.tail_padding_alignment_in_elements() != 1) {
 +      return absl::UnimplementedError(absl::StrCat(
 +          "Rime requires unpadded device memory layout, got ",

@@ -1700,5 +1700,16 @@ class IOCallbackTest(jtu.JaxTestCase):
         self.assertIn("stablehlo.recv", dbg_mlir)
         self.assertIn("is_host_transfer = true", dbg_mlir)
 
+        def f_print(x):
+          jax.debug.print("x={}", x)
+          return x + 1.0
+
+        lowered_print = jax.jit(f_print).trace(
+            jax.ShapeDtypeStruct((2,), jnp.float32)
+        ).lower(lowering_platforms=(platform,))
+        print_mlir = lowered_print.as_text()
+        self.assertIn("stablehlo.send", print_mlir)
+        self.assertIn("is_host_transfer = true", print_mlir)
+
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())

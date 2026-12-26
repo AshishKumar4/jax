@@ -171,7 +171,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2733 @@
+@@ -0,0 +1,2886 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -330,9 +330,14 @@ index 0000000..fc2ebb0
 +  const int64_t memory_space =
 +      base.has_layout() ? base.layout().memory_space()
 +                        : Layout::kDefaultMemorySpace;
++  const int64_t elem_bits =
++      base.has_layout() ? base.layout().element_size_in_bits() : 0;
 +  if (minor_to_major.empty()) {
 +    LayoutUtil::SetToDefaultLayout(&out);
 +    out.mutable_layout()->set_memory_space(memory_space);
++    if (elem_bits != 0) {
++      out.mutable_layout()->set_element_size_in_bits(elem_bits);
++    }
 +    return out;
 +  }
 +  if (static_cast<int64_t>(minor_to_major.size()) != out.dimensions().size()) {
@@ -347,6 +352,9 @@ index 0000000..fc2ebb0
 +  }
 +  *out.mutable_layout() = LayoutUtil::MakeLayout(m2m);
 +  out.mutable_layout()->set_memory_space(memory_space);
++  if (elem_bits != 0) {
++    out.mutable_layout()->set_element_size_in_bits(elem_bits);
++  }
 +  ABSL_RETURN_IF_ERROR(LayoutUtil::ValidateLayoutInShape(out));
 +  return out;
 +}
@@ -1016,23 +1024,111 @@ index 0000000..fc2ebb0
 +                           std::move(prepared.result_shape)};
 +}
 +
++struct DeclinedComposite {
++  std::string name;
++  std::string reason;
++};
++
++void AppendJsonString(std::string& out, absl::string_view s) {
++  out.push_back('"');
++  static constexpr char kHex[] = "0123456789abcdef";
++  for (unsigned char c : s) {
++    switch (c) {
++      case '"':
++        out.append("\\\"");
++        break;
++      case '\\':
++        out.append("\\\\");
++        break;
++      case '\b':
++        out.append("\\b");
++        break;
++      case '\f':
++        out.append("\\f");
++        break;
++      case '\n':
++        out.append("\\n");
++        break;
++      case '\r':
++        out.append("\\r");
++        break;
++      case '\t':
++        out.append("\\t");
++        break;
++      default:
++        if (c < 0x20) {
++          out.append("\\u00");
++          out.push_back(kHex[c >> 4]);
++          out.push_back(kHex[c & 0x0f]);
++        } else {
++          out.push_back(static_cast<char>(c));
++        }
++        break;
++    }
++  }
++  out.push_back('"');
++}
++
++void RecordDeclinedComposites(HloModule* module,
++                              const std::vector<DeclinedComposite>& declined) {
++  if (module == nullptr || declined.empty()) {
++    return;
++  }
++  std::string json;
++  json.push_back('[');
++  for (size_t i = 0; i < declined.size(); ++i) {
++    if (i > 0) {
++      json.push_back(',');
++    }
++    json.append("{\"name\":");
++    AppendJsonString(json, declined[i].name);
++    json.append(",\"reason\":");
++    AppendJsonString(json, declined[i].reason);
++    json.push_back('}');
++  }
++  json.push_back(']');
++  FrontendAttributes attrs = module->frontend_attributes();
++  auto& entry = (*attrs.mutable_map())["rime.declined"];
++  if (entry.size() >= 2 && entry.front() == '[' && entry.back() == ']') {
++    entry.pop_back();
++    if (entry.size() > 1) entry.push_back(',');
++    entry.append(json.data() + 1, json.size() - 1);
++  } else {
++    entry = std::move(json);
++  }
++  module->set_frontend_attributes(std::move(attrs));
++}
++
 +absl::StatusOr<bool> TryRewriteRimeComposite(
 +    HloComputation* computation, HloCallInstruction* call,
 +    const rime::xla_wire::RimeXlaApi& api,
 +    const rime::xla_wire::DeviceTarget& target,
-+    absl::flat_hash_set<const HloInstruction*>& removed) {
++    absl::flat_hash_set<const HloInstruction*>& removed,
++    std::vector<DeclinedComposite>* declined = nullptr) {
 +  if (!IsRimeCompositeCall(call)) {
 +    return false;
 +  }
++  const bool admitted_at_trace =
++      call->get_frontend_attribute("output_dims").has_value();
++  auto record_decline = [&](absl::string_view name, absl::string_view reason) {
++    if (declined != nullptr && admitted_at_trace) {
++      declined->push_back(
++          {std::string(name),
++           reason.empty() ? std::string("declined") : std::string(reason)});
++    }
++  };
 +  if (call->HasSideEffect()) {
-+    VLOG(2) << "Rime declined side-effecting composite "
-+            << *call->get_frontend_attribute("composite.name");
++    const std::string name = *call->get_frontend_attribute("composite.name");
++    VLOG(2) << "Rime declined side-effecting composite " << name;
++    record_decline(name, "side_effect");
 +    return false;
 +  }
 +
 +  ABSL_ASSIGN_OR_RETURN(std::optional<CompositeMetadata> maybe_meta,
 +                        ParseRimeCompositeMetadata(call));
 +  if (!maybe_meta.has_value()) {
++    record_decline(*call->get_frontend_attribute("composite.name"),
++                   "invalid_metadata");
 +    return false;
 +  }
 +  const std::string composite_name = std::move(maybe_meta->name);
@@ -1408,6 +1504,7 @@ index 0000000..fc2ebb0
 +  Shape out_shape;
 +  rime::xla_wire::RegionPlanResponse resp;
 +  bool accepted = false;
++  std::string decline_reason;
 +  for (FusionCandidate& cand : candidates) {
 +    // Reject any candidate whose extra operand aliases an instruction in the
 +    // consumed chain (e.g. `y = gemm + bias; out = y + y` or `gemm + gemm`),
@@ -1442,6 +1539,9 @@ index 0000000..fc2ebb0
 +        build_plan_request(cand_operands, cand_shape, cand.attrs,
 +                           cand.inplace_acc));
 +    if (!maybe_req.has_value()) {
++      if (cand.fused_chain.empty()) {
++        decline_reason = "unsupported_shape_or_dtype";
++      }
 +      continue;
 +    }
 +
@@ -1461,12 +1561,16 @@ index 0000000..fc2ebb0
 +    if (status == RIME_XLA_STATUS_DECLINED) {
 +      VLOG(2) << "Rime declined candidate on " << composite_name << " (fused="
 +              << cand.fused_chain.size() << "): " << err;
++      if (cand.fused_chain.empty()) {
++        decline_reason = std::move(err);
++      }
 +      continue;
 +    }
 +    return rime_bridge::RimeStatusToAbslStatus(status, "rime_xla_plan_region",
 +                                               err);
 +  }
 +  if (!accepted) {
++    record_decline(composite_name, decline_reason);
 +    return false;
 +  }
 +
@@ -2803,11 +2907,12 @@ index 0000000..fc2ebb0
 +  return changed;
 +}
 +
-+}  // namespace
-+
-+absl::StatusOr<bool> RimeCompositeRewriter::RewriteComputation(
-+    HloComputation* computation, bool allow_graph_fusion) {
-+  if (!device_description_.gpu_compute_capability().IsCuda()) {
++absl::StatusOr<bool> RewriteRimeCompositesInComputation(
++    HloComputation* computation,
++    const stream_executor::DeviceDescription& device_description,
++    uint16_t driver_ptx_major, uint16_t driver_ptx_minor,
++    std::vector<DeclinedComposite>* declined) {
++  if (!device_description.gpu_compute_capability().IsCuda()) {
 +    return false;
 +  }
 +  bool has_composite = false;
@@ -2817,9 +2922,7 @@ index 0000000..fc2ebb0
 +      break;
 +    }
 +  }
-+  const bool may_fuse =
-+      allow_graph_fusion && ComputationHasFusionAnchor(computation);
-+  if (!has_composite && !may_fuse) {
++  if (!has_composite) {
 +    return false;
 +  }
 +  const rime_bridge::RimeXlaApiLoadResult loaded =
@@ -2828,22 +2931,12 @@ index 0000000..fc2ebb0
 +  if (loaded.api == nullptr) {
 +    return false;
 +  }
-+  if (!has_composite && loaded.api->rewrite_computation == nullptr) {
-+    return false;
-+  }
 +  ABSL_ASSIGN_OR_RETURN(rime::xla_wire::DeviceTarget target,
 +                        rime_bridge::DeviceTargetFromDescription(
-+                            device_description_, driver_ptx_major_,
-+                            driver_ptx_minor_));
++                            device_description, driver_ptx_major,
++                            driver_ptx_minor));
 +
 +  bool changed = false;
-+  if (may_fuse && loaded.api->rewrite_computation != nullptr) {
-+    ABSL_ASSIGN_OR_RETURN(
-+        bool fused,
-+        TryRewriteComputationWithRimeFusion(computation, *loaded.api, target));
-+    changed |= fused;
-+  }
-+
 +  absl::flat_hash_set<const HloInstruction*> removed;
 +  for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
 +    if (removed.contains(instruction)) {
@@ -2854,14 +2947,37 @@ index 0000000..fc2ebb0
 +      ABSL_ASSIGN_OR_RETURN(
 +          bool rewrote,
 +          TryRewriteRimeComposite(computation, call, *loaded.api, target,
-+                                  removed));
++                                  removed, declined));
 +      changed |= rewrote;
 +    }
 +  }
 +  return changed;
 +}
 +
-+absl::StatusOr<bool> RimeCompositeRewriter::RunImpl(
++}  // namespace
++
++absl::StatusOr<bool> RimeFusionRewriter::RewriteComputation(
++    HloComputation* computation) {
++  if (!device_description_.gpu_compute_capability().IsCuda()) {
++    return false;
++  }
++  if (!ComputationHasFusionAnchor(computation)) {
++    return false;
++  }
++  const rime_bridge::RimeXlaApiLoadResult loaded =
++      rime_bridge::LoadRimeXlaApi();
++  ABSL_RETURN_IF_ERROR(loaded.status);
++  if (loaded.api == nullptr || loaded.api->rewrite_computation == nullptr) {
++    return false;
++  }
++  ABSL_ASSIGN_OR_RETURN(rime::xla_wire::DeviceTarget target,
++                        rime_bridge::DeviceTargetFromDescription(
++                            device_description_, driver_ptx_major_,
++                            driver_ptx_minor_));
++  return TryRewriteComputationWithRimeFusion(computation, *loaded.api, target);
++}
++
++absl::StatusOr<bool> RimeFusionRewriter::RunImpl(
 +    HloModule* module,
 +    const absl::flat_hash_set<absl::string_view>& execution_threads) {
 +  // Never run plain-HLO graph fusion inside a composite's portable fallback
@@ -2896,10 +3012,47 @@ index 0000000..fc2ebb0
 +  bool changed = false;
 +  for (HloComputation* computation :
 +       module->MakeNonfusionComputations(execution_threads)) {
-+    const bool allow_fusion = !skip_fusion_comps.contains(computation);
-+    ABSL_ASSIGN_OR_RETURN(bool result,
-+                          RewriteComputation(computation, allow_fusion));
++    if (skip_fusion_comps.contains(computation)) {
++      continue;
++    }
++    ABSL_ASSIGN_OR_RETURN(bool result, RewriteComputation(computation));
 +    changed |= result;
++  }
++  return changed;
++}
++
++absl::StatusOr<bool> RimeCompositeRewriter::RewriteComputation(
++    HloComputation* computation) {
++  std::vector<DeclinedComposite> declined;
++  ABSL_ASSIGN_OR_RETURN(
++      bool changed,
++      RewriteRimeCompositesInComputation(computation, device_description_,
++                                         driver_ptx_major_, driver_ptx_minor_,
++                                         &declined));
++  if (!declined.empty()) {
++    RecordDeclinedComposites(computation->parent(), declined);
++    changed = true;
++  }
++  return changed;
++}
++
++absl::StatusOr<bool> RimeCompositeRewriter::RunImpl(
++    HloModule* module,
++    const absl::flat_hash_set<absl::string_view>& execution_threads) {
++  bool changed = false;
++  std::vector<DeclinedComposite> declined;
++  for (HloComputation* computation :
++       module->MakeNonfusionComputations(execution_threads)) {
++    ABSL_ASSIGN_OR_RETURN(
++        bool result,
++        RewriteRimeCompositesInComputation(computation, device_description_,
++                                           driver_ptx_major_, driver_ptx_minor_,
++                                           &declined));
++    changed |= result;
++  }
++  if (!declined.empty()) {
++    RecordDeclinedComposites(module, declined);
++    changed = true;
 +  }
 +  return changed;
 +}
@@ -2910,7 +3063,7 @@ new file mode 100644
 index 0000000..c147636
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,86 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -2935,6 +3088,36 @@ index 0000000..c147636
 +
 +namespace xla::gpu {
 +
++// Rewrites post-SPMD plain HLO subgraphs and composable `rime.*` hook regions
++// into layout-constrained `"__rime$kernel"` custom calls via Stage 5 graph
++// fusion (`rime_xla_rewrite_computation`). Kept as its own pass separate from
++// `RimeCompositeRewriter` so callers can disable Stage 5 auto-fusion via
++// `xla_disable_hlo_passes=rime-fusion-rewriter` without disabling explicit
++// `rime.*` composites.
++class RimeFusionRewriter : public HloModulePass {
++ public:
++  explicit RimeFusionRewriter(
++      stream_executor::DeviceDescription device_description,
++      uint16_t driver_ptx_major = 0, uint16_t driver_ptx_minor = 0)
++      : device_description_(std::move(device_description)),
++        driver_ptx_major_(driver_ptx_major),
++        driver_ptx_minor_(driver_ptx_minor) {}
++
++  absl::string_view name() const override { return "rime-fusion-rewriter"; }
++
++  absl::StatusOr<bool> RewriteComputation(HloComputation* computation);
++
++ protected:
++  absl::StatusOr<bool> RunImpl(
++      HloModule* module,
++      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
++
++ private:
++  stream_executor::DeviceDescription device_description_;
++  uint16_t driver_ptx_major_ = 0;
++  uint16_t driver_ptx_minor_ = 0;
++};
++
 +// Rewrites post-SPMD `stablehlo.composite` calls whose `composite.name` starts
 +// with `"rime."` into layout-constrained `"__rime$kernel"` custom calls by
 +// consulting `librime_xla.a` under the active CUDA PTX ISA ceiling. Declined
@@ -2951,8 +3134,7 @@ index 0000000..c147636
 +
 +  absl::string_view name() const override { return "rime-composite-rewriter"; }
 +
-+  absl::StatusOr<bool> RewriteComputation(HloComputation* computation,
-+                                          bool allow_graph_fusion = true);
++  absl::StatusOr<bool> RewriteComputation(HloComputation* computation);
 +
 + protected:
 +  absl::StatusOr<bool> RunImpl(
@@ -2982,7 +3164,7 @@ index ef7bbdb..6ddc2f5 100644
  #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
  #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
  #include "xla/backends/gpu/target_lowering/target_constants.h"
-@@ -162,6 +164,78 @@ class MatmulBfloat16Support : public FloatSupport {
+@@ -162,6 +164,86 @@ class MatmulBfloat16Support : public FloatSupport {
  
  }  // namespace
  
@@ -3026,15 +3208,16 @@ index ef7bbdb..6ddc2f5 100644
 +    HloPassPipeline* pipeline, const HloModule& hlo_module,
 +    const GpuTargetConfig& gpu_target_config,
 +    se::StreamExecutor* absl_nullable stream_exec) {
-+  bool run_rewriter = ModuleHasRimeComposite(hlo_module);
-+  if (!run_rewriter && ModuleHasRimeFusionAnchor(hlo_module)) {
++  const bool has_composite = ModuleHasRimeComposite(hlo_module);
++  bool run_fusion = false;
++  if (has_composite || ModuleHasRimeFusionAnchor(hlo_module)) {
 +    const rime_bridge::RimeXlaApiLoadResult loaded =
 +        rime_bridge::LoadRimeXlaApi();
 +    ABSL_RETURN_IF_ERROR(loaded.status);
-+    run_rewriter =
++    run_fusion =
 +        loaded.api != nullptr && loaded.api->rewrite_computation != nullptr;
 +  }
-+  if (!run_rewriter) {
++  if (!has_composite && !run_fusion) {
 +    return absl::OkStatus();
 +  }
 +  // Use this NVPTXCompiler's actual CompilationProvider (preserving live-device
@@ -3045,9 +3228,16 @@ index ef7bbdb..6ddc2f5 100644
 +      GetCompilationProvider(hlo_module.config().debug_options(), stream_exec));
 +  ABSL_ASSIGN_OR_RETURN(auto ptx_ceiling,
 +                        rime_bridge::QueryPtxIsaCeiling(*provider));
-+  pipeline->AddPass<RimeCompositeRewriter>(gpu_target_config.device_description,
-+                                           ptx_ceiling.first,
-+                                           ptx_ceiling.second);
++  if (run_fusion) {
++    pipeline->AddPass<RimeFusionRewriter>(gpu_target_config.device_description,
++                                          ptx_ceiling.first,
++                                          ptx_ceiling.second);
++  }
++  if (has_composite) {
++    pipeline->AddPass<RimeCompositeRewriter>(
++        gpu_target_config.device_description, ptx_ceiling.first,
++        ptx_ceiling.second);
++  }
 +  return absl::OkStatus();
 +}
 +

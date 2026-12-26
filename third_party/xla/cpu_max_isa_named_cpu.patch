@@ -1,0 +1,112 @@
+diff --git a/xla/backends/cpu/codegen/cpu_features.cc b/xla/backends/cpu/codegen/cpu_features.cc
+--- a/xla/backends/cpu/codegen/cpu_features.cc
++++ b/xla/backends/cpu/codegen/cpu_features.cc
+@@ -25,8 +25,11 @@ limitations under the License.
+ #include "absl/strings/match.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/strings/string_view.h"
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringMap.h"  // IWYU pragma: keep
++#include "llvm/ADT/StringRef.h"
+ #include "llvm/TargetParser/Host.h"
++#include "llvm/TargetParser/X86TargetParser.h"
+ #include "tsl/platform/cpu_info.h"
+ #include "xla/tsl/platform/logging.h"
+ 
+@@ -220,11 +223,27 @@ DetectedMachineAttributes DetectMachineAttributes(
+   bool no_feature_constraint =
+       !max_feature.has_value() ||
+       !(tsl::port::IsX86CPU() || tsl::port::IsAarch64CPU());
++  // An x86 host that has `max_feature` compiles for the CPU named after it
++  // (`CpuTargetFromMaxFeature`), so of its own features it keeps that CPU's: a
++  // vendor's extras (SSE4a) and later ones of the same width (AVX-VNNI) would
++  // make another target, and other code, of each host the limit makes alike.
++  const bool compiles_for_named_cpu = max_feature.has_value() &&
++                                      tsl::port::IsX86CPU() &&
++                                      tsl::port::TestCPUFeature(*max_feature);
++  llvm::SmallVector<llvm::StringRef> named_cpu_features;
++  if (compiles_for_named_cpu) {
++    absl::string_view cpu = CpuTargetFromMaxFeature(*max_feature);
++    llvm::X86::getFeaturesForCPU(llvm::StringRef(cpu.data(), cpu.size()),
++                                 named_cpu_features);
++  }
+   for (const auto& [feature, enabled] : llvm::sys::getHostCPUFeatures()) {
+     absl::string_view feature_view(feature.data(), feature.size());
+     bool should_enable =
+-        enabled && (no_feature_constraint ||
+-                    ShouldEnableCpuFeature(feature_view, *max_feature));
++        enabled &&
++        (no_feature_constraint ||
++         ShouldEnableCpuFeature(feature_view, *max_feature)) &&
++        (!compiles_for_named_cpu ||
++         absl::c_linear_search(named_cpu_features, llvm::StringRef(feature)));
+     result.features.push_back(
+         absl::StrCat(should_enable ? "+" : "-", feature_view));
+     result.num_filtered_features += (should_enable != enabled);
+diff --git a/xla/backends/cpu/codegen/cpu_features.h b/xla/backends/cpu/codegen/cpu_features.h
+--- a/xla/backends/cpu/codegen/cpu_features.h
++++ b/xla/backends/cpu/codegen/cpu_features.h
+@@ -49,7 +49,8 @@ struct DetectedMachineAttributes {
+ // Detects the machine attributes of the current machine.
+ //
+ // If `max_feature` is provided, the returned attributes will be filtered
+-// according to the maximum allowed CPU feature.
++// according to the maximum allowed CPU feature: on an x86 host that has it, to
++// the features of the CPU named after it (`CpuTargetFromMaxFeature`).
+ DetectedMachineAttributes DetectMachineAttributes(
+     std::optional<tsl::port::CPUFeature> max_feature);
+ 
+diff --git a/xla/backends/cpu/target_machine_options_test.cc b/xla/backends/cpu/target_machine_options_test.cc
+--- a/xla/backends/cpu/target_machine_options_test.cc
++++ b/xla/backends/cpu/target_machine_options_test.cc
+@@ -19,10 +19,13 @@ limitations under the License.
+ #include <gtest/gtest.h>
+ 
+ #include "absl/status/status.h"
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringMap.h"
+ #include "llvm/ADT/StringRef.h"
+ #include "llvm/TargetParser/Host.h"
+ #include "llvm/TargetParser/Triple.h"
++#include "llvm/TargetParser/X86TargetParser.h"
+ #include "tsl/platform/cpu_info.h"
+ #include "xla/debug_options_flags.h"
+ #include "xla/service/cpu/executable.pb.h"
+@@ -223,6 +226,36 @@ TEST(TargetMachineOptionsTest, DefaultMaxIsaCapsToNeonOnAArch64) {
+             TargetMachineOptions(explicit_neon));
+ }
+ 
++// Every host that has AVX2 compiles for one target under it, so a program one
++// host compiled is the program another would.
++TEST(TargetMachineOptionsTest, MaxIsaOnX86LeavesTheNamedCpusFeaturesAlone) {
++  if (!tsl::port::IsX86CPU() ||
++      !tsl::port::TestCPUFeature(tsl::port::CPUFeature::AVX2)) {
++    GTEST_SKIP() << "This test is for x86 CPUs with AVX2.";
++  }
++  DebugOptions avx2;
++  avx2.set_xla_cpu_max_isa("AVX2");
++  TargetMachineOptions options(avx2);
++
++  llvm::SmallVector<llvm::StringRef> haswell;
++  llvm::X86::getFeaturesForCPU("haswell", haswell);
++  for (const auto& feature : options.enabled_features()) {
++    EXPECT_THAT(haswell, testing::Contains(llvm::StringRef(feature)));
++  }
++  EXPECT_THAT(options.enabled_features(), testing::Contains("avx2"));
++  EXPECT_THAT(options.enabled_features(), testing::Contains("fma"));
++
++  // The host's features beyond them are disabled, and it is then named so.
++  llvm::StringMap<bool> host = llvm::sys::getHostCPUFeatures();
++  for (const auto& [feature, enabled] : host) {
++    if (enabled && !llvm::is_contained(haswell, feature)) {
++      EXPECT_THAT(options.disabled_features(),
++                  testing::Contains(feature.str()));
++      EXPECT_EQ(options.cpu(), "haswell");
++    }
++  }
++}
++
+ }  // namespace
+ }  // namespace cpu
+ }  // namespace xla

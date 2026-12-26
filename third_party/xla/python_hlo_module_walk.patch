@@ -19,13 +19,15 @@ index c27cbbae..e584515a 100644
    def sequence(self, arg: HloComputation, /) -> list[HloInstruction]: ...
    def set_sequence(
        self, arg0: HloComputation, arg1: Sequence[HloInstruction], /
-@@ -618,6 +621,9 @@ class HloModule:
+@@ -618,6 +621,11 @@ class HloModule:
        min_backend_config_size: int = ...,
    ) -> bytes: ...
    def from_serialized_hlo_module_proto(self) -> HloModule: ...
 +  def entry_computation(self) -> HloComputation: ...
 +  def input_output_alias_proto(self) -> bytes: ...
 +  def buffer_donor_proto(self) -> bytes: ...
++  @property
++  def frontend_attributes(self) -> dict[str, str]: ...
    def computations(self) -> list[HloComputation]: ...
    def make_nonfusion_computations(self) -> list[HloComputation]: ...
    @property
@@ -59,7 +61,7 @@ index 85297bfa..bfccd46c 100644
        .def("sequence",
             [](const ScheduleWrapper& s, const ComputationWrapper& c)
                 -> std::vector<std::shared_ptr<InstructionWrapper>> {
-@@ -1045,6 +1057,27 @@ NB_MODULE(_hlo, m) {
+@@ -1045,6 +1057,36 @@ NB_MODULE(_hlo, m) {
             nb::arg("min_backend_config_size") = 0)
        .def("from_serialized_hlo_module_proto",
             xla::ValueOrThrowWrapper(HloModuleFromSerializedProto))
@@ -84,6 +86,15 @@ index 85297bfa..bfccd46c 100644
 +                 m->buffer_donor_config().ToProto().SerializeAsString();
 +             return nb::bytes(serialized.data(), serialized.size());
 +           })
++      .def_prop_ro(
++          "frontend_attributes",
++          [](const std::shared_ptr<HloModule> m) {
++            nb::dict out;
++            for (const auto& [k, v] : m->frontend_attributes().map()) {
++              out[nb::str(k.data(), k.size())] = nb::str(v.data(), v.size());
++            }
++            return out;
++          })
        .def("computations",
             [](const std::shared_ptr<HloModule> m)
                 -> std::vector<std::shared_ptr<ComputationWrapper>> {
