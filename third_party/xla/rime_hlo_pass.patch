@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,3001 @@
+@@ -0,0 +1,3009 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -435,6 +435,12 @@ index 0000000..fc2ebb0
 +  std::optional<std::string> ann =
 +      inst->get_frontend_attribute("_xla_stream_annotation");
 +  return ann.has_value() && absl::StartsWith(*ann, "locality_domain");
++}
++
++bool HasRimeNoFusionAttr(const HloInstruction* inst) {
++  std::optional<std::string> opt =
++      inst->get_frontend_attribute("rime_no_fusion");
++  return opt.has_value() && (*opt == "1" || *opt == "true");
 +}
 +
 +const rime::xla_wire::NamedAttr* FindAttr(
@@ -2199,6 +2205,7 @@ index 0000000..fc2ebb0
 +        inst->control_predecessors().empty() &&
 +        inst->control_successors().empty() &&
 +        !HasLocalityDomainStreamAnnotation(inst) &&
++        !HasRimeNoFusionAttr(inst) &&
 +        shape_allowed_for_rime(inst->shape());
 +
 +    if (pure_unconstrained) {
@@ -2614,6 +2621,7 @@ index 0000000..fc2ebb0
 +          !inst->control_predecessors().empty() ||
 +          !inst->control_successors().empty() ||
 +          HasLocalityDomainStreamAnnotation(inst) ||
++          HasRimeNoFusionAttr(inst) ||
 +          !SamePlacementAndAttrs(anchor, inst)) {
 +        safe_region = false;
 +        break;
