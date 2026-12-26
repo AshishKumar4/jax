@@ -13,36 +13,33 @@ diff --git a/xla/backends/cpu/codegen/cpu_features.cc b/xla/backends/cpu/codegen
  #include "tsl/platform/cpu_info.h"
  #include "xla/tsl/platform/logging.h"
  
-@@ -220,11 +223,27 @@ DetectedMachineAttributes DetectMachineAttributes(
+@@ -220,6 +223,24 @@ DetectedMachineAttributes DetectMachineAttributes(
    bool no_feature_constraint =
        !max_feature.has_value() ||
        !(tsl::port::IsX86CPU() || tsl::port::IsAarch64CPU());
 +  // An x86 host that has `max_feature` compiles for the CPU named after it
-+  // (`CpuTargetFromMaxFeature`), so of its own features it keeps that CPU's: a
-+  // vendor's extras (SSE4a) and later ones of the same width (AVX-VNNI) would
-+  // make another target, and other code, of each host the limit makes alike.
-+  const bool compiles_for_named_cpu = max_feature.has_value() &&
-+                                      tsl::port::IsX86CPU() &&
-+                                      tsl::port::TestCPUFeature(*max_feature);
-+  llvm::SmallVector<llvm::StringRef> named_cpu_features;
-+  if (compiles_for_named_cpu) {
++  // (`CpuTargetFromMaxFeature`), so emit only that named CPU's own features
++  // rather than negating host features such as `64bit` that `getFeaturesForCPU`
++  // omits (negating `64bit` aborts LLVM on an x86_64 triple).
++  if (max_feature.has_value() && tsl::port::IsX86CPU() &&
++      tsl::port::TestCPUFeature(*max_feature)) {
 +    absl::string_view cpu = CpuTargetFromMaxFeature(*max_feature);
++    llvm::SmallVector<llvm::StringRef> named_cpu_features;
 +    llvm::X86::getFeaturesForCPU(llvm::StringRef(cpu.data(), cpu.size()),
 +                                 named_cpu_features);
++    for (llvm::StringRef feature : named_cpu_features) {
++      absl::string_view feature_view(feature.data(), feature.size());
++      bool should_enable = ShouldEnableCpuFeature(feature_view, *max_feature);
++      result.features.push_back(
++          absl::StrCat(should_enable ? "+" : "-", feature_view));
++    }
++    result.num_filtered_features = 1;
++    absl::c_sort(result.features);
++    return result;
 +  }
    for (const auto& [feature, enabled] : llvm::sys::getHostCPUFeatures()) {
      absl::string_view feature_view(feature.data(), feature.size());
      bool should_enable =
--        enabled && (no_feature_constraint ||
--                    ShouldEnableCpuFeature(feature_view, *max_feature));
-+        enabled &&
-+        (no_feature_constraint ||
-+         ShouldEnableCpuFeature(feature_view, *max_feature)) &&
-+        (!compiles_for_named_cpu ||
-+         absl::c_linear_search(named_cpu_features, llvm::StringRef(feature)));
-     result.features.push_back(
-         absl::StrCat(should_enable ? "+" : "-", feature_view));
-     result.num_filtered_features += (should_enable != enabled);
 diff --git a/xla/backends/cpu/codegen/cpu_features.h b/xla/backends/cpu/codegen/cpu_features.h
 --- a/xla/backends/cpu/codegen/cpu_features.h
 +++ b/xla/backends/cpu/codegen/cpu_features.h
@@ -73,12 +70,12 @@ diff --git a/xla/backends/cpu/target_machine_options_test.cc b/xla/backends/cpu/
  #include "tsl/platform/cpu_info.h"
  #include "xla/debug_options_flags.h"
  #include "xla/service/cpu/executable.pb.h"
-@@ -223,6 +226,36 @@ TEST(TargetMachineOptionsTest, DefaultMaxIsaCapsToNeonOnAArch64) {
+@@ -223,6 +226,35 @@ TEST(TargetMachineOptionsTest, DefaultMaxIsaCapsToNeonOnAArch64) {
              TargetMachineOptions(explicit_neon));
  }
  
 +// Every host that has AVX2 compiles for one target under it, so a program one
-+// host compiled is the program another would.
++// host compiled is the program another would, without disabling 64-bit mode.
 +TEST(TargetMachineOptionsTest, MaxIsaOnX86LeavesTheNamedCpusFeaturesAlone) {
 +  if (!tsl::port::IsX86CPU() ||
 +      !tsl::port::TestCPUFeature(tsl::port::CPUFeature::AVX2)) {
@@ -88,6 +85,7 @@ diff --git a/xla/backends/cpu/target_machine_options_test.cc b/xla/backends/cpu/
 +  avx2.set_xla_cpu_max_isa("AVX2");
 +  TargetMachineOptions options(avx2);
 +
++  EXPECT_EQ(options.cpu(), "haswell");
 +  llvm::SmallVector<llvm::StringRef> haswell;
 +  llvm::X86::getFeaturesForCPU("haswell", haswell);
 +  for (const auto& feature : options.enabled_features()) {
@@ -95,14 +93,15 @@ diff --git a/xla/backends/cpu/target_machine_options_test.cc b/xla/backends/cpu/
 +  }
 +  EXPECT_THAT(options.enabled_features(), testing::Contains("avx2"));
 +  EXPECT_THAT(options.enabled_features(), testing::Contains("fma"));
++  EXPECT_THAT(options.disabled_features(),
++              testing::Not(testing::Contains("64bit")));
 +
-+  // The host's features beyond them are disabled, and it is then named so.
++  // Host-only features beyond the named CPU are not enabled.
 +  llvm::StringMap<bool> host = llvm::sys::getHostCPUFeatures();
 +  for (const auto& [feature, enabled] : host) {
 +    if (enabled && !llvm::is_contained(haswell, feature)) {
-+      EXPECT_THAT(options.disabled_features(),
-+                  testing::Contains(feature.str()));
-+      EXPECT_EQ(options.cpu(), "haswell");
++      EXPECT_THAT(options.enabled_features(),
++                  testing::Not(testing::Contains(feature.str())));
 +    }
 +  }
 +}
