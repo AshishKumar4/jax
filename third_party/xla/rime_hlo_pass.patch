@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,2957 @@
+@@ -0,0 +1,2977 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -379,6 +379,16 @@ index 0000000..fc2ebb0
 +  return !a->has_sharding() || a->sharding() == b->sharding();
 +}
 +
++// Per-op telemetry and output-dimension metadata stamped by frontends onto
++// individual composite calls does not constrain execution placement/streams
++// and must not block Stage 5 fusion with surrounding plain HLO or sibling
++// composites.
++bool IsPerOpMetadataFrontendAttribute(absl::string_view key) {
++  return key == "output_dims" || key == "dew_model_flops" ||
++         key == "dew_hardware_flops" || key == "dew_bounded" ||
++         key == "dew_unsized" || key == "dew_launch";
++}
++
 +absl::flat_hash_map<std::string, std::string> NonCompositeFrontendAttributes(
 +    const HloInstruction* inst) {
 +  absl::flat_hash_map<std::string, std::string> attrs;
@@ -393,15 +403,25 @@ index 0000000..fc2ebb0
 +  return attrs;
 +}
 +
-+bool SameNonCompositeFrontendAttributes(const HloInstruction* a,
-+                                        const HloInstruction* b) {
-+  return NonCompositeFrontendAttributes(a) == NonCompositeFrontendAttributes(b);
++absl::flat_hash_map<std::string, std::string> PlacementFrontendAttributes(
++    const HloInstruction* inst) {
++  absl::flat_hash_map<std::string, std::string> attrs;
++  if (!inst->has_frontend_attributes()) {
++    return attrs;
++  }
++  for (const auto& [k, v] : inst->frontend_attributes().map()) {
++    if (!absl::StartsWith(k, kCompositeAttrPrefix) &&
++        !IsPerOpMetadataFrontendAttribute(k)) {
++      attrs.emplace(k, v);
++    }
++  }
++  return attrs;
 +}
 +
 +bool SamePlacementAndAttrs(const HloInstruction* ref,
 +                           const HloInstruction* other) {
 +  return SameSharding(ref, other) &&
-+         SameNonCompositeFrontendAttributes(ref, other);
++         PlacementFrontendAttributes(ref) == PlacementFrontendAttributes(other);
 +}
 +
 +bool HasLocalityDomainStreamAnnotation(const HloInstruction* inst) {
