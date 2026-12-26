@@ -1,0 +1,468 @@
+diff --git a/xla/stream_executor/cuda/cuda_executor.cc b/xla/stream_executor/cuda/cuda_executor.cc
+index 7640a71..5374c16 100644
+--- a/xla/stream_executor/cuda/cuda_executor.cc
++++ b/xla/stream_executor/cuda/cuda_executor.cc
+@@ -2496,8 +2496,9 @@ absl::StatusOr<const CudaKernel*> CudaExecutor::GetCudaKernel(
+ 
+ absl::StatusOr<TensorMap> CudaExecutor::CreateTensorMap(
+     const TmaDescriptor& tma_desc, void* global_address) {
+-  ABSL_ASSIGN_OR_RETURN(CUtensorMapDataType data_type,
+-                        GetTensorMapDataType(tma_desc.element_size()));
++  ABSL_ASSIGN_OR_RETURN(
++      CUtensorMapDataType data_type,
++      GetTensorMapDataType(tma_desc.element_size(), tma_desc.data_type()));
+   CUtensorMapSwizzle swizzle = GetTensorMapSwizzle(tma_desc.swizzle());
+   CUtensorMapL2promotion l2_promotion =
+       GetTensorMapL2Promotion(tma_desc.l2_promotion());
+diff --git a/xla/stream_executor/cuda/tma_util.cc b/xla/stream_executor/cuda/tma_util.cc
+index 02c6381..687e694 100644
+--- a/xla/stream_executor/cuda/tma_util.cc
++++ b/xla/stream_executor/cuda/tma_util.cc
+@@ -23,7 +23,38 @@ limitations under the License.
+ 
+ namespace stream_executor::gpu {
+ 
+-absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(int element_size) {
++absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(
++    int element_size, TmaDescriptor::TmaDataType data_type) {
++  switch (data_type) {
++    case TmaDescriptor::TmaDataType::kAuto:
++      break;
++    case TmaDescriptor::TmaDataType::kUint8:
++      return CU_TENSOR_MAP_DATA_TYPE_UINT8;
++    case TmaDescriptor::TmaDataType::kUint16:
++      return CU_TENSOR_MAP_DATA_TYPE_UINT16;
++    case TmaDescriptor::TmaDataType::kUint32:
++      return CU_TENSOR_MAP_DATA_TYPE_UINT32;
++    case TmaDescriptor::TmaDataType::kInt32:
++      return CU_TENSOR_MAP_DATA_TYPE_INT32;
++    case TmaDescriptor::TmaDataType::kUint64:
++      return CU_TENSOR_MAP_DATA_TYPE_UINT64;
++    case TmaDescriptor::TmaDataType::kInt64:
++      return CU_TENSOR_MAP_DATA_TYPE_INT64;
++    case TmaDescriptor::TmaDataType::kFloat16:
++      return CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
++    case TmaDescriptor::TmaDataType::kFloat32:
++      return CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
++    case TmaDescriptor::TmaDataType::kFloat64:
++      return CU_TENSOR_MAP_DATA_TYPE_FLOAT64;
++    case TmaDescriptor::TmaDataType::kBFloat16:
++      return CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
++    case TmaDescriptor::TmaDataType::kFloat32Ftz:
++      return CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ;
++    case TmaDescriptor::TmaDataType::kTFloat32:
++      return CU_TENSOR_MAP_DATA_TYPE_TFLOAT32;
++    case TmaDescriptor::TmaDataType::kTFloat32Ftz:
++      return CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ;
++  }
+   switch (element_size) {
+     case 1:
+       return CU_TENSOR_MAP_DATA_TYPE_UINT8;
+diff --git a/xla/stream_executor/cuda/tma_util.h b/xla/stream_executor/cuda/tma_util.h
+index 8e32e1b..750a522 100644
+--- a/xla/stream_executor/cuda/tma_util.h
++++ b/xla/stream_executor/cuda/tma_util.h
+@@ -22,7 +22,9 @@ limitations under the License.
+ 
+ namespace stream_executor::gpu {
+ 
+-absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(int element_size);
++absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(
++    int element_size,
++    TmaDescriptor::TmaDataType data_type = TmaDescriptor::TmaDataType::kAuto);
+ 
+ CUtensorMapSwizzle GetTensorMapSwizzle(TmaDescriptor::TmaSwizzle swizzle);
+ 
+diff --git a/xla/stream_executor/cuda/tma_util_test.cc b/xla/stream_executor/cuda/tma_util_test.cc
+index 72d796a..46a5276 100644
+--- a/xla/stream_executor/cuda/tma_util_test.cc
++++ b/xla/stream_executor/cuda/tma_util_test.cc
+@@ -35,6 +35,15 @@ TEST(TmaUtilTest, GetTensorMapDataTypeReturnsCorrectDataType) {
+               absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_UINT32));
+   EXPECT_THAT(GetTensorMapDataType(8),
+               absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_UINT64));
++  EXPECT_THAT(
++      GetTensorMapDataType(4, TmaDescriptor::TmaDataType::kFloat32),
++      absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_FLOAT32));
++  EXPECT_THAT(
++      GetTensorMapDataType(2, TmaDescriptor::TmaDataType::kBFloat16),
++      absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16));
++  EXPECT_THAT(
++      GetTensorMapDataType(2, TmaDescriptor::TmaDataType::kFloat16),
++      absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_FLOAT16));
+ }
+ 
+ TEST(TmaUtilTest, GetTensorMapDataTypeFailsGracefully) {
+diff --git a/xla/stream_executor/gpu/tma_metadata.cc b/xla/stream_executor/gpu/tma_metadata.cc
+index cb54875..b46142d 100644
+--- a/xla/stream_executor/gpu/tma_metadata.cc
++++ b/xla/stream_executor/gpu/tma_metadata.cc
+@@ -201,13 +201,53 @@ absl::Status ValidateElementStrides(
+   return absl::OkStatus();
+ }
+ 
++absl::Status ValidateDataType(int element_byte_width,
++                              TmaDescriptor::TmaDataType data_type) {
++  int expected_width = 0;
++  switch (data_type) {
++    case TmaDescriptor::TmaDataType::kAuto:
++      return absl::OkStatus();
++    case TmaDescriptor::TmaDataType::kUint8:
++      expected_width = 1;
++      break;
++    case TmaDescriptor::TmaDataType::kUint16:
++    case TmaDescriptor::TmaDataType::kFloat16:
++    case TmaDescriptor::TmaDataType::kBFloat16:
++      expected_width = 2;
++      break;
++    case TmaDescriptor::TmaDataType::kUint32:
++    case TmaDescriptor::TmaDataType::kInt32:
++    case TmaDescriptor::TmaDataType::kFloat32:
++    case TmaDescriptor::TmaDataType::kFloat32Ftz:
++    case TmaDescriptor::TmaDataType::kTFloat32:
++    case TmaDescriptor::TmaDataType::kTFloat32Ftz:
++      expected_width = 4;
++      break;
++    case TmaDescriptor::TmaDataType::kUint64:
++    case TmaDescriptor::TmaDataType::kInt64:
++    case TmaDescriptor::TmaDataType::kFloat64:
++      expected_width = 8;
++      break;
++    default:
++      return absl::InvalidArgumentError(
++          absl::StrFormat("unsupported data_type: %d",
++                          static_cast<int>(data_type)));
++  }
++  if (expected_width != element_byte_width) {
++    return absl::InvalidArgumentError(absl::StrFormat(
++        "TMA data_type %d requires element_byte_width %d, got %d",
++        static_cast<int>(data_type), expected_width, element_byte_width));
++  }
++  return absl::OkStatus();
++}
++
+ absl::StatusOr<TmaDescriptor> TmaDescriptor::Create(
+     absl::Span<const uint64_t> global_dims,
+     absl::Span<const uint64_t> global_strides,
+     absl::Span<const uint32_t> box_dims,
+     absl::Span<const uint32_t> element_strides, int element_byte_width,
+     TmaInterleave interleave, TmaSwizzle swizzle, TmaL2Promotion l2_promotion,
+-    TmaFloatOobFill float_oob_fill) {
++    TmaFloatOobFill float_oob_fill, TmaDataType data_type) {
+   // Validate each of the parameters as documented here:
+   // https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html
+ 
+@@ -216,6 +256,7 @@ absl::StatusOr<TmaDescriptor> TmaDescriptor::Create(
+     return absl::InvalidArgumentError(
+         absl::StrFormat("unsupported element size: %d", element_byte_width));
+   }
++  ABSL_RETURN_IF_ERROR(ValidateDataType(element_byte_width, data_type));
+ 
+   ABSL_RETURN_IF_ERROR(ValidateRank(global_dims, global_strides, box_dims,
+                                     element_strides, interleave));
+@@ -230,7 +271,7 @@ absl::StatusOr<TmaDescriptor> TmaDescriptor::Create(
+ 
+   return TmaDescriptor(global_dims, global_strides, box_dims, element_strides,
+                        element_byte_width, interleave, swizzle, l2_promotion,
+-                       float_oob_fill);
++                       float_oob_fill, data_type);
+ }
+ 
+ TmaDescriptor::TmaDescriptor(absl::Span<const uint64_t> global_dims,
+@@ -239,7 +280,8 @@ TmaDescriptor::TmaDescriptor(absl::Span<const uint64_t> global_dims,
+                              absl::Span<const uint32_t> element_strides,
+                              int element_size, TmaInterleave interleave,
+                              TmaSwizzle swizzle, TmaL2Promotion l2_promotion,
+-                             TmaFloatOobFill float_oob_fill)
++                             TmaFloatOobFill float_oob_fill,
++                             TmaDataType data_type)
+     : element_size_(element_size),
+       global_dims_(global_dims.begin(), global_dims.end()),
+       global_strides_(global_strides.begin(), global_strides.end()),
+@@ -248,18 +290,19 @@ TmaDescriptor::TmaDescriptor(absl::Span<const uint64_t> global_dims,
+       interleave_(interleave),
+       swizzle_(swizzle),
+       l2_promotion_(l2_promotion),
+-      float_oob_fill_(float_oob_fill) {}
++      float_oob_fill_(float_oob_fill),
++      data_type_(data_type) {}
+ 
+ std::string TmaDescriptor::ToString() const {
+   return absl::StrFormat(
+       "TmaDescriptor{element_size: %d, global_dims: {%s}, "
+       "global_strides: {%s}, box_dims: {%s}, element_strides: {%s}, "
+       "interleave: %d, swizzle: %d, l2_promotion: %d, "
+-      "float_oob_fill: %d}",
++      "float_oob_fill: %d, data_type: %d}",
+       element_size_, absl::StrJoin(global_dims_, ","),
+       absl::StrJoin(global_strides_, ","), absl::StrJoin(box_dims_, ","),
+       absl::StrJoin(element_strides_, ","), interleave_, swizzle_,
+-      l2_promotion_, float_oob_fill_);
++      l2_promotion_, float_oob_fill_, data_type_);
+ }
+ 
+ TmaDescriptorProto TmaDescriptor::ToProto() const {
+@@ -324,6 +367,51 @@ TmaDescriptorProto TmaDescriptor::ToProto() const {
+       break;
+   }
+ 
++  switch (data_type_) {
++    case TmaDataType::kAuto:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_AUTO);
++      break;
++    case TmaDataType::kUint8:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_UINT8);
++      break;
++    case TmaDataType::kUint16:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_UINT16);
++      break;
++    case TmaDataType::kUint32:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_UINT32);
++      break;
++    case TmaDataType::kInt32:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_INT32);
++      break;
++    case TmaDataType::kUint64:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_UINT64);
++      break;
++    case TmaDataType::kInt64:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_INT64);
++      break;
++    case TmaDataType::kFloat16:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_FLOAT16);
++      break;
++    case TmaDataType::kFloat32:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_FLOAT32);
++      break;
++    case TmaDataType::kFloat64:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_FLOAT64);
++      break;
++    case TmaDataType::kBFloat16:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_BFLOAT16);
++      break;
++    case TmaDataType::kFloat32Ftz:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_FLOAT32_FTZ);
++      break;
++    case TmaDataType::kTFloat32:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_TFLOAT32);
++      break;
++    case TmaDataType::kTFloat32Ftz:
++      proto.set_data_type(TmaDescriptorProto::DATA_TYPE_TFLOAT32_FTZ);
++      break;
++  }
++
+   return proto;
+ }
+ 
+@@ -436,9 +524,59 @@ absl::StatusOr<TmaDescriptor> TmaDescriptor::FromProto(
+   absl::InlinedVector<uint32_t, kMaximumSupportedRank> element_strides(
+       proto.element_strides().begin(), proto.element_strides().end());
+ 
++  TmaDataType data_type;
++  switch (proto.data_type()) {
++    case TmaDescriptorProto::DATA_TYPE_AUTO:
++      data_type = TmaDataType::kAuto;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_UINT8:
++      data_type = TmaDataType::kUint8;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_UINT16:
++      data_type = TmaDataType::kUint16;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_UINT32:
++      data_type = TmaDataType::kUint32;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_INT32:
++      data_type = TmaDataType::kInt32;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_UINT64:
++      data_type = TmaDataType::kUint64;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_INT64:
++      data_type = TmaDataType::kInt64;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_FLOAT16:
++      data_type = TmaDataType::kFloat16;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_FLOAT32:
++      data_type = TmaDataType::kFloat32;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_FLOAT64:
++      data_type = TmaDataType::kFloat64;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_BFLOAT16:
++      data_type = TmaDataType::kBFloat16;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_FLOAT32_FTZ:
++      data_type = TmaDataType::kFloat32Ftz;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_TFLOAT32:
++      data_type = TmaDataType::kTFloat32;
++      break;
++    case TmaDescriptorProto::DATA_TYPE_TFLOAT32_FTZ:
++      data_type = TmaDataType::kTFloat32Ftz;
++      break;
++    default:
++      return absl::InvalidArgumentError(
++          absl::StrFormat("unsupported data_type: %d", proto.data_type()));
++  }
++
+   return TmaDescriptor::Create(
+       global_dims, global_strides, box_dims, element_strides,
+-      proto.element_size(), interleave, swizzle, l2_promotion, float_oob_fill);
++      proto.element_size(), interleave, swizzle, l2_promotion, float_oob_fill,
++      data_type);
+ }
+ 
+ TmaMetadataProto TmaMetadata::ToProto() const {
+diff --git a/xla/stream_executor/gpu/tma_metadata.h b/xla/stream_executor/gpu/tma_metadata.h
+index 31a255c..b1896be 100644
+--- a/xla/stream_executor/gpu/tma_metadata.h
++++ b/xla/stream_executor/gpu/tma_metadata.h
+@@ -80,6 +80,27 @@ class TmaDescriptor {
+     kNanRequestZeroFma,
+   };
+ 
++  // Explicit CUDA tensor-map element data type. `kAuto` preserves legacy
++  // byte-width inference (UINT8/UINT16/UINT32/UINT64); explicit typed values
++  // are required for typed TMA reductions such as `cp.reduce.async.bulk.tensor`
++  // FP32 add.
++  enum class TmaDataType {
++    kAuto = 0,
++    kUint8,
++    kUint16,
++    kUint32,
++    kInt32,
++    kUint64,
++    kInt64,
++    kFloat16,
++    kFloat32,
++    kFloat64,
++    kBFloat16,
++    kFloat32Ftz,
++    kTFloat32,
++    kTFloat32Ftz,
++  };
++
+   // Constructs TmaDescriptor to be used at runtime.
+   static absl::StatusOr<TmaDescriptor> Create(
+       absl::Span<const uint64_t> global_dims,
+@@ -89,7 +110,8 @@ class TmaDescriptor {
+       TmaInterleave interleave = TmaInterleave::kNone,
+       TmaSwizzle swizzle = TmaSwizzle::kNone,
+       TmaL2Promotion l2_promotion = TmaL2Promotion::kNone,
+-      TmaFloatOobFill float_oob_fill = TmaFloatOobFill::kNone);
++      TmaFloatOobFill float_oob_fill = TmaFloatOobFill::kNone,
++      TmaDataType data_type = TmaDataType::kAuto);
+ 
+   // Returns a string with all TmaDescriptor fields within.
+   std::string ToString() const;
+@@ -130,6 +152,9 @@ class TmaDescriptor {
+   // out-of-bound elements.
+   TmaFloatOobFill float_oob_fill() const { return float_oob_fill_; }
+ 
++  // Explicit tensor-map data type (`kAuto` infers UINT* from `element_size()`).
++  TmaDataType data_type() const { return data_type_; }
++
+   TmaDescriptorProto ToProto() const;
+   static absl::StatusOr<TmaDescriptor> FromProto(
+       const TmaDescriptorProto& proto);
+@@ -140,7 +165,8 @@ class TmaDescriptor {
+                 absl::Span<const uint32_t> box_dims,
+                 absl::Span<const uint32_t> element_strides, int element_size,
+                 TmaInterleave interleave, TmaSwizzle swizzle,
+-                TmaL2Promotion l2_promotion, TmaFloatOobFill float_oob_fill);
++                TmaL2Promotion l2_promotion, TmaFloatOobFill float_oob_fill,
++                TmaDataType data_type);
+ 
+   // Element size in bytes of the tensor. Can be 1, 2, 4, 8.
+   int element_size_;
+@@ -174,6 +200,9 @@ class TmaDescriptor {
+   // out-of-bound elements.
+   TmaFloatOobFill float_oob_fill_;
+ 
++  // Explicit tensor-map data type (`kAuto` infers UINT* from `element_size_`).
++  TmaDataType data_type_;
++
+   friend bool operator==(const TmaDescriptor&, const TmaDescriptor&) = default;
+ };
+ 
+diff --git a/xla/stream_executor/gpu/tma_metadata.proto b/xla/stream_executor/gpu/tma_metadata.proto
+index 043bbca..8fd0c28 100644
+--- a/xla/stream_executor/gpu/tma_metadata.proto
++++ b/xla/stream_executor/gpu/tma_metadata.proto
+@@ -43,6 +43,23 @@ message TmaDescriptorProto {
+     FLOAT_OOB_FILL_NAN_REQUEST_ZERO_FMA = 1;
+   }
+ 
++  enum TmaDataType {
++    DATA_TYPE_AUTO = 0;
++    DATA_TYPE_UINT8 = 1;
++    DATA_TYPE_UINT16 = 2;
++    DATA_TYPE_UINT32 = 3;
++    DATA_TYPE_INT32 = 4;
++    DATA_TYPE_UINT64 = 5;
++    DATA_TYPE_INT64 = 6;
++    DATA_TYPE_FLOAT16 = 7;
++    DATA_TYPE_FLOAT32 = 8;
++    DATA_TYPE_FLOAT64 = 9;
++    DATA_TYPE_BFLOAT16 = 10;
++    DATA_TYPE_FLOAT32_FTZ = 11;
++    DATA_TYPE_TFLOAT32 = 12;
++    DATA_TYPE_TFLOAT32_FTZ = 13;
++  }
++
+   int64 element_size = 1;
+   repeated int64 global_dims = 2;
+   repeated int64 global_strides = 3;
+@@ -52,6 +69,7 @@ message TmaDescriptorProto {
+   TmaSwizzle swizzle = 7;
+   TmaL2Promotion l2_promotion = 8;
+   TmaFloatOobFill float_oob_fill = 9;
++  TmaDataType data_type = 10;
+ }
+ 
+ message TmaMetadataProto {
+diff --git a/xla/stream_executor/gpu/tma_metadata_test.cc b/xla/stream_executor/gpu/tma_metadata_test.cc
+index b5bc1f7..602593a 100644
+--- a/xla/stream_executor/gpu/tma_metadata_test.cc
++++ b/xla/stream_executor/gpu/tma_metadata_test.cc
+@@ -409,5 +409,38 @@ TEST(TmaMetadataTest, ProtoSerializationDeserialization) {
+   EXPECT_THAT(metadata.ToProto(), EqualsProto(metadata_proto));
+ }
+ 
++TEST(TmaMetadataTest, ExplicitDataTypeValidationAndProtoRoundTrip) {
++  ASSERT_OK_AND_ASSIGN(
++      TmaDescriptor f32_desc,
++      TmaDescriptor::Create(
++          /*global_dims=*/{64, 64},
++          /*global_strides=*/{256},
++          /*box_dims=*/{16, 16},
++          /*element_strides=*/{1, 1},
++          /*element_byte_width=*/4, TmaDescriptor::TmaInterleave::kNone,
++          TmaDescriptor::TmaSwizzle::kNone,
++          TmaDescriptor::TmaL2Promotion::kNone,
++          TmaDescriptor::TmaFloatOobFill::kNone,
++          TmaDescriptor::TmaDataType::kFloat32));
++  EXPECT_EQ(f32_desc.data_type(), TmaDescriptor::TmaDataType::kFloat32);
++  TmaDescriptorProto proto = f32_desc.ToProto();
++  EXPECT_EQ(proto.data_type(), TmaDescriptorProto::DATA_TYPE_FLOAT32);
++  ASSERT_OK_AND_ASSIGN(TmaDescriptor roundtrip, TmaDescriptor::FromProto(proto));
++  EXPECT_EQ(roundtrip, f32_desc);
++
++  EXPECT_THAT(
++      TmaDescriptor::Create(
++          /*global_dims=*/{64, 64},
++          /*global_strides=*/{128},
++          /*box_dims=*/{16, 16},
++          /*element_strides=*/{1, 1},
++          /*element_byte_width=*/2, TmaDescriptor::TmaInterleave::kNone,
++          TmaDescriptor::TmaSwizzle::kNone,
++          TmaDescriptor::TmaL2Promotion::kNone,
++          TmaDescriptor::TmaFloatOobFill::kNone,
++          TmaDescriptor::TmaDataType::kFloat32),
++      absl_testing::StatusIs(StatusCode::kInvalidArgument));
++}
++
+ }  // namespace
+ }  // namespace stream_executor::gpu

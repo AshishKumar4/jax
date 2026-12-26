@@ -532,7 +532,7 @@ new file mode 100644
 index 0000000..bec1e12
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,939 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -652,6 +652,41 @@ index 0000000..bec1e12
 +    default:
 +      return absl::InternalError(
 +          absl::StrCat("Unknown Rime TMA float OOB fill tag ", value));
++  }
++}
++
++absl::StatusOr<se::gpu::TmaDescriptor::TmaDataType> ToTmaDataType(
++    uint8_t value) {
++  switch (value) {
++    case 0:
++      return se::gpu::TmaDescriptor::TmaDataType::kUint8;
++    case 1:
++      return se::gpu::TmaDescriptor::TmaDataType::kUint16;
++    case 2:
++      return se::gpu::TmaDescriptor::TmaDataType::kUint32;
++    case 3:
++      return se::gpu::TmaDescriptor::TmaDataType::kInt32;
++    case 4:
++      return se::gpu::TmaDescriptor::TmaDataType::kUint64;
++    case 5:
++      return se::gpu::TmaDescriptor::TmaDataType::kInt64;
++    case 6:
++      return se::gpu::TmaDescriptor::TmaDataType::kFloat16;
++    case 7:
++      return se::gpu::TmaDescriptor::TmaDataType::kFloat32;
++    case 8:
++      return se::gpu::TmaDescriptor::TmaDataType::kFloat64;
++    case 9:
++      return se::gpu::TmaDescriptor::TmaDataType::kBFloat16;
++    case 10:
++      return se::gpu::TmaDescriptor::TmaDataType::kFloat32Ftz;
++    case 11:
++      return se::gpu::TmaDescriptor::TmaDataType::kTFloat32;
++    case 12:
++      return se::gpu::TmaDescriptor::TmaDataType::kTFloat32Ftz;
++    default:
++      return absl::InternalError(
++          absl::StrCat("Unknown Rime TMA data_type tag ", value));
 +  }
 +}
 +
@@ -1364,12 +1399,13 @@ index 0000000..bec1e12
 +                            ToTmaL2Promotion(td.l2_promotion));
 +      ABSL_ASSIGN_OR_RETURN(const auto oob_fill,
 +                            ToTmaFloatOobFill(td.float_oob_fill));
++      ABSL_ASSIGN_OR_RETURN(const auto data_type, ToTmaDataType(td.data_type));
 +      ABSL_ASSIGN_OR_RETURN(
 +          se::gpu::TmaDescriptor se_desc,
 +          se::gpu::TmaDescriptor::Create(
 +              td.global_dims, td.global_strides, td.box_dims,
 +              td.element_strides, static_cast<int>(td.element_byte_width),
-+              interleave, swizzle, l2_promotion, oob_fill));
++              interleave, swizzle, l2_promotion, oob_fill, data_type));
 +      tma_metadata.arg_index_to_tma_info.emplace(pos, std::move(se_desc));
 +    }
 +
@@ -1525,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,3860 @@
+@@ -0,0 +1,3865 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -3012,6 +3048,11 @@ index 0000000..9d7de5d
 +    EXPECT_EQ(
 +        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
 +        3);
++    for (const auto& [arg_idx, tma_proto] :
++         proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info()) {
++      EXPECT_EQ(tma_proto.data_type(),
++                stream_executor::gpu::TmaDescriptorProto::DATA_TYPE_BFLOAT16);
++    }
 +  }
 +
 +  constexpr absl::string_view kGemmHlo = R"(

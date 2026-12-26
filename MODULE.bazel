@@ -388,6 +388,11 @@ archive_override(
         # use), returning an error naming the bind address instead of SIGSEGV (Dew row 20351).
         # Delete when upstream XLA fixes DistributedRuntimeService bind-failure teardown.
         "//third_party:xla/distributed_service_bind_failure.patch",
+        # Carry explicit CUDA CUtensorMapDataType on stream_executor::gpu::TmaDescriptor (default
+        # kAuto preserves legacy byte-width inference) so typed TMA reductions such as FP32 BULK
+        # dQ add encode CU_TENSOR_MAP_DATA_TYPE_FLOAT32 instead of UINT32. Delete when upstream
+        # XLA TmaDescriptor carries explicit data types.
+        "//third_party:xla/tma_descriptor_data_type.patch",
         # `xla_cpu_max_isa` left an x86 host its own features beyond the stated one's (AMD's SSE4a, AVX-VNNI and VAES
         # under AVX2), and one that has nothing wider its own CPU name, so hosts it makes alike compiled for targets
         # of their own, and no program one kept was another's (Dew row 20257). A host that has the ISA keeps the
