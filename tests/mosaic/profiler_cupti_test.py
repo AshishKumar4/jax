@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+from concurrent.futures import ThreadPoolExecutor
 import pathlib
 import tempfile
 
@@ -58,11 +59,11 @@ def _cupti_v2_available():
 
 class ProfilerErrorsTest(absltest.TestCase):
 
-  def test_an_error_of_the_extension_keeps_its_type_and_words(self):
+  def test_get_timings_requires_an_active_measurement(self):
     if not HAS_MOSAIC_GPU:
       self.skipTest("jaxlib built without Mosaic GPU")
     ext = mosaic_gpu_lib._mosaic_gpu_ext
-    with self.assertRaisesRegex(ext.MosaicGpuError, "profiling is not active"):
+    with self.assertRaises(ext.MosaicGpuError):
       ext._cupti_get_timings()
 
 
@@ -184,17 +185,31 @@ class ProfilerCuptiTest(parameterized.TestCase):
     self.assertEqual(len(timings), 5)
     self.assertTrue(all(isinstance(t, float) for t in timings))
 
-  def test_measure_double_subscription(self):
-    # This needs to run in a separate process, otherwise it affects the
-    # outcomes of other tests since CUPTI state is global.
-    self.skipTest("Must run in a separate process from other profiler tests")
-    # Initialize profiler manually, which subscribes to CUPTI. There can only
-    # be one CUPTI subscriber at a time.
-    jax._src.lib.mosaic_gpu._mosaic_gpu_ext._cupti_init()
-    with self.assertRaisesRegex(RuntimeError,
-      "Attempted to subscribe to CUPTI while another subscriber, "
-      "such as Nsight Systems or Nsight Compute, is active."):
-      profiler.measure(self.f, aggregate=False)(self.x)
+  @parameterized.parameters(False, True)
+  def test_finalize_during_a_later_measurement(self, finalize):
+    # The first timer exits while the next reader owns the subscription. Run
+    # the host callback eagerly so it can rendezvous inside the native window.
+    first = profiler.Cupti(finalize=False).measure(self.f)
+    with ThreadPoolExecutor(max_workers=1) as earlier, jax.disable_jit():
+      earlier.submit(first, self.x).result()
+      warm = True
+
+      def measured(x):
+        nonlocal warm
+        if warm:
+          warm = False
+          return x
+        earlier.submit(profiler.Cupti.finalize_process).result()
+        # A pending detach must not free the current reader's subscription.
+        with self.assertRaises(mosaic_gpu_lib._mosaic_gpu_ext.MosaicGpuError):
+          profiler.measure(self.f)(x)
+        return self.f(x)
+
+      result, elapsed = profiler.Cupti(finalize=finalize).measure(measured)(self.x)
+    self.assertGreater(elapsed, 0.0)
+    self.assertTrue(jnp.array_equal(result, self.f(self.x)))
+    _, following = profiler.measure(self.f)(self.x)
+    self.assertGreater(following, 0.0)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 from typing import Literal, overload
 import warnings
 
@@ -49,6 +50,13 @@ else:
     """Raised when CUPTI's subscription is held by another subscriber."""
 
 
+# One native CUPTI subscriber per process. None means idle. While a reader
+# owns it, only its teardown may finalize, including on behalf of an earlier
+# timer. The lock covers the two native transitions, never the measured call.
+_cupti_lock = threading.Lock()
+_finalize_on_exit: bool | None = None
+
+
 # ruff: noqa: F405
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Cupti:
@@ -65,19 +73,26 @@ class Cupti:
       f = jax.jit(f)
 
     def wrapper(*args, **kwargs):
+      global _finalize_on_exit
       if mosaic_gpu_lib is None:
         raise RuntimeError("CUPTI profiling is not supported on this platform")
 
       jax.block_until_ready(f(*args, **kwargs))  # Warmup.
       ext = mosaic_gpu_lib._mosaic_gpu_ext
-      ext._cupti_init()
+      with _cupti_lock:
+        ext._cupti_init()
+        _finalize_on_exit = self.finalize
       try:
         all_results = [f(*args, **kwargs) for _ in range(iterations)]
         for r in all_results:
           jax.block_until_ready(r)
         results = all_results[0]
       finally:
-        timings = ext._cupti_get_timings(self.finalize)
+        with _cupti_lock:
+          try:
+            timings = ext._cupti_get_timings(_finalize_on_exit)
+          finally:
+            _finalize_on_exit = None
       if not timings:
         return results, None
 
@@ -106,12 +121,18 @@ class Cupti:
 
   @staticmethod
   def finalize_process():
-    """Detaches CUPTI from the process, as a finalizing measurement does, so
-    another subscriber may take its one subscription: after measurements that
-    did not finalize (``finalize=False``), with none running."""
+    """Detach CUPTI after non-finalizing measurements.
+
+    If a later reader is active, it performs the detach when it finishes.
+    """
+    global _finalize_on_exit
     if mosaic_gpu_lib is None:
       raise RuntimeError("CUPTI profiling is not supported on this platform")
-    mosaic_gpu_lib._mosaic_gpu_ext._cupti_finalize()
+    with _cupti_lock:
+      if _finalize_on_exit is None:
+        mosaic_gpu_lib._mosaic_gpu_ext._cupti_finalize()
+      else:
+        _finalize_on_exit = True
 
 @overload
 def measure[T, **P](
