@@ -57,9 +57,10 @@ def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[C
 
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
           snapshot: Path | None = None) -> int:
-    """`cell`'s wheels. SNAPSHOT is the disk cache a hosted cell restores on an empty machine and keeps for the next:
-    Bazel's record of the actions that filled it goes with it, as an output base that outlives its build holds one.
-    Without the record Bazel hashes each action's whole input tree to ask the disk cache for it."""
+    """`cell`'s wheels. SNAPSHOT is the disk cache a hosted cell restores on an empty machine and keeps for the next.
+    What an output base that outlives its build knows of the actions that filled it goes with it: Bazel's action
+    cache, without which it hashes each action's whole input tree to ask the disk cache for it, and the links
+    among its outputs, which Bazel takes that record's word for and no cache holds."""
     machine = platform.machine()
     started = time.monotonic()
     path = tree.parent / cell.name
@@ -86,10 +87,9 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 f"--python_version={cell.python}", f"--bazel_options=--config={config}",
                 *(f"--bazel_options={option}" for option in options))
             if snapshot:
-                base = subprocess.check_output([bazel, "info", "output_base"], cwd=path, stderr=output, text=True)
-                record, kept = Path(base.strip(), "action_cache"), snapshot / "action_cache"
-                if kept.exists():
-                    shutil.copytree(kept, record)
+                base = subprocess.check_output([bazel, "info", "output_base"], cwd=path, stderr=output, text=True).strip()
+                if (record := snapshot / "output_base.tar").exists():
+                    subprocess.run(["tar", "-xf", record, "-C", base], check=True)
             targets = ["//jaxlib/tools:" + name.replace("cuda", f"cuda{cell.cuda}").replace("-", "_") + "_wheel"
                        for name in cell.wheels]
             run(bazel, "build", f"--jobs={jobs}", f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
@@ -106,8 +106,9 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
             shutil.rmtree(path)
     if snapshot:
-        shutil.rmtree(kept, ignore_errors=True)
-        shutil.copytree(record, kept)
+        kept = subprocess.check_output(["find", "action_cache", "execroot/_main/bazel-out", "(", "-type", "l", "-o",
+                                        "-path", "action_cache/*", "-type", "f", ")", "-print0"], cwd=base)
+        subprocess.run(["tar", "--null", "--files-from=-", "-cf", record], cwd=base, input=kept, check=True)
     elapsed = round(time.monotonic() - started)
     print(f"{cell.name} completed in {elapsed}s", flush=True)
     for line in log.read_text(errors="replace").splitlines():

@@ -97,7 +97,8 @@ jobs:
           tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/cache.tar.zst" disk
           rm "$RUNNER_TEMP/cache.tar.zst"
           cd "$RUNNER_TEMP/disk"
-          find ac cas -type f -printf '%p:%s\0' | sort -z > ../restored.actions
+          rm -rf action_cache  # SEED
+          (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
       - name: Build
         id: build
         run: |
@@ -137,7 +138,7 @@ jobs:
           # Bazel touches the files it reads, so compare their content-addressed keys.
           # If every compiled action was present, leave the existing R2 object alone.
           if [[ -f restored.actions ]]; then
-            (cd disk && find ac cas -type f -printf '%p:%s\0' | sort -z) > built.actions
+            (cd disk && ls && find ac cas -type f -printf '%p:%s\0' | sort -z) > built.actions
             if cmp -s restored.actions built.actions; then exit 0; fi
           fi
           # The hermetic downloads are already compressed and publicly cached. Only Bazel's
