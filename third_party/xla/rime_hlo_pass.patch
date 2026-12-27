@@ -1234,9 +1234,9 @@ index 0000000..fc2ebb0
 +  };
 +  std::vector<FusionCandidate> candidates;
 +
-+  const bool is_locality_domain =
-+      HasLocalityDomainStreamAnnotation(call) || HasRimeNoFusionAttr(call);
-+  if (!is_locality_domain &&
++  const bool is_locality_domain = HasLocalityDomainStreamAnnotation(call);
++  const bool can_fuse = !is_locality_domain && !HasRimeNoFusionAttr(call);
++  if (can_fuse &&
 +      (composite_name == "rime.gemm" || composite_name == "rime.grouped_gmm") &&
 +      version == 1 && !call->IsRoot() &&
 +      (call->user_count() == 1 || call->user_count() == 2) &&
@@ -1502,7 +1502,7 @@ index 0000000..fc2ebb0
 +        }
 +      }
 +    }
-+  } else if (!is_locality_domain && composite_name == "rime.grouped_tgmm" &&
++  } else if (can_fuse && composite_name == "rime.grouped_tgmm" &&
 +             version == 1 && !call->IsRoot() && call->user_count() == 1 &&
 +             call->control_predecessors().empty() &&
 +             call->control_successors().empty() && call->shape().IsArray() &&

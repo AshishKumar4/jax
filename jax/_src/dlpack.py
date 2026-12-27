@@ -396,10 +396,15 @@ def from_dlpack(
           )
       )
   )
-  if not same_device_and_memory and copy is not None and not copy:
+  if (
+      target_format is None
+      and not same_device_and_memory
+      and copy is not None
+      and not copy
+  ):
     raise ValueError(
-        f"Specified device={target_format or target_sharding or device} which "
-        f"requires a copy since the source is {repr(dlpack_device)} "
+        f"Specified device={target_sharding or device} which requires a copy "
+        f"since the source is {repr(dlpack_device)} "
         f"(memory_kind={'pinned_host' if is_pinned_host else 'device'!r}), "
         "however copy=False. Set copy=True or copy=None to perform the "
         "requested operation."
