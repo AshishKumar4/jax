@@ -141,7 +141,11 @@ def main() -> None:
     opts = [f"--disk_cache={args.cache}", "--repo_env=ML_WHEEL_TYPE=release",
             f"--repo_env=ML_WHEEL_VERSION_SUFFIX={args.suffix}"]
     if os.environ.get("DEW_PUBLIC_CACHE") == "1":
-        opts.append("--config=public_cache")
+        opts.extend(["--config=public_cache", "--remote_download_toplevel"])
+        if args.cell:
+            # The hosted builder publishes its wheels as release assets. Keeping another
+            # copy in the shared compiler cache would rewrite every snapshot on a version bump.
+            opts.append("--modify_execution_info=^BuildJaxWheel$=+no-cache")
     else:
         opts.append("--remote_cache=")
     if os.environ.get("DEW_PLUGIN_DEBUG") == "1":

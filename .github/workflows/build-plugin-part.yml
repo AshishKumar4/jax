@@ -66,6 +66,8 @@ jobs:
     needs: restore
     if: ${{ !cancelled() && (!inputs.cache || needs.restore.result == 'success') }}
     runs-on: ${{ inputs.runner }}
+    outputs:
+      changed: ${{ steps.snapshot.outputs.changed }}
     env:
       COMMIT: ${{ inputs.commit }}
       VERSION: ${{ inputs.version }}
@@ -93,6 +95,8 @@ jobs:
         run: |
           tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/cache.tar.zst" disk
           rm "$RUNNER_TEMP/cache.tar.zst"
+          cd "$RUNNER_TEMP/disk"
+          find ac cas -type f -printf '%p:%s\0' | sort -z > ../restored.actions
       - name: Build
         id: build
         run: |
@@ -117,15 +121,26 @@ jobs:
           retention-days: 3
           if-no-files-found: error
       - name: Keep this cell's action cache
+        id: snapshot
         if: inputs.cache
         run: |
           cd "$RUNNER_TEMP"
+          # Bazel touches the files it reads, so compare their content-addressed keys.
+          # If every compiled action was present, leave the existing R2 object alone.
+          if [[ -f restored.actions ]]; then
+            (cd disk && find ac cas -type f -printf '%p:%s\0' | sort -z) > built.actions
+            if cmp -s restored.actions built.actions; then
+              echo "No new Bazel actions"
+              exit 0
+            fi
+          fi
           # The hermetic downloads are already compressed and publicly cached. Only Bazel's
           # action cache owns the compiled inputs a later wheel can reuse.
           du -sh disk
           tar -cf - disk | zstd -T0 -1 -o next.tar.zst
+          echo "changed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: inputs.cache
+        if: steps.snapshot.outputs.changed == 'true'
         with:
           name: next-${{ inputs.cell }}
           path: ${{ runner.temp }}/next.tar.zst
@@ -135,7 +150,7 @@ jobs:
 
   persist:
     needs: build
-    if: ${{ !cancelled() && inputs.cache && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.changed == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
