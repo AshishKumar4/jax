@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,3055 @@
+@@ -0,0 +1,3065 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -2706,7 +2706,10 @@ index 0000000..fc2ebb0
 +    plan_req.composite_version = 1;
 +    plan_req.target = target;
 +    plan_req.attrs = rep.attrs;
-+    plan_req.has_inplace_accumulator = false;
++    const bool want_inplace_acc =
++        GetBoolAttr(plan_req.attrs, "accumulate", false) ||
++        GetBoolAttr(plan_req.attrs, "inplace", false);
++    plan_req.has_inplace_accumulator = want_inplace_acc;
 +    if (!ApplyDeterministicOpsPolicy(computation, plan_req.composite_name,
 +                                     plan_req.attrs)) {
 +      VLOG(2) << "Rime fusion skipped non-deterministic "
@@ -2881,6 +2884,13 @@ index 0000000..fc2ebb0
 +    std::string plan_err;
 +    RimeXlaStatus plan_status =
 +        rime::xla_wire::PlanRegion(api, plan_req, plan_resp, plan_err);
++    if (plan_status == RIME_XLA_STATUS_DECLINED && want_inplace_acc) {
++      plan_req.has_inplace_accumulator = false;
++      plan_resp = rime::xla_wire::RegionPlanResponse{};
++      plan_err.clear();
++      plan_status =
++          rime::xla_wire::PlanRegion(api, plan_req, plan_resp, plan_err);
++    }
 +    if (plan_status == RIME_XLA_STATUS_DECLINED) {
 +      VLOG(2) << "Rime plan_region declined fused " << rep.composite_name
 +              << ": " << plan_err;
@@ -3677,3 +3687,70 @@ index 89a517f..5e07f16 100644
    auto result = PadHelper(*this, GetPartitionedHlo(hlo->operand(0)),
                            GetPartitionedHlo(hlo->operand(1)).Replicate().hlo(),
                            hlo->padding_config(), hlo->shape(), hlo->sharding());
+diff --git a/xla/core/host_offloading/hlo_host_device_type_call_wrapper.cc b/xla/core/host_offloading/hlo_host_device_type_call_wrapper.cc
+--- a/xla/core/host_offloading/hlo_host_device_type_call_wrapper.cc
++++ b/xla/core/host_offloading/hlo_host_device_type_call_wrapper.cc
+@@ -31,6 +31,7 @@
+ #include "absl/log/log.h"
+ #include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
++#include "absl/strings/match.h"
+ #include "absl/strings/str_format.h"
+ #include "absl/strings/string_view.h"
+ #include "xla/core/host_offloading/annotate_host_compute_offload.h"
+@@ -769,20 +770,44 @@
+ 
+   ABSL_RETURN_IF_ERROR(
+       AnnotateHostComputeOffload().Run(module, execution_threads).status());
++  // Preserve device-side `rime.*` composites through host-offload inlining so
++  // Shardy/SPMD partitioning and post-SPMD Rime composite lowering keep them
++  // intact whenever host-offloaded parameters (e.g. host embeddings) are present.
++  auto is_device_rime_composite = [](const HloInstruction* instruction) {
++    if (instruction->opcode() != HloOpcode::kCall ||
++        !instruction->is_composite() ||
++        !instruction->has_frontend_attributes()) {
++      return false;
++    }
++    std::optional<std::string> name =
++        instruction->get_frontend_attribute("composite.name");
++    if (!name.has_value() || !absl::StartsWith(*name, "rime.")) {
++      return false;
++    }
++    return !host_offload_utils::ComputeTypeIsHost(instruction) &&
++           !absl::c_any_of(instruction->to_apply()->instructions(),
++                           host_offload_utils::ComputeTypeIsHost);
++  };
+   std::optional<std::function<CallInliner::InlineOverridePolicy(
+       const CallGraph&, const HloInstruction*)>>
+-      override_policy = std::nullopt;
+-  if (options_.inline_only_host_computations) {
+-    override_policy = [](const CallGraph& /*call_graph*/,
+-                         const HloInstruction* instruction) {
+-      if (host_offload_utils::ComputeTypeIsHost(instruction) ||
+-          absl::c_any_of(instruction->to_apply()->instructions(),
+-                         host_offload_utils::ComputeTypeIsHost)) {
++      override_policy = [inline_only_host =
++                             options_.inline_only_host_computations,
++                         is_device_rime_composite](
++                            const CallGraph& /*call_graph*/,
++                            const HloInstruction* instruction) {
++        if (is_device_rime_composite(instruction)) {
++          return CallInliner::InlineOverridePolicy::kProhibitInline;
++        }
++        if (inline_only_host) {
++          if (host_offload_utils::ComputeTypeIsHost(instruction) ||
++              absl::c_any_of(instruction->to_apply()->instructions(),
++                             host_offload_utils::ComputeTypeIsHost)) {
++            return CallInliner::InlineOverridePolicy::kAllowInline;
++          }
++          return CallInliner::InlineOverridePolicy::kProhibitInline;
++        }
+         return CallInliner::InlineOverridePolicy::kAllowInline;
+-      }
+-      return CallInliner::InlineOverridePolicy::kProhibitInline;
+-    };
+-  }
++      };
+   CallInliner call_inliner(
+       /*single_call_site=*/false, /*composites_to_preserve=*/{},
+       std::move(override_policy));
