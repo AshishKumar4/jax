@@ -1,0 +1,24 @@
+diff --git a/cc/impls/linux_aarch64_linux_aarch64/BUILD b/cc/impls/linux_aarch64_linux_aarch64/BUILD
+--- a/cc/impls/linux_aarch64_linux_aarch64/BUILD
++++ b/cc/impls/linux_aarch64_linux_aarch64/BUILD
+@@ -217,7 +217,7 @@
+         ],
+         "//conditions:default": [],
+     }),
+-    headers_parser = "@llvm_linux_x86_64//:clang",
++    headers_parser = "@llvm_linux_aarch64//:clang",
+     linker = "@llvm_linux_aarch64//:ld",
+     module_deps_scanner = "@llvm_linux_aarch64//:scan_deps",
+     strip_tool = "@llvm_linux_aarch64//:strip",
+diff --git a/cc/impls/linux_aarch64_linux_aarch64_cuda/BUILD b/cc/impls/linux_aarch64_linux_aarch64_cuda/BUILD
+--- a/cc/impls/linux_aarch64_linux_aarch64_cuda/BUILD
++++ b/cc/impls/linux_aarch64_linux_aarch64_cuda/BUILD
+@@ -265,7 +265,7 @@
+         ],
+         "//conditions:default": [],
+     }),
+-    headers_parser = "@llvm_linux_x86_64//:clang",
++    headers_parser = "@llvm_linux_aarch64//:clang",
+     linker = "@llvm_linux_aarch64//:ld",
+     module_deps_scanner = "@llvm_linux_aarch64//:scan_deps",
+     strip_tool = "@llvm_linux_aarch64//:strip",

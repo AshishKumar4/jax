@@ -56,7 +56,12 @@ archive_override(
     patch_strip = 1,
     # Its compiles' dependency files list every header they read (-MD), external repositories' included, so a kept
     # output base rebuilds what a changed header reaches (Dew row 6757).
-    patches = ["//third_party:rules_ml_toolchain/dependency_file.patch"],
+    patches = [
+        "//third_party:rules_ml_toolchain/dependency_file.patch",
+        # The aarch64 toolchain parses headers with its own clang: it named x86_64's, so each aarch64 build
+        # fetched and unpacked a second LLVM it cannot run. Delete when upstream names aarch64's.
+        "//third_party:rules_ml_toolchain/aarch64_headers_parser.patch",
+    ],
 )
 
 bazel_dep(name = "rime_xla", version = "0.0.6")
