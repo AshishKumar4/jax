@@ -55,7 +55,11 @@ def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[C
     return cells
 
 
-def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str]) -> int:
+def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
+          snapshot: Path | None = None) -> int:
+    """`cell`'s wheels. SNAPSHOT is the disk cache a hosted cell restores on an empty machine and keeps for the next:
+    Bazel's record of the actions that filled it goes with it, as an output base that outlives its build holds one.
+    Without the record Bazel hashes each action's whole input tree to ask the disk cache for it."""
     machine = platform.machine()
     started = time.monotonic()
     path = tree.parent / cell.name
@@ -81,6 +85,11 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 f"--wheels={','.join(cell.wheels)}", f"--cuda_major_version={cell.cuda}",
                 f"--python_version={cell.python}", f"--bazel_options=--config={config}",
                 *(f"--bazel_options={option}" for option in options))
+            if snapshot:
+                base = subprocess.check_output([bazel, "info", "output_base"], cwd=path, stderr=output, text=True)
+                record, kept = Path(base.strip(), "action_cache"), snapshot / "action_cache"
+                if kept.exists():
+                    shutil.copytree(kept, record)
             targets = ["//jaxlib/tools:" + name.replace("cuda", f"cuda{cell.cuda}").replace("-", "_") + "_wheel"
                        for name in cell.wheels]
             run(bazel, "build", f"--jobs={jobs}", f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
@@ -96,6 +105,9 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
             if status.returncode:
                 print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
             shutil.rmtree(path)
+    if snapshot:
+        shutil.rmtree(kept, ignore_errors=True)
+        shutil.copytree(record, kept)
     elapsed = round(time.monotonic() - started)
     print(f"{cell.name} completed in {elapsed}s", flush=True)
     for line in log.read_text(errors="replace").splitlines():
@@ -139,11 +151,12 @@ def main() -> None:
         if not cells:
             parser.error(f"no cell {args.cell} in this matrix")
     tree, out = Path.cwd(), args.out.resolve()
+    hosted = os.environ.get("DEW_PUBLIC_CACHE") == "1" and bool(args.cell)
     opts = [f"--disk_cache={args.cache}", "--repo_env=ML_WHEEL_TYPE=release",
             f"--repo_env=ML_WHEEL_VERSION_SUFFIX={args.suffix}"]
     if os.environ.get("DEW_PUBLIC_CACHE") == "1":
         opts.extend(["--config=public_cache", "--remote_download_toplevel"])
-        if args.cell:
+        if hosted:
             # The hosted builder publishes its wheels as release assets. Keeping another
             # copy in the shared compiler cache would rewrite every snapshot on a version bump.
             opts.append("--modify_execution_info=^BuildJaxWheel$=+no-cache")
@@ -155,8 +168,8 @@ def main() -> None:
     workers = min(len(cells), cores)
     with ThreadPoolExecutor(workers) as pool, (out / "builds.tsv").open("w") as log:
         print("python\tcuda\tseconds\texit", file=log)
-        builds = {cell: pool.submit(build, cell, tree, out, args.version, cores // workers, opts)
-                  for cell in cells}
+        builds = {cell: pool.submit(build, cell, tree, out, args.version, cores // workers, opts,
+                                    Path(args.cache) if hosted else None) for cell in cells}
         for cell, result in builds.items():
             print(cell.python, cell.cuda, result.result(), 0, sep="\t", file=log, flush=True)
 
