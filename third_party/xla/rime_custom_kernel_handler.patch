@@ -352,7 +352,7 @@ new file mode 100644
 index 0000000..2a34778
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/BUILD
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,177 @@
 +# Copyright 2026 The Dew Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -419,10 +419,13 @@ index 0000000..2a34778
 +        "//xla/stream_executor:kernel_args_packing_spec",
 +        "//xla/stream_executor:kernel_spec",
 +        "//xla/stream_executor:launch_dim",
++        "//xla/stream_executor/cuda:assemble_compilation_provider",
 +        "//xla/stream_executor/cuda:compilation_options",
 +        "//xla/stream_executor/cuda:compilation_provider",
++        "//xla/stream_executor/cuda:compilation_provider_options",
 +        "//xla/stream_executor/cuda:cuda_compute_capability",
 +        "//xla/stream_executor/gpu:tma_metadata",
++        "@com_google_absl//absl/base:no_destructor",
 +        "@com_google_absl//absl/container:flat_hash_map",
 +        "@com_google_absl//absl/log",
 +        "@com_google_absl//absl/status",
@@ -532,7 +535,7 @@ new file mode 100644
 index 0000000..bec1e12
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter.cc
-@@ -0,0 +1,939 @@
+@@ -0,0 +1,987 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -559,6 +562,7 @@ index 0000000..bec1e12
 +#include <utility>
 +#include <vector>
 +
++#include "absl/base/no_destructor.h"
 +#include "absl/container/flat_hash_map.h"
 +#include "absl/log/log.h"
 +#include "absl/status/status.h"
@@ -581,8 +585,10 @@ index 0000000..bec1e12
 +#include "xla/service/buffer_allocation.h"
 +#include "xla/service/shaped_slice.h"
 +#include "xla/shape_util.h"
++#include "xla/stream_executor/cuda/assemble_compilation_provider.h"
 +#include "xla/stream_executor/cuda/compilation_options.h"
 +#include "xla/stream_executor/cuda/compilation_provider.h"
++#include "xla/stream_executor/cuda/compilation_provider_options.h"
 +#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 +#include "xla/stream_executor/gpu/tma_metadata.h"
 +#include "xla/stream_executor/kernel_args_packing_spec.h"
@@ -974,6 +980,41 @@ index 0000000..bec1e12
 +  return *produced;
 +}
 +
++absl::StatusOr<const se::cuda::CompilationProvider*>
++GetRimeNonRelocatableCompilationProvider(const DebugOptions& debug_options) {
++  // Rime emits a single self-contained PTX module per kernel; compiling through
++  // nvJitLink's relocatable mode (`-c`) causes ptxas to ignore `setmaxnreg`
++  // (C7504, `USETMAXREG=0`, spilling 240-368 B on 3-WG Hopper kernels, matching
++  // `jaxlib/mosaic/gpu/target.cc`). Assemble and cache a non-relocatable
++  // provider (`NvJitLinkMode::kDisabled`) preserving all other compiler options
++  // from `debug_options`.
++  const se::cuda::CompilationProviderOptions base =
++      se::cuda::CompilationProviderOptions::FromDebugOptions(debug_options);
++  const se::cuda::CompilationProviderOptions opts(
++      se::cuda::CompilationProviderOptions::NvJitLinkMode::kDisabled,
++      base.enable_libnvptxcompiler(), base.enable_driver_compilation(),
++      base.cuda_data_dir());
++  struct ProviderCache {
++    absl::Mutex mu;
++    absl::flat_hash_map<se::cuda::CompilationProviderOptions,
++                        std::unique_ptr<se::cuda::CompilationProvider>>
++        providers ABSL_GUARDED_BY(mu);
++  };
++  static absl::NoDestructor<ProviderCache> cache;
++  {
++    absl::MutexLock lock(cache->mu);
++    if (auto it = cache->providers.find(opts); it != cache->providers.end()) {
++      return it->second.get();
++    }
++  }
++  ABSL_ASSIGN_OR_RETURN(
++      std::unique_ptr<se::cuda::CompilationProvider> assembled,
++      se::cuda::AssembleCompilationProvider(opts));
++  absl::MutexLock lock(cache->mu);
++  auto [it, inserted] = cache->providers.emplace(opts, std::move(assembled));
++  return it->second.get();
++}
++
 +}  // namespace
 +
 +void ClearRimeInMemoryCubinCacheForTest() {
@@ -999,6 +1040,16 @@ index 0000000..bec1e12
 +    return absl::FailedPreconditionError(
 +        "Rime native custom call requires an active CUDA CompilationProvider "
 +        "from NVPTXCompiler");
++  }
++  const se::cuda::CompilationProviderOptions base =
++      se::cuda::CompilationProviderOptions::FromDebugOptions(
++          ctx.GetDebugOptions());
++  if (provider->SupportsCompileAndLink() &&
++      base.nvjitlink_mode() !=
++          se::cuda::CompilationProviderOptions::NvJitLinkMode::kDisabled) {
++    ABSL_ASSIGN_OR_RETURN(
++        provider,
++        GetRimeNonRelocatableCompilationProvider(ctx.GetDebugOptions()));
 +  }
 +  return EmitRimeNativeCustomCallWithProvider(instr, ctx, *provider);
 +}
