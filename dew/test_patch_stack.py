@@ -263,7 +263,7 @@ def test_release_composes_locally_through_real_hooks_and_does_not_publish_on_con
 
 
 def test_a_rebase_carries_what_the_stack_changes_as_one_release(tmp_path, monkeypatch):
-    """`rebase` carries all OLD's stack changes onto jax-vNEW as one commit versioned NEW.post1, however many post
+    """`rebase` carries all OLD's stack changes onto jax-vNEW as one commit, release/NEW.post1, however many post
     releases it grew through: a fix as it was last repaired, none that jax-vNEW holds or a later post release undid,
     though a commit between them needed it. Onto an untagged upstream commit it is the same version's next post. The
     commits upstream itself put on a release's branch are no part of a stack built on that release. A change that
@@ -306,10 +306,8 @@ def test_a_rebase_carries_what_the_stack_changes_as_one_release(tmp_path, monkey
     assert patch_stack.rebase("0.12.0", "0.12.1") == 0
     assert run("log", "--format=%s", "jax-v0.12.1..release/0.12.1.post1").splitlines() == [
         "Release 0.12.1.post1: the stack of 0.12.0 carried onto jax-v0.12.1"]
-    assert run("diff", "--name-only", "jax-v0.12.1", "release/0.12.1.post1").split() == ["jax/a.py", "jax/version.py"]
+    assert run("diff", "--name-only", "jax-v0.12.1", "release/0.12.1.post1").split() == ["jax/a.py"]
     assert run("show", "release/0.12.1.post1:jax/a.py") == "a fixed again\n"
-    assert '_release_version: str | None = "0.12.1.post1"' in run(
-        "show", "release/0.12.1.post1:jax/version.py")
     run("checkout", "-q", "main")
     commit({"jax/c.py": "c\n"}, "jax main: c")
     onto = run("rev-parse", "main").strip()
@@ -317,8 +315,7 @@ def test_a_rebase_carries_what_the_stack_changes_as_one_release(tmp_path, monkey
     assert run("log", "--format=%s", "main..release/0.12.1.post2").splitlines() == [
         f"Release 0.12.1.post2: the stack of 0.12.1 carried onto {onto}"]
     assert run("show", "release/0.12.1.post2:jax/a.py") == "a fixed again\n"
-    assert run("show", "release/0.12.1.post2:jax/c.py") == "c\n" and '"0.12.1.post2"' in run(
-        "show", "release/0.12.1.post2:jax/version.py")
+    assert run("diff", "--name-only", "main", "release/0.12.1.post2").split() == ["jax/a.py"]
 
     for text, version, code in (("a otherwise\n", "0.12.2", 2), ("a fixed again\n", "0.12.3", 3)):
         run("checkout", "-q", "-B", "upstream-next", "main")

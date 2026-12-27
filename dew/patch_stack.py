@@ -16,8 +16,8 @@ onto jax-vNEW: one three-way merge, so what a post release undid of an earlier o
 jax-vNEW holds itself. (Replayed commit by commit, a family at a time, the stack conflicted with its own past:
 2026-12-27, a commit that needed another family's before it.) It is one commit on jax-vNEW, made through the
 clone's own pre-commit hook, as release/NEW.post1, so the build sorts after the release it patches and satisfies
-`jax>=NEW`; it names the stack it was taken from, whose branch keeps its history. Its version.py is jax-vNEW's
-with the stack's lines in place of its `_release_version` line, OLD in them NEW.
+`jax>=NEW`; it names the stack it was taken from, whose branch keeps its history. Its version.py is jax-vNEW's:
+the build that names the release sets it.
 
 It exits 0 with the branch made; 2 where the change does not merge, after naming the files it conflicts in and
 leaving no branch; 3 where jax-vNEW holds all of it, so the fork has nothing left to carry for NEW.
@@ -42,7 +42,6 @@ from pathlib import Path
 import release_identity
 
 VERSION = Path("jax/version.py")
-RELEASE = re.compile(r'^_release_version: str \| None = "[^"]*"$', re.MULTILINE)
 UPSTREAM = "https://github.com/jax-ml/jax.git"
 FORK = "https://github.com/AshishKumar4/jax.git"
 TAG = re.compile(r"refs/tags/jax-v(\d+(?:\.\d+){2,3})$")
@@ -97,21 +96,6 @@ def plugins(version: str) -> str:
     return ""
 
 
-def versioned(old: str, new: str, commit: str, post: int, upstream: str = "") -> str:
-    """`upstream`'s version.py (jax-vNEW where none is named) with `commit`'s own lines in place of its
-    `_release_version` line: the lines the commit's branch adds to jax-vOLD's (a comment and the version), OLD
-    in them NEW, the version NEW.post`post`."""
-    added = [line[1:] for line in git("diff", "-U0", old, commit, "--", str(VERSION)).splitlines()
-             if line.startswith("+") and not line.startswith("+++")]
-    lines = "\n".join(added)
-    lines = RELEASE.sub(f'_release_version: str | None = "{new}.post{post}"', lines)
-    upstream = upstream or f"jax-v{new}"
-    pristine = git("show", f"{upstream}:{VERSION}")
-    if pristine.count("\n_release_version: str | None = None\n") != 1:
-        raise SystemExit(f"{upstream}'s version.py holds no unset _release_version line to set")
-    return pristine.replace("\n_release_version: str | None = None\n", f"\n{lines}\n")
-
-
 def rebase(old: str, new: str, base_commit: str = "") -> int:
     """The stack of `old`'s newest release carried onto jax-vNEW, or onto upstream commit `base_commit` where
     upstream has tagged no release of it (`new` the version it carries, `old` itself for a rebase of the same
@@ -125,7 +109,7 @@ def rebase(old: str, new: str, base_commit: str = "") -> int:
         "+refs/tags/jax-v*:refs/upstream/jax-v*")
     holds = git("for-each-ref", "--format=%(refname)", "refs/upstream/").split()
     starting = git("merge-base", released, upstream, *holds).strip()
-    # The stack without its version, which every release sets anew.
+    # The stack without its version, which each release's build sets.
     git("checkout", "-q", "--detach", released)
     git("checkout", "-q", starting, "--", str(VERSION))
     stack = git("commit-tree", "-p", starting, "-m", released, git("write-tree").strip()).strip()
@@ -138,8 +122,6 @@ def rebase(old: str, new: str, base_commit: str = "") -> int:
     if not git("diff", "--cached", "--name-only"):
         print(f"{upstream} holds every fix: nothing left to carry")
         return 3
-    VERSION.write_text(versioned(starting, new, released, post, upstream))
-    git("add", str(VERSION))
     if not os.access(git("rev-parse", "--git-path", "hooks/pre-commit").strip(), os.X_OK):
         raise ValueError("no installed source pre-commit hook")
     message = (f"Release {new}.post{post}: the stack of {old} carried onto {upstream}\n\n"
