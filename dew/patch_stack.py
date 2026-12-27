@@ -19,8 +19,8 @@ clone's own pre-commit hook, as release/NEW.post1, so the build sorts after the 
 `jax>=NEW`; it names the stack it was taken from, whose branch keeps its history. Its version.py is jax-vNEW's
 with the stack's lines in place of its `_release_version` line, OLD in them NEW.
 
-It exits 0 with the branch made; 2 where the change does not merge, after printing the conflicts and leaving no
-branch; 3 where jax-vNEW holds all of it, so the fork has nothing left to carry for NEW.
+It exits 0 with the branch made; 2 where the change does not merge, after naming the files it conflicts in and
+leaving no branch; 3 where jax-vNEW holds all of it, so the fork has nothing left to carry for NEW.
 
 `tests` prints the test files the stack checked out adds or changes over jax-vRELEASE: each fix's own
 regressions, which the workflow runs, with the API they change, before it pushes or publishes a stack.
@@ -132,7 +132,7 @@ def rebase(old: str, new: str, base_commit: str = "") -> int:
     git("checkout", "-q", "-f", "--detach", upstream)
     merged = subprocess.run(["git", "cherry-pick", "--no-commit", stack], capture_output=True, text=True, check=False)
     if merged.returncode:
-        print(f"{released} does not merge onto {upstream}:\n{merged.stdout}{merged.stderr}{git('diff', check=False)}")
+        print(f"{released} does not merge onto {upstream}, in:\n{git('diff', '--name-only', '--diff-filter=U')}")
         git("reset", "-q", "--hard")
         return 2
     if not git("diff", "--cached", "--name-only"):
