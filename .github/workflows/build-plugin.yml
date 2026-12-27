@@ -1,8 +1,4 @@
-# Dew's JAX Linux wheels (jaxlib, CUDA plugins, PJRT plugins, and split debug symbols) for one machine,
-# built on GitHub's hosted runner of that machine in up to four chained parts (build-plugin-part.yml: each
-# part carries the last's finished wheels, split debug symbols, and Bazel disk cache, so a cold build
-# longer than one job finishes cleanly), then attached to the release `release` by `attach`, which runs
-# nothing built and alone holds a write token.
+# Release workers compile one Python/CUDA pair each. The publishing job runs no release code.
 name: build plugin
 run-name: build plugin ${{ inputs.version }} ${{ inputs.runner }}
 
@@ -10,31 +6,32 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "the fork's release branch to build (release/0.12.2.post14), or the commit's full sha"
+        description: "Release branch or full commit to build"
         required: true
       version:
-        description: "every wheel's version, e.g. 0.12.2.post14"
+        description: "Wheel version, e.g. 0.12.2.post52"
         required: true
       release:
-        description: "the release the wheels are attached to, e.g. plugin-0.12.2.post14"
-        required: true
+        description: "Existing plugin-VERSION release, or blank to keep only build artifacts"
       runner:
-        description: "the hosted runner, whose machine the wheels are for"
-        required: true
+        description: Linux release runner
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-24.04]
         default: ubuntu-24.04-arm
       pythons:
-        required: true
         default: "3.12 3.13 3.14"
+        required: true
       cudas:
-        required: true
         default: "12 13"
-      cache:
-        description: "on: reuse actions via public_cache and disk cache across parts; off: disable action caches"
         required: true
+      cache:
+        type: choice
+        options: ["on", "off"]
         default: "on"
-      disk:
-        description: "resume: artifact ID of a Bazel disk cache from an earlier run; else empty"
-        default: ""
+      debug:
+        description: "Build with line tables and attach separate debug symbols"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,109 +42,117 @@ defaults:
     shell: bash
 
 jobs:
-  part1:
-    uses: ./.github/workflows/build-plugin-part.yml
-    with:
-      ref: ${{ inputs.ref }}
-      version: ${{ inputs.version }}
-      runner: ${{ inputs.runner }}
-      pythons: ${{ inputs.pythons }}
-      cudas: ${{ inputs.cudas }}
-      cache: ${{ inputs.cache }}
-      part: 1
-      disk: ${{ inputs.disk }}
-
-  part2:
-    needs: part1
-    if: needs.part1.outputs.done == 'false'
-    uses: ./.github/workflows/build-plugin-part.yml
-    with:
-      ref: ${{ inputs.ref }}
-      version: ${{ inputs.version }}
-      runner: ${{ inputs.runner }}
-      pythons: ${{ inputs.pythons }}
-      cudas: ${{ inputs.cudas }}
-      cache: ${{ inputs.cache }}
-      part: 2
-      state: ${{ needs.part1.outputs.state }}
-      disk: ${{ needs.part1.outputs.disk }}
-
-  part3:
-    needs: part2
-    if: needs.part2.outputs.done == 'false'
-    uses: ./.github/workflows/build-plugin-part.yml
-    with:
-      ref: ${{ inputs.ref }}
-      version: ${{ inputs.version }}
-      runner: ${{ inputs.runner }}
-      pythons: ${{ inputs.pythons }}
-      cudas: ${{ inputs.cudas }}
-      cache: ${{ inputs.cache }}
-      part: 3
-      state: ${{ needs.part2.outputs.state }}
-      disk: ${{ needs.part2.outputs.disk }}
-
-  part4:
-    needs: part3
-    if: needs.part3.outputs.done == 'false'
-    uses: ./.github/workflows/build-plugin-part.yml
-    with:
-      ref: ${{ inputs.ref }}
-      version: ${{ inputs.version }}
-      runner: ${{ inputs.runner }}
-      pythons: ${{ inputs.pythons }}
-      cudas: ${{ inputs.cudas }}
-      cache: ${{ inputs.cache }}
-      part: 4
-      last: true
-      state: ${{ needs.part3.outputs.state }}
-      disk: ${{ needs.part3.outputs.disk }}
-
-  attach:
-    needs: [part1, part2, part3, part4]
-    if: >-
-      !cancelled() && (needs.part1.result == 'success' && needs.part1.outputs.done == 'true'
-      || needs.part2.result == 'success' && needs.part2.outputs.done == 'true'
-      || needs.part3.result == 'success' && needs.part3.outputs.done == 'true'
-      || needs.part4.result == 'success' && needs.part4.outputs.done == 'true')
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    env:
-      RELEASE: ${{ inputs.release }}
-      VERSION: ${{ inputs.version }}
-      COMMIT: ${{ needs.part1.outputs.commit }}
-      GH_TOKEN: ${{ github.token }}
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      toolchain: ${{ steps.plan.outputs.toolchain }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
-          path: dew
           sparse-checkout: dew
           persist-credentials: false
-      - name: The release, made at the commit its wheels were built from
+      - id: plan
+        env:
+          REF: ${{ inputs.ref }}
+          VERSION: ${{ inputs.version }}
+          PYTHONS: ${{ inputs.pythons }}
+          CUDAS: ${{ inputs.cudas }}
         run: |
-          set -euo pipefail
-          [[ "$RELEASE" =~ ^plugin-[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]] || { echo "::error::release"; exit 1; }
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::the build states no commit"; exit 1; }
-          RELEASE=$RELEASE COMMIT=$COMMIT bash dew/dew/release_commit.sh
+          [[ "$REF" =~ ^release/[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ || "$REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]]
+          git fetch -q --depth=1 origin "$REF"
+          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          toolchain=$(git show "$commit:.bazelversion")
+          [[ "$toolchain" =~ ^[0-9.]+$ ]]
+          matrix=$(python3 dew/wheel_matrix.py "$PYTHONS" "$CUDAS" --matrix)
+          printf 'commit=%s\ntoolchain=%s\nmatrix=%s\n' "$commit" "$toolchain" "$matrix" >> "$GITHUB_OUTPUT"
+
+  cells:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/build-plugin-part.yml
+    with:
+      commit: ${{ needs.plan.outputs.commit }}
+      toolchain: ${{ needs.plan.outputs.toolchain }}
+      version: ${{ inputs.version }}
+      runner: ${{ inputs.runner }}
+      pythons: ${{ inputs.pythons }}
+      cudas: ${{ inputs.cudas }}
+      cell: ${{ matrix.cell }}
+      cache: ${{ inputs.cache == 'on' }}
+      debug: ${{ inputs.debug }}
+    secrets:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+  assemble:
+    needs: [plan, cells]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      VERSION: ${{ inputs.version }}
+      RELEASE: ${{ inputs.release }}
+      PYTHONS: ${{ inputs.pythons }}
+      CUDAS: ${{ inputs.cudas }}
+      MACHINE: ${{ inputs.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: dew
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          artifact-ids: >-
-            ${{ needs.part1.outputs.done == 'true' && needs.part1.outputs.made
-            || (needs.part2.outputs.done == 'true' && needs.part2.outputs.made
-            || (needs.part3.outputs.done == 'true' && needs.part3.outputs.made || needs.part4.outputs.made)) }}
-          path: made
-          merge-multiple: true
-      - name: Attach
+          pattern: wheels-*
+          path: cells
+      - name: Verify the complete wheel set and its source
         run: |
-          set -euo pipefail
+          mkdir made
+          printf 'python\tcuda\tseconds\texit\n' > builds.tsv
+          for cell in cells/wheels-*; do
+            test "$(cat "$cell/commit.txt")" = "$COMMIT"
+            (cd "$cell/dist" && sha256sum -c ../wheels.sha256)
+            tail -n +2 "$cell/builds.tsv" >> builds.tsv
+            mv "$cell"/dist/*.whl made/
+          done
+          python3 dew/wheel_matrix.py "$PYTHONS" "$CUDAS" --verify made --version "$VERSION" --machine "$MACHINE"
+          if [[ "${{ inputs.debug }}" == true ]]; then
+            mkdir symbols
+            for cell in cells/wheels-*; do
+              tar -C symbols -xzf "$cell/debug-$MACHINE.tar.gz"
+            done
+            tar -C symbols -czf "made/debug-$MACHINE.tar.gz" .build-id
+          fi
           cd made
-          sha256sum -c wheels-*.sha256
+          sha256sum *.whl > "wheels-$MACHINE-py${PYTHONS// /-}.sha256"
+          cat wheels-*.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receipts
+          path: |
+            builds.tsv
+            made/*.sha256
+          if-no-files-found: error
+      - name: Attach at the verified commit
+        if: inputs.release != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE" == "plugin-$VERSION" ]]
+          bash dew/release_commit.sh
+          cd made
           held() {
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" \
               --jq ".assets[] | select(.name == \"$1\" and .state == \"uploaded\") | .digest"
           }
+          shopt -s nullglob
           for file in *.whl wheels-*.sha256 debug-*.tar.gz; do
             want="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
             have=$(held "$file")

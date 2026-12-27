@@ -1,0 +1,159 @@
+"""Build each Linux native wheel once, in the same Bazel invocation as its siblings.
+
+A hosted runner builds one matrix cell. On a dedicated Linux builder the same cells
+run side by side, each with its own persistent output base and JAX configuration.
+Bazel keys shared actions by their inputs even when the wheel version changes.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+@dataclass(frozen=True)
+class Cell:
+    python: str
+    cuda: str
+    wheels: tuple[str, ...]
+
+    @property
+    def name(self) -> str:
+        return f"cp{self.python.replace('.', '')}-cuda{self.cuda}"
+
+    def filenames(self, version: str, machine: str) -> list[str]:
+        abi = self.name.split("-")[0]
+        files = []
+        for wheel in self.wheels:
+            name = wheel.replace("cuda", f"cuda{self.cuda}").replace("-", "_")
+            tag = "py3-none" if wheel.endswith("-pjrt") else f"{abi}-{abi}"
+            files.append(f"{name}-{version}-{tag}-manylinux_2_27_{machine}.whl")
+        return files
+
+
+def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[Cell]:
+    cells = []
+    for py in pythons:
+        for cu in cudas:
+            wheels = ["jaxlib"] if cu == cudas[0] else []
+            if not cpu:
+                wheels.append("jax-cuda-plugin")
+                if py == pythons[0]:
+                    wheels.append("jax-cuda-pjrt")
+            if wheels:
+                cells.append(Cell(py, cu, tuple(wheels)))
+    return cells
+
+
+def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str]) -> int:
+    machine = platform.machine()
+    started = time.monotonic()
+    path = tree.parent / cell.name
+    # Each configure writes .jax_configure.bazelrc and bazel-bin in its own workspace.
+    if path.exists():
+        shutil.rmtree(path)
+    subprocess.run(["git", "clone", "-q", "--local", str(tree), str(path)], check=True)
+    shutil.copyfile(tree / "jax/version.py", path / "jax/version.py")
+    bazel = os.environ.get("DEW_BAZEL", "bazel")
+    config = f"ci_linux_{machine}"
+    gpu = "jax-cuda-plugin" in cell.wheels
+    if gpu:
+        config += "_cuda" + cell.cuda
+    log = out / f"plugin-{cell.name}.log"
+    with log.open("w") as output:
+        def run(*args: str) -> None:
+            subprocess.run(args, check=True, cwd=path, stdout=output, stderr=subprocess.STDOUT)
+
+        try:
+            # Let the pinned JAX configure its hermetic toolchains, then ask Bazel for all
+            # targets together. build.py's ordinary loop waits for one wheel before the next.
+            run(sys.executable, "build/build.py", "build", "--configure_only",
+                f"--wheels={','.join(cell.wheels)}", f"--cuda_major_version={cell.cuda}",
+                f"--python_version={cell.python}", f"--bazel_options=--config={config}",
+                *(f"--bazel_options={option}" for option in options))
+            targets = ["//jaxlib/tools:" + name.replace("cuda", f"cuda{cell.cuda}").replace("-", "_") + "_wheel"
+                       for name in cell.wheels]
+            run(bazel, "build", f"--jobs={jobs}", f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
+                *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets)
+            for name in cell.filenames(version, machine):
+                shutil.copyfile(path / "bazel-bin/jaxlib/tools/dist" / name, out / "dist" / name)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            print("\n".join(log.read_text(errors="replace").splitlines()[-60:]), file=sys.stderr)
+            raise
+        finally:
+            subprocess.run([bazel, "shutdown"], cwd=path, check=True, stdout=output, stderr=subprocess.STDOUT)
+    elapsed = round(time.monotonic() - started)
+    print(f"{cell.name} completed in {elapsed}s", flush=True)
+    for line in log.read_text(errors="replace").splitlines():
+        if " processes:" in line or "Elapsed time:" in line:
+            print(line, flush=True)
+    return elapsed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pythons")
+    parser.add_argument("cudas")
+    parser.add_argument("--matrix", action="store_true")
+    parser.add_argument("--cell")
+    parser.add_argument("--verify", type=Path)
+    parser.add_argument("--machine")
+    parser.add_argument("--version")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--suffix")
+    parser.add_argument("--cache")
+    args = parser.parse_args()
+    pythons, cudas = args.pythons.split(), args.cudas.split()
+    for values, match in ((pythons, r"3\.1\d"), (cudas, r"1\d")):
+        if not values or len(set(values)) != len(values) or not all(re.fullmatch(match, v) for v in values):
+            parser.error(f"invalid matrix dimension: {values}")
+    only = os.environ.get("DEW_PLUGIN_WHEELS")
+    if only not in (None, "jaxlib"):
+        parser.error(f"unknown wheel selection {only}")
+    cells = matrix(pythons, cudas, cpu=only == "jaxlib")
+    if args.matrix:
+        print(json.dumps({"cell": [cell.name for cell in cells]}))
+        return
+    if args.verify:
+        expected = {name for cell in cells for name in cell.filenames(args.version, args.machine)}
+        got = {path.name for path in args.verify.glob("*.whl")}
+        if expected != got:
+            parser.error(f"incomplete native matrix: missing {expected - got}, unexpected {got - expected}")
+        return
+    if args.cell:
+        cells = [cell for cell in cells if cell.name == args.cell]
+        if not cells:
+            parser.error(f"no cell {args.cell} in this matrix")
+    tree, out = Path.cwd(), args.out.resolve()
+    opts = [f"--disk_cache={args.cache}", "--repo_env=ML_WHEEL_TYPE=release",
+            f"--repo_env=ML_WHEEL_VERSION_SUFFIX={args.suffix}"]
+    if os.environ.get("DEW_PUBLIC_CACHE") == "1":
+        opts.append("--config=public_cache")
+    else:
+        opts.append("--remote_cache=")
+    if downloads := os.environ.get("DEW_REPOSITORY_CACHE"):
+        opts.append(f"--repository_cache={downloads}")
+    if os.environ.get("DEW_PLUGIN_DEBUG") == "1":
+        opts.extend(["--copt=-g1", "--strip=never", "--linkopt=-Wl,--build-id"])
+    cores = len(os.sched_getaffinity(0))
+    workers = min(len(cells), cores)
+    with ThreadPoolExecutor(workers) as pool, (out / "builds.tsv").open("w") as log:
+        print("python\tcuda\tseconds\texit", file=log)
+        builds = {cell: pool.submit(build, cell, tree, out, args.version, cores // workers, opts)
+                  for cell in cells}
+        for cell, result in builds.items():
+            print(cell.python, cell.cuda, result.result(), 0, sep="\t", file=log, flush=True)
+
+
+if __name__ == "__main__":
+    main()

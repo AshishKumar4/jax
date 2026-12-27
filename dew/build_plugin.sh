@@ -22,7 +22,7 @@
 # build tree, so the builder takes the same suffix). DEW_BAZEL_DISK_CACHE names the action cache directory;
 # when unset it uses the user's cache, when empty no action cache is read or written. OUT receives the wheels (dist/),
 # their sha256 list
-# (wheels.sha256), their objects' debug files by build-id (debug/, debug-<machine>.tar.gz), each build's log and
+# (wheels.sha256), with DEW_PLUGIN_DEBUG=1 their objects' debug files by build-id (debug/, debug-<machine>.tar.gz), each build's log and
 # seconds (builds.tsv) and the commit built (commit.txt).
 set -euo pipefail
 ref=$1 version=$2 out=$3 pythons=${4:-"3.12 3.13 3.14"} cudas=${5:-"12 13"}
@@ -30,7 +30,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # DEW_PLUGIN_TREE names the build's tree, where a later build on the same node reuses the earlier's Bazel output base
 # (keyed by the tree's path) and so rebuilds only the targets its change reaches (post99 on post98, 2026-11-15);
 # by default a tree of its own. Its checkout is made afresh either way.
-tree=${DEW_PLUGIN_TREE:-$(mktemp -d /tmp/dew-plugin-XXXX)}
+tree=${DEW_PLUGIN_TREE:-$(mktemp -d)}
 mkdir -p "$tree"
 rm -rf "$tree/jax"
 # On its way out, Bazel's server stopped (its output base kept for the next build): a server left idle is the node's
@@ -43,7 +43,7 @@ mkdir -p "$out/dist"
 # Fetched by name or sha alike (git clone --branch takes no sha), then checked out detached.
 git init -q "$tree/jax"
 cd "$tree/jax"
-git fetch -q --filter=blob:none https://github.com/AshishKumar4/jax "$ref"
+git fetch -q --depth=1 https://github.com/AshishKumar4/jax "$ref"
 git checkout -q --detach FETCH_HEAD
 git rev-parse HEAD | tee "$out/commit.txt"
 base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
@@ -119,36 +119,8 @@ if [ -n "${DEW_PLUGIN_TESTS_BUILT:-}" ]; then
     [ "$code" = 0 ] || { grep -m 60 -E "error:|ERROR:" "$out/test-$name.log" || true; red=$code; }
   done
 fi
-printf 'python\tcuda\tseconds\texit\n' > "$out/builds.tsv"
-for python in $pythons; do
-  for cuda in $cudas; do
-    started=$(date +%s) code=0
-    # The PJRT plugin names no Python: built once a CUDA, with the first Python's plugin. jaxlib names no CUDA: built
-    # once a Python, with its first CUDA's plugin.
-    wheels=jax-cuda-plugin
-    [ "$python" != "${pythons%% *}" ] || wheels=$wheels,jax-cuda-pjrt
-    [ "$cuda" != "${cudas%% *}" ] || wheels=jaxlib,$wheels
-    config=ci_linux_$(uname -m)_cuda$cuda
-    # DEW_PLUGIN_WHEELS=jaxlib: jaxlib alone, a CPU change's wheel built without the CUDA plugins (an XLA CPU
-    # patch's proof), under JAX's CPU CI config: build.py adds the CUDA configs and hermetic versions the CUDA one
-    # assumes only for a CUDA wheel, so jaxlib alone under it failed analysis (2026-11-18, three builds).
-    if [ "${DEW_PLUGIN_WHEELS:-}" = jaxlib ]; then
-      [ "$cuda" = "${cudas%% *}" ] || continue
-      wheels=jaxlib config=ci_linux_$(uname -m)
-    fi
-    python3 build/build.py build --wheels="$wheels" --cuda_major_version="$cuda" --python_version="$python" \
-      --bazel_options=--config="$config" --bazel_options=--repo_env=ML_WHEEL_TYPE=release \
-      "${cache[@]/#/--bazel_options=}" \
-      --bazel_options=--repo_env=ML_WHEEL_VERSION_SUFFIX="$suffix" \
-      --bazel_options=--copt=-g1 --bazel_options=--strip=never --bazel_options=--linkopt=-Wl,--build-id \
-      --bazel_options=--keep_going --output_path="$out/dist" --verbose > "$out/plugin-cp${python/./}-cuda$cuda.log" 2>&1 || code=$?
-    printf '%s\t%s\t%s\t%s\n' "$python" "$cuda" "$(( $(date +%s) - started ))" "$code" >> "$out/builds.tsv"
-    # Each error with the lines after it, where Bazel says why (an analysis failure's "Error in fail: ..." follows
-    # its "ERROR: ... in <rule> rule" line, 2026-11-18: two red builds said only that the rule failed).
-    [ "$code" = 0 ] || { grep -m 60 -A 6 -E "error:|ERROR:" "$out/plugin-cp${python/./}-cuda$cuda.log" || true
-                         echo "build_plugin: a build of $python, CUDA $cuda failed ($code)" >&2; exit "$code"; }
-  done
-done
+python3 "$here/wheel_matrix.py" "$pythons" "$cudas" --cell="${DEW_PLUGIN_CELL:-}" \
+  --version="$version" --out="$out" --suffix="$suffix" --cache="$cache_dir"
 # Every wheel carries VERSION, or none is published: an OUT reused with an older build's wheels fails here,
 # before anything is summed or attached.
 for wheel in "$out"/dist/*.whl; do
@@ -157,14 +129,12 @@ for wheel in "$out"/dist/*.whl; do
     *) echo "build_plugin: $(basename "$wheel") is not $version's; OUT holds another build's wheels" >&2; exit 1 ;;
   esac
 done
-# Built with line tables (-g1) and unstripped: each wheel's objects stripped again in place, their debug information
-# moved to files named by build-id under OUT/debug (dew/debug_split.py) and packed as debug-<machine>.tar.gz, which
-# the release carries beside the wheels, so a stack captured on a host running them reads their frames (row 6013).
-# DEW_DEBUG_SPLIT names the splitter where this script is staged apart from it (a fleet job's extra/).
-python3 "${DEW_DEBUG_SPLIT:-$here/debug_split.py}" "$out/dist" "$out/debug" | tee "$out/debug.txt"
-tar -C "$out/debug" -czf "$out/debug-$(uname -m).tar.gz" .build-id
+if [ "${DEW_PLUGIN_DEBUG:-0}" = 1 ]; then
+  python3 "$here/debug_split.py" "$out/dist" "$out/debug" | tee "$out/debug.txt"
+  tar -C "$out/debug" -czf "$out/debug-$(uname -m).tar.gz" .build-id
+fi
 (cd "$out/dist" && sha256sum *.whl) | tee "$out/wheels.sha256"
-column -t -s $'\t' "$out/builds.tsv"
+cat "$out/builds.tsv"
 # A red test leaves the wheels built and fails the job.
 [ "$red" = 0 ] || { echo "build_plugin: the wheels are built; a test target was red ($red): OUT/$report" >&2
                     exit "$red"; }

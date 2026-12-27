@@ -50,7 +50,6 @@ def cohort(version: str) -> set[str]:
     files = {f"jax-{version}-py3-none-any.whl"}
     for arch in ARCHES:
         platform = f"manylinux_2_27_{arch}"
-        files.add(f"debug-{arch}.tar.gz")
         for py in PYTHONS:
             files.add(f"jaxlib-{version}-cp{py}-cp{py}-{platform}.whl")
             for cuda in ("12", "13"):
