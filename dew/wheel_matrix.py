@@ -21,6 +21,9 @@ import sys
 import time
 
 
+DIGEST = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+
+
 @dataclass(frozen=True)
 class Cell:
     python: str
@@ -55,12 +58,23 @@ def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[C
     return cells
 
 
+def pruned(disk: Path, live: set[str]) -> None:
+    """Bazel's disk cache at DISK left the blobs whose digests LIVE names and the results that name no other: a cell's
+    snapshot grew with each source it had built, by some 300 MB for two releases', and each cell downloads its own."""
+    for blob in [path for path in (disk / "cas").rglob("*") if path.is_file() and path.name not in live]:
+        blob.unlink()
+    for result in [path for path in (disk / "ac").rglob("*") if path.is_file()]:
+        if not {digest.decode() for digest in DIGEST.findall(result.read_bytes())} <= live:
+            result.unlink()
+
+
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
           snapshot: Path | None = None) -> int:
     """`cell`'s wheels. SNAPSHOT is the disk cache a hosted cell restores on an empty machine and keeps for the next.
     What an output base that outlives its build knows of the actions that filled it goes with it: Bazel's action
     cache, without which it hashes each action's whole input tree to ask the disk cache for it, and the links
-    among its outputs, which Bazel takes that record's word for and no cache holds."""
+    among its outputs, which Bazel takes that record's word for and no cache holds. The record names each output the
+    build stands on by its digest: the disk cache keeps those alone (`pruned`)."""
     machine = platform.machine()
     started = time.monotonic()
     path = tree.parent / cell.name
@@ -97,6 +111,8 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets)
             for name in cell.filenames(version, machine):
                 shutil.copyfile(path / "bazel-bin/jaxlib/tools/dist" / name, out / "dist" / name)
+            if snapshot:
+                recorded = subprocess.check_output([bazel, "dump", "--action_cache"], cwd=path, stderr=output)
         except (subprocess.CalledProcessError, FileNotFoundError):
             print("\n".join(log.read_text(errors="replace").splitlines()[-60:]), file=sys.stderr)
             raise
@@ -106,6 +122,10 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
             shutil.rmtree(path)
     if snapshot:
+        held = sum(path.stat().st_size for path in snapshot.rglob("*") if path.is_file())
+        pruned(snapshot, {digest.decode() for digest in DIGEST.findall(recorded)})
+        left = sum(path.stat().st_size for path in snapshot.rglob("*") if path.is_file())
+        print(f"{cell.name}: {held >> 20} MiB of disk cache, {left >> 20} of it this build's", flush=True)
         kept = subprocess.check_output(["find", "action_cache", "execroot/_main/bazel-out", "(", "-type", "l", "-o",
                                         "-path", "action_cache/*", "-type", "f", ")", "-print0"], cwd=base)
         subprocess.run(["tar", "--null", "--files-from=-", "-cf", record], cwd=base, input=kept, check=True)
