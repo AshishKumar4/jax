@@ -97,7 +97,6 @@ jobs:
           tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/cache.tar.zst" disk
           rm "$RUNNER_TEMP/cache.tar.zst"
           cd "$RUNNER_TEMP/disk"
-          rm -rf action_cache  # SEED
           (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
       - name: Build
         id: build
