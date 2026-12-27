@@ -130,16 +130,14 @@ def rebase(old: str, new: str, base_commit: str = "") -> int:
     git("checkout", "-q", starting, "--", str(VERSION))
     stack = git("commit-tree", "-p", starting, "-m", released, git("write-tree").strip()).strip()
     git("checkout", "-q", "-f", "--detach", upstream)
-    merged = subprocess.run(["git", "merge-tree", "--write-tree", f"--merge-base={starting}", "HEAD", stack],
-                            capture_output=True, text=True, check=False)
+    merged = subprocess.run(["git", "cherry-pick", "--no-commit", stack], capture_output=True, text=True, check=False)
     if merged.returncode:
-        print(f"{released} does not merge onto {upstream}:\n{merged.stdout}{merged.stderr}")
+        print(f"{released} does not merge onto {upstream}:\n{merged.stdout}{merged.stderr}{git('diff', check=False)}")
+        git("reset", "-q", "--hard")
         return 2
-    tree = merged.stdout.strip()
-    if tree == git("rev-parse", "HEAD^{tree}").strip():
+    if not git("diff", "--cached", "--name-only"):
         print(f"{upstream} holds every fix: nothing left to carry")
         return 3
-    git("read-tree", "-u", "--reset", tree)
     VERSION.write_text(versioned(starting, new, released, post, upstream))
     git("add", str(VERSION))
     if not os.access(git("rev-parse", "--git-path", "hooks/pre-commit").strip(), os.X_OK):
