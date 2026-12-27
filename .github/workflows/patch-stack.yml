@@ -36,9 +36,6 @@ on:
       from:
         description: "with `publish`, the branch the stack's wheel is built from, e.g. release/0.12.0.1.post105 (default: its stack branch); dew/release.sh names the release it composed, so the stack branch moves only once the stage has passed"
         required: false
-      machines:
-        description: "with `publish`, the machines whose native wheels it ships (default: every one, \"x86_64 aarch64\"); a machine left out keeps its earlier plugins, which a later publish of the same release adds beside"
-        required: false
 
 run-name: ${{ inputs.token && format('patch stack {0}', inputs.token) || 'patch stack' }}
 
@@ -158,14 +155,6 @@ jobs:
       contents: read
     env:
       RELEASE: ${{ needs.carry.outputs.release }}
-      # The native projects a stack with native patches ships beside jax, each built for every supported Python
-      # (the plugins; the PJRT plugins name none) on each machine (dew/build_plugin.sh).
-      PYTHONS: "cp312 cp313 cp314"
-      # Every machine's, unless `machines` names those built so far (Main, 2026-11-08: post67's x86_64 set staged ahead
-      # of its aarch64 one, which Lambda had no GH200 to build); the index keeps what it lists, so publishing the
-      # same release again with every machine adds the rest.
-      MACHINES: ${{ inputs.machines || 'x86_64 aarch64' }}
-      CUDAS: "12 13"
       # The branch built from: a composed release dew/release.sh names (`from`), else the stack branch.
       FROM: ${{ inputs.from }}
       # An unreleased upstream's commit the release is built on (`base`), else none: built on the release's tag.
@@ -176,7 +165,6 @@ jobs:
           [[ "$RELEASE" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::publish: a release"; exit 1; }
           [ -z "$BASE" ] || [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::base: a commit's 40 hex"; exit 1; }
           [ -z "$FROM" ] || [[ "$FROM" =~ ^release/${RELEASE//./\\.}\.post[0-9]+$ ]] || { echo "::error::from: release/$RELEASE.postN"; exit 1; }
-          [[ "$MACHINES" =~ ^(x86_64|aarch64)( (x86_64|aarch64))*$ ]] || { echo "::error::machines"; exit 1; }
       - uses: actions/checkout@v4
         with:
           path: dew
@@ -218,7 +206,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Only a checked, publicly verified native receipt can select a release.
+          # The release built from this native code, whole and served as its builders' receipts name it.
           mkdir -p native
           version=$(ls dist/jax-"$RELEASE".post*-py3-none-any.whl | sed -n 's|^dist/jax-\(.*\)-py3-none-any.whl$|\1|p')
           plugins=$(cd jax && python3 ../dew/dew/patch_stack.py plugins "$version")
@@ -229,30 +217,6 @@ jobs:
           echo "$version's native code is $plugins's"
           version=${plugins#plugin-}
           gh release download "$plugins" --repo "$GITHUB_REPOSITORY" --dir native --pattern "*.whl"
-          missing=()
-          # Its jaxlib, where the release carries one, for every Python and machine; none, the release's stock one.
-          if ls native/jaxlib-*.whl > /dev/null 2>&1; then
-            for machine in $MACHINES; do
-              for python in $PYTHONS; do
-                ls native/jaxlib-"$version"-"$python"-"$python"-manylinux_*_"$machine".whl > /dev/null 2>&1 \
-                  || missing+=("jaxlib $python $machine")
-              done
-            done
-          fi
-          for cuda in $CUDAS; do
-            for machine in $MACHINES; do
-              ls native/jax_cuda"$cuda"_pjrt-"$version"-py3-none-manylinux_*_"$machine".whl > /dev/null 2>&1 \
-                || missing+=("jax-cuda$cuda-pjrt $machine")
-              for python in $PYTHONS; do
-                ls native/jax_cuda"$cuda"_plugin-"$version"-"$python"-"$python"-manylinux_*_"$machine".whl \
-                  > /dev/null 2>&1 || missing+=("jax-cuda$cuda-plugin $python $machine")
-              done
-            done
-          done
-          if [ ${#missing[@]} -gt 0 ]; then
-            printf '::error::plugin-%s lacks %s\n' "$version" "${missing[@]}"
-            exit 1
-          fi
           ls native
       - name: Test the stack's wheel
         run: |

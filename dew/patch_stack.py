@@ -90,7 +90,7 @@ def tests(release: str) -> list[str]:
 
 
 def plugins(version: str) -> str:
-    """Newest compatible cohort whose immutable build receipt matches HEAD's native inputs."""
+    """The newest complete plugin release, VERSION's or an earlier post's, built from HEAD's native inputs."""
     release, _, post = version.rpartition(".post")
     if not post.isdigit():
         raise ValueError(f"not a post release: {version}")
@@ -104,11 +104,11 @@ def plugins(version: str) -> str:
     }
     current = release_identity.native_tree("HEAD")
     for n in sorted(versions, reverse=True):
-        candidate = versions[n]
-        proof = release_identity.load(candidate)
-        if proof is not None and proof["native_tree"] == current:
-            return "plugin-" + candidate
-    return ''
+        tag = "plugin-" + versions[n]
+        git("fetch", "-q", "--no-tags", "origin", f"refs/tags/{tag}")
+        if release_identity.native_tree("FETCH_HEAD") == current and release_identity.complete(versions[n]):
+            return tag
+    return ""
 
 
 def versioned(old: str, new: str, commit: str, post: int, upstream: str = "") -> str:
@@ -212,15 +212,12 @@ def rebase(old: str, new: str, base_commit: str = "") -> int:
     released = branch(old)
     upstream = base_commit or f"jax-v{new}"
     post = int(released.rsplit(".post", 1)[1]) + 1 if new == old else 1
-    prior = Path("jax/version.py")
-    installed = git("show", released + ":" + str(prior))
-    version = re.search(r'(?m)^_release_version: str \| None = "([^"\n]+)"', installed)
-    if not version:
-        raise ValueError("no previous release version at " + released)
-    proof = release_identity.load(version[1])
-    if proof is None:
-        raise ValueError("no prior release provenance: " + version[1])
-    starting = proof["jax_base"]
+    # The stack begins where its line leaves upstream's: at the nearest commit upstream's main or a release's tag
+    # holds. Main alone would count the commits upstream itself put on a release's branch.
+    git("fetch", "-q", "--no-tags", UPSTREAM, "+refs/heads/main:refs/upstream/main",
+        "+refs/tags/jax-v*:refs/upstream/jax-v*")
+    holds = git("for-each-ref", "--format=%(refname)", "refs/upstream/").split()
+    starting = git("merge-base", released, upstream, *holds).strip()
     commits = git("rev-list", "--reverse", starting + ".." + released).split()
     held = {
         line.split()[1]

@@ -64,26 +64,40 @@ def test_the_stacks_tests_are_the_test_files_it_adds_or_changes_over_its_release
                                              "tests/new_test.py"]
 
 
-def test_a_version_tag_without_provenance_does_not_authorize_a_native_cohort(
-    monkeypatch,
-):
-    tags = (
-        "a" * 40
-        + "\trefs/tags/plugin-0.12.2.post9\n"
-        + "b" * 40
-        + "\trefs/tags/plugin-0.12.2.post8\n"
-    )
-    monkeypatch.setattr(patch_stack, "git", lambda *args: tags)
-    monkeypatch.setattr(patch_stack.release_identity, "native_tree", lambda r: "actual")
-    docs = {"0.12.2.post9": None, "0.12.2.post8": {"native_tree": "actual"}}
-    monkeypatch.setattr(patch_stack.release_identity, "load", docs.get)
+def test_a_stack_ships_the_newest_complete_plugin_release_of_its_native_code(tmp_path, monkeypatch):
+    """`plugins` reads each release's native code at the commit its tag names, an annotated tag's too: a newer
+    release of other native code is passed over, one of the same code taken once every wheel of it is served."""
+    origin, clone = tmp_path / "origin", tmp_path / "clone"
+
+    def run(*args: str, cwd=origin) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True,
+                              capture_output=True, text=True).stdout
+
+    def commit(files: dict[str, str]) -> None:
+        for name, text in files.items():
+            (origin / name).parent.mkdir(parents=True, exist_ok=True)
+            (origin / name).write_text(text)
+        run("add", "-A")
+        run("commit", "-qm", "a change")
+
+    origin.mkdir()
+    run("init", "-q", "-b", "main")
+    commit({"jaxlib/provider.cc": "one", "jax/core.py": "one"})
+    run("tag", "-am", "plugins", "plugin-0.12.2.post8")
+    commit({"jax/core.py": "two"})
+    run("clone", "-q", "--no-tags", str(origin), str(clone), cwd=tmp_path)
+    commit({"jaxlib/provider.cc": "two"})
+    run("tag", "plugin-0.12.2.post9")
+    monkeypatch.chdir(clone)
+    served = {"0.12.2.post8", "0.12.2.post9"}
+    monkeypatch.setattr(patch_stack.release_identity, "complete", served.__contains__)
     assert patch_stack.plugins("0.12.2.post9") == "plugin-0.12.2.post8"
-    docs["0.12.2.post9"] = {"native_tree": "unrelated"}
-    assert patch_stack.plugins("0.12.2.post9") == "plugin-0.12.2.post8"
-    docs.clear()
+    assert patch_stack.plugins("0.12.2.post7") == ""
+    served.remove("0.12.2.post8")
     assert patch_stack.plugins("0.12.2.post9") == ""
-    docs["0.12.2.post9"] = {"native_tree": "actual"}
-    assert patch_stack.plugins('0.12.2.post9')=='plugin-0.12.2.post9'
+    run("fetch", "-q", "origin", cwd=clone)
+    run("checkout", "-q", "origin/main", cwd=clone)
+    assert patch_stack.plugins("0.12.2.post9") == "plugin-0.12.2.post9"
 
 
 def test_a_stacks_native_change_is_any_a_build_reads_an_xla_patch_among_them(tmp_path, monkeypatch):
@@ -251,7 +265,8 @@ def test_release_composes_locally_through_real_hooks_and_does_not_publish_on_con
 def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_path, monkeypatch):
     """`rebase` carries OLD's stack onto jax-vNEW as one commit a family, each family's repairs (`fixup!`) folded
     into it in order, a family jax-vNEW holds dropped, and one release commit versioned NEW.post1 last, however many
-    post releases OLD's stack grew through; onto an untagged upstream commit, the same version's next post."""
+    post releases OLD's stack grew through; onto an untagged upstream commit, the same version's next post. The
+    commits upstream itself put on a release's branch are no part of a stack built on that release."""
     def run(*args: str) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
                               capture_output=True, text=True).stdout
@@ -273,18 +288,14 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     commit({"jax/b.py": "b fixed\n"}, "[stack] fix-b: b is fixed")
     commit({"jax/a.py": "a fixed again\n"}, "fixup! [stack] fix-a: a is fixed")
     commit({"jax/version.py": unset.replace("None = None", 'None = "0.12.0.post2"')}, "Release 0.12.0.post2: fix-b")
-    run("checkout", "-q", "main")
+    run("checkout", "-q", "-b", "upstream-0.12.1", "main")
     commit({"jax/version.py": unset.replace("0.12.0", "0.12.1"), "jax/b.py": "b fixed\n"}, "jax 0.12.1: b fixed")
     run("tag", "jax-v0.12.1")
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(patch_stack, "UPSTREAM", str(tmp_path))
     # A committer, as the workflow's runner configures one: a machine with no git identity (an armada vessel) has none.
     for who, value in (("NAME", "t"), ("EMAIL", "t@t")):
         monkeypatch.setenv(f"GIT_COMMITTER_{who}", value)
-    monkeypatch.setattr(
-        patch_stack.release_identity,
-        "load",
-        lambda v: {"jax_base": run("rev-parse", "jax-v" + v[:6]).strip()},
-    )
     hook = tmp_path / ".git/hooks/pre-commit"
     hook.write_text("#!/bin/sh\nexit 0\n")
     hook.chmod(0o755)
@@ -299,6 +310,9 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     run("checkout", "-q", "main")
     commit({"jax/c.py": "c\n"}, "jax main: c")
     assert patch_stack.rebase("0.12.1", "0.12.1", run("rev-parse", "main").strip()) == 0
+    assert run("log", "--format=%s", "main..release/0.12.1.post2").splitlines() == [
+        f"Release 0.12.1.post2: the stack carried from 0.12.1 onto {run('rev-parse', 'main').strip()}, a commit a "
+        "family", "[stack] fix-a: a is fixed"]
     assert run("show", "release/0.12.1.post2:jax/a.py") == "a fixed again\n"
     assert run("show", "release/0.12.1.post2:jax/c.py") == "c\n" and '"0.12.1.post2"' in run(
         "show", "release/0.12.1.post2:jax/version.py")
