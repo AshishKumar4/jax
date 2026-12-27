@@ -1413,10 +1413,6 @@ def _eigh_rime_cuda_lowering(
       raise ValueError(
           f"Invalid subset_by_index={subset_by_index!r} for matrix size {n}"
       )
-  if n == 0:
-    v_empty = mlir.reshape(ctx, operand, v_aval) if v_aval.shape != operand_aval.shape else operand
-    w_empty = hlo.real(mlir.reshape(ctx, operand, w_aval))
-    return [v_empty, w_empty]
   sliced = subset_by_index is not None and subset_by_index != (0, n)
   full_v_aval = operand_aval
   full_w_aval = w_aval.update(shape=operand_aval.shape[:-1])
