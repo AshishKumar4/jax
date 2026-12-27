@@ -1405,22 +1405,31 @@ def _eigh_rime_cuda_lowering(
         f"eigh algorithm {algorithm!r} is not supported on rime_cuda (use JACOBI)"
     )
   operand_aval, = ctx.avals_in
-  n = operand_aval.shape[-1]
-  if not (subset_by_index is None or subset_by_index == (0, n)):
-    raise NotImplementedError("subset_by_index not supported on rime_cuda")
-  if n == 0:
-    reshape_aval = operand_aval.update(shape=operand_aval.shape[:-1])
-    return [operand, hlo.real(mlir.reshape(ctx, operand, reshape_aval))]
   v_aval, w_aval = ctx.avals_out
+  n = operand_aval.shape[-1]
+  if subset_by_index is not None:
+    lo, hi = subset_by_index
+    if not (isinstance(lo, int) and isinstance(hi, int) and 0 <= lo <= hi <= n):
+      raise ValueError(
+          f"Invalid subset_by_index={subset_by_index!r} for matrix size {n}"
+      )
+  if n == 0:
+    v_empty = mlir.reshape(ctx, operand, v_aval) if v_aval.shape != operand_aval.shape else operand
+    w_empty = hlo.real(mlir.reshape(ctx, operand, w_aval))
+    return [v_empty, w_empty]
+  sliced = subset_by_index is not None and subset_by_index != (0, n)
+  full_v_aval = operand_aval
+  full_w_aval = w_aval.update(shape=operand_aval.shape[:-1])
   result_types = [
-      mlir.aval_to_ir_type(ctx.module_context, v_aval),
-      mlir.aval_to_ir_type(ctx.module_context, w_aval),
+      mlir.aval_to_ir_type(ctx.module_context, full_v_aval),
+      mlir.aval_to_ir_type(ctx.module_context, full_w_aval),
   ]
-  backend_config = f"{int(lower)},{int(sort_eigenvalues)},100,1e-6"
-  if any(not is_constant_shape(aval_out.shape) for aval_out in ctx.avals_out):
+  tol = float(8 * np.finfo(w_aval.dtype).eps)
+  backend_config = f"{int(lower)},{int(sort_eigenvalues or sliced)},100,{tol!r}"
+  if any(not is_constant_shape(aval.shape) for aval in (full_v_aval, full_w_aval)):
     result_shapes = [
-        mlir.eval_dynamic_shape_as_tensor(ctx, aval_out.shape)
-        for aval_out in ctx.avals_out
+        mlir.eval_dynamic_shape_as_tensor(ctx, aval.shape)
+        for aval in (full_v_aval, full_w_aval)
     ]
   else:
     result_shapes = None
@@ -1432,7 +1441,27 @@ def _eigh_rime_cuda_lowering(
       api_version=1,
       result_shapes=result_shapes,
   )
-  return op.results
+  v_res, w_res = op.results
+  if sliced:
+    lo, hi = subset_by_index
+    batch = operand_aval.shape[:-2]
+    v_res = mlir.slice_op(
+        ctx,
+        v_res,
+        v_aval,
+        start_indices=(0,) * (len(batch) + 1) + (lo,),
+        limit_indices=(*batch, n, hi),
+        strides=(1,) * (len(batch) + 2),
+    )
+    w_res = mlir.slice_op(
+        ctx,
+        w_res,
+        w_aval,
+        start_indices=(0,) * len(batch) + (lo,),
+        limit_indices=(*batch, hi),
+        strides=(1,) * (len(batch) + 1),
+    )
+  return [v_res, w_res]
 
 
 eigh_p = linalg_primitive(
