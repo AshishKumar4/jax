@@ -85,6 +85,9 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup
           mkdir -p "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out"
+          # A cell unpacks some ten gigabytes of toolchains and caches, waiting on the runner's disk with most of
+          # its memory free. Let that memory hold them: nothing here outlives the job.
+          sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=360000
       - uses: actions/download-artifact@v4
         if: needs.restore.outputs.hit == 'true'
         with:
