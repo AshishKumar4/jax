@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,3009 @@
+@@ -0,0 +1,3055 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -2113,6 +2113,44 @@ index 0000000..fc2ebb0
 +    return ok;
 +  };
 +
++  // Collapse pure `GetTupleElement(Tuple(...), i)` pairs left by post-SPMD
++  // `shard_map` boundaries so Stage 5 fusion sees direct producer->consumer
++  // edges and dead tuples do not pin replaced intermediates alive.
++  bool simplified_tuples = false;
++  for (HloInstruction* inst : computation->MakeInstructionPostOrder()) {
++    if (inst->opcode() == HloOpcode::kGetTupleElement &&
++        !inst->HasSideEffect() && inst->control_predecessors().empty() &&
++        inst->control_successors().empty() &&
++        inst->operand(0)->opcode() == HloOpcode::kTuple &&
++        !inst->operand(0)->HasSideEffect() &&
++        inst->operand(0)->control_predecessors().empty() &&
++        inst->operand(0)->control_successors().empty()) {
++      HloInstruction* elem =
++          inst->mutable_operand(0)->mutable_operand(inst->tuple_index());
++      if (ShapeUtil::Equal(inst->shape(), elem->shape()) &&
++          SamePlacementAndAttrs(inst, elem)) {
++        ABSL_RETURN_IF_ERROR(inst->ReplaceAllUsesWith(elem));
++        if (inst == computation->root_instruction()) {
++          computation->set_root_instruction(elem);
++        }
++        simplified_tuples = true;
++      }
++    }
++  }
++  if (simplified_tuples) {
++    std::vector<HloInstruction*> post = computation->MakeInstructionPostOrder();
++    for (auto it = post.rbegin(); it != post.rend(); ++it) {
++      HloInstruction* inst = *it;
++      if ((inst->opcode() == HloOpcode::kGetTupleElement ||
++           inst->opcode() == HloOpcode::kTuple) &&
++          inst->IsDead() && !inst->IsRoot() && !inst->HasSideEffect() &&
++          inst->control_predecessors().empty() &&
++          inst->control_successors().empty()) {
++        ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(inst));
++      }
++    }
++  }
++
 +  std::vector<HloInstruction*> post_order =
 +      computation->MakeInstructionPostOrder();
 +  for (HloInstruction* inst : post_order) {
@@ -2418,6 +2456,14 @@ index 0000000..fc2ebb0
 +            }
 +            break;
 +          }
++          case HloOpcode::kCopy: {
++            if (inst->operand_count() == 1 &&
++                ShapeUtil::Equal(inst->shape(), inst->operand(0)->shape()) &&
++                SamePlacementAndAttrs(inst, inst->operand(0))) {
++              node.tag = rime::xla_wire::GraphOpTag::kBitcast;
++            }
++            break;
++          }
 +          case HloOpcode::kBitcast:
 +            node.tag = rime::xla_wire::GraphOpTag::kBitcast;
 +            break;
@@ -2531,7 +2577,7 @@ index 0000000..fc2ebb0
 +  }
 +
 +  if (rw_req.nodes.empty()) {
-+    return false;
++    return simplified_tuples;
 +  }
 +
 +  // Record computation root values as graph outputs so live outputs are never
@@ -2585,17 +2631,17 @@ index 0000000..fc2ebb0
 +  if (rw_status == RIME_XLA_STATUS_DECLINED) {
 +    VLOG(2) << "Rime graph fusion declined computation " << computation->name()
 +            << ": " << err;
-+    return false;
++    return simplified_tuples;
 +  }
 +  if (rw_status != RIME_XLA_STATUS_OK) {
 +    return rime_bridge::RimeStatusToAbslStatus(
 +        rw_status, "rime_xla_rewrite_computation", err);
 +  }
 +  if (rw_resp.replacements.empty()) {
-+    return false;
++    return simplified_tuples;
 +  }
 +
-+  bool changed = false;
++  bool changed = simplified_tuples;
 +  absl::flat_hash_set<const HloInstruction*> removed;
 +  for (const rime::xla_wire::GraphReplacement& rep : rw_resp.replacements) {
 +    if (rep.anchor >= node_to_inst.size() || rep.operands.empty() ||
