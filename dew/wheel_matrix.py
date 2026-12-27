@@ -21,9 +21,6 @@ import sys
 import time
 
 
-DIGEST = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
-
-
 @dataclass(frozen=True)
 class Cell:
     python: str
@@ -58,14 +55,25 @@ def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[C
     return cells
 
 
-def pruned(disk: Path, live: set[str]) -> None:
-    """Bazel's disk cache at DISK left the blobs whose digests LIVE names and the results that name no other: a cell's
-    snapshot grew with each source it had built, by some 300 MB for two releases', and each cell downloads its own."""
-    for blob in [path for path in (disk / "cas").rglob("*") if path.is_file() and path.name not in live]:
-        blob.unlink()
-    for result in [path for path in (disk / "ac").rglob("*") if path.is_file()]:
-        if not {digest.decode() for digest in DIGEST.findall(result.read_bytes())} <= live:
-            result.unlink()
+def pruned(disk: Path, record: Path) -> None:
+    """Bazel's disk cache at DISK left the blobs RECORD names, its action cache's directory after the build, and the
+    results that name no other: a cell's snapshot grew with each source it had built, by some 300 MB for two
+    releases', and each cell downloads its own. The record holds the digest of each output the build stands on as
+    its length, 32, and its bytes (MetadataDigestUtils); what else in it reads so names no blob. Its dump prints
+    every header of every compile beside them, for minutes."""
+    held = b"".join(path.read_bytes() for path in record.iterdir())
+    named = {found[1].hex() for found in re.finditer(rb"\x20(?=(.{32}))", held, re.DOTALL)}
+    blobs = [path for path in (disk / "cas").rglob("*") if path.is_file()]
+    unused = [path for path in blobs if path.name not in named]
+    if len(unused) == len(blobs):
+        raise ValueError(f"{record} names none of the {len(blobs)} blobs the build kept: it is read wrongly")
+    for path in unused:
+        path.unlink()
+    for path in [path for path in (disk / "ac").rglob("*") if path.is_file()]:
+        if not {digest.decode() for digest in re.findall(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", path.read_bytes())
+                } <= named:
+            path.unlink()
+    print(f"{len(blobs) - len(unused)} of {len(blobs)} cached blobs are this build's", flush=True)
 
 
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
@@ -111,8 +119,6 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets)
             for name in cell.filenames(version, machine):
                 shutil.copyfile(path / "bazel-bin/jaxlib/tools/dist" / name, out / "dist" / name)
-            if snapshot:
-                recorded = subprocess.check_output([bazel, "dump", "--action_cache"], cwd=path, stderr=output)
         except (subprocess.CalledProcessError, FileNotFoundError):
             print("\n".join(log.read_text(errors="replace").splitlines()[-60:]), file=sys.stderr)
             raise
@@ -122,10 +128,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
             shutil.rmtree(path)
     if snapshot:
-        held = sum(path.stat().st_size for path in snapshot.rglob("*") if path.is_file())
-        pruned(snapshot, {digest.decode() for digest in DIGEST.findall(recorded)})
-        left = sum(path.stat().st_size for path in snapshot.rglob("*") if path.is_file())
-        print(f"{cell.name}: {held >> 20} MiB of disk cache, {left >> 20} of it this build's", flush=True)
+        pruned(snapshot, Path(base, "action_cache"))
         kept = subprocess.check_output(["find", "action_cache", "execroot/_main/bazel-out", "(", "-type", "l", "-o",
                                         "-path", "action_cache/*", "-type", "f", ")", "-print0"], cwd=base)
         subprocess.run(["tar", "--null", "--files-from=-", "-cf", record], cwd=base, input=kept, check=True)
