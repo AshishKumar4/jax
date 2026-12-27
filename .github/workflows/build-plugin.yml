@@ -146,19 +146,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$RELEASE" == "plugin-$VERSION" ]]
-          bash dew/release_commit.sh
           cd made
-          held() {
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" \
-              --jq ".assets[] | select(.name == \"$1\" and .state == \"uploaded\") | .digest"
-          }
           shopt -s nullglob
-          for file in *.whl wheels-*.sha256 debug-*.tar.gz; do
-            want="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
-            have=$(held "$file")
-            if [ -z "$have" ] && ! gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" "$file"; then
-              have=$(held "$file")
-              [ -n "$have" ] || { echo "::error::$file: its upload failed"; exit 1; }
-            fi
-            [ -z "$have" ] || [ "$have" = "$want" ] || { echo "::error::$file: $have on $RELEASE, not $want"; exit 1; }
+          for wheel in *.whl; do
+            metadata=$(unzip -Z1 "$wheel" | grep -E '^[^/]+\.dist-info/METADATA$')
+            unzip -p "$wheel" "$metadata" > "$wheel.metadata"
           done
+          bash ../dew/release_commit.sh *.whl *.whl.metadata wheels-*.sha256 debug-*.tar.gz
