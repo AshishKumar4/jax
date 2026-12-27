@@ -1,4 +1,4 @@
-# One complete Python/CUDA cell. Only the transfer jobs see the storage credentials.
+# One complete Python/CUDA cell. It holds no credential of the storage: a signed link reads its snapshot.
 name: Linux wheel cell
 on:
   workflow_call:
@@ -11,12 +11,9 @@ on:
       cell: {type: string, required: true}
       cache: {type: boolean, required: true}
       debug: {type: boolean, required: true}
-      snapshots: {type: string, required: true}
+      links: {type: string, required: true}
     secrets:
-      R2_ACCOUNT_ID: {required: true}
-      R2_BUCKET: {required: true}
-      R2_ACCESS_KEY_ID: {required: true}
-      R2_SECRET_ACCESS_KEY: {required: true}
+      LINKS_KEY: {required: true}
 
 permissions:
   contents: read
@@ -26,45 +23,8 @@ defaults:
   run:
     shell: bash
 
-env:
-  KEY: ${{ inputs.snapshots }}/${{ inputs.cell }}.tar.zst
-
 jobs:
-  restore:
-    if: inputs.cache
-    runs-on: ubuntu-latest
-    outputs:
-      hit: ${{ steps.fetch.outputs.hit }}
-    steps:
-      - id: fetch
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_ENDPOINT_URL_S3: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-          BUCKET: ${{ secrets.R2_BUCKET }}
-        run: |
-          count=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$KEY" --query 'KeyCount' --no-paginate --output text)
-          if [[ $count == 0 ]]; then
-            echo "Cold cache for $KEY"
-          else
-            aws s3 cp --only-show-errors "s3://$BUCKET/$KEY" cache.tar.zst
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: steps.fetch.outputs.hit == 'true'
-        with:
-          name: restored-${{ inputs.cell }}
-          path: cache.tar.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
   build:
-    needs: restore
-    if: ${{ !cancelled() && (!inputs.cache || needs.restore.result == 'success') }}
     runs-on: ${{ inputs.runner }}
     env:
       COMMIT: ${{ inputs.commit }}
@@ -86,18 +46,23 @@ jobs:
           # A cell unpacks some ten gigabytes of toolchains and caches, waiting on the runner's disk with most of
           # its memory free. Let that memory hold them: nothing here outlives the job.
           sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=360000
-      - uses: actions/download-artifact@v4
-        if: needs.restore.outputs.hit == 'true'
-        with:
-          name: restored-${{ inputs.cell }}
-          path: ${{ runner.temp }}
       - name: Restore Bazel's action cache
-        if: needs.restore.outputs.hit == 'true'
+        if: inputs.cache
+        env:
+          LINKS: ${{ inputs.links }}
+          LINKS_KEY: ${{ secrets.LINKS_KEY }}
         run: |
-          tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/cache.tar.zst" disk
-          rm "$RUNNER_TEMP/cache.tar.zst"
-          cd "$RUNNER_TEMP/disk"
-          (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
+          cd "$RUNNER_TEMP"
+          link=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
+            awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2}')
+          if [[ -n $link ]]; then
+            # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
+            curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link"
+            tar --zstd -xf cache.tar.zst disk
+            rm cache.tar.zst
+            cd disk
+            (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
+          fi
       - name: Build
         id: build
         run: |

@@ -48,6 +48,7 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       snapshots: ${{ steps.plan.outputs.snapshots }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      links: ${{ steps.links.outputs.links }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,6 +71,33 @@ jobs:
           [[ "$toolchain" =~ ^[0-9.]+$ ]]
           matrix=$(python3 dew/wheel_matrix.py "$PYTHONS" "$CUDAS" --matrix)
           printf 'commit=%s\nsnapshots=%s\nmatrix=%s\n' "$commit" "bazel/linux/$RUNNER/$toolchain/$SYMBOLS" "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Sign a link to each cell's snapshot
+        id: links
+        if: inputs.cache == 'on'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          AWS_DEFAULT_REGION: auto
+          BUCKET: ${{ secrets.R2_BUCKET }}
+          LINKS_KEY: ${{ secrets.SNAPSHOT_LINKS_KEY }}
+          SNAPSHOTS: ${{ steps.plan.outputs.snapshots }}
+          MATRIX: ${{ steps.plan.outputs.matrix }}
+        run: |
+          # A cell reads its snapshot from R2 itself, by a link to that one object, and holds no credential of the
+          # bucket's. The links name our account and this repository is public, so they cross encrypted. The snapshots
+          # went by GitHub's artifacts, one download of which hung for good (run 52165094616).
+          stored=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$SNAPSHOTS/" --query 'Contents[].Key' --output text)
+          links=
+          for cell in $(jq -r '.cell[]' <<< "$MATRIX"); do
+            key="$SNAPSHOTS/$cell.tar.zst"
+            if tr '\t' '\n' <<< "$stored" | grep -xF "$key" > /dev/null; then
+              links+="$cell $(aws s3 presign "s3://$BUCKET/$key" --expires-in 21600)"$'\n'
+            else
+              echo "Cold cache for $key"
+            fi
+          done
+          printf 'links=%s\n' "$(printf %s "$links" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY)" >> "$GITHUB_OUTPUT"
 
   cells:
     needs: plan
@@ -79,7 +107,6 @@ jobs:
     uses: ./.github/workflows/build-plugin-part.yml
     with:
       commit: ${{ needs.plan.outputs.commit }}
-      snapshots: ${{ needs.plan.outputs.snapshots }}
       version: ${{ inputs.version }}
       runner: ${{ inputs.runner }}
       pythons: ${{ inputs.pythons }}
@@ -87,11 +114,9 @@ jobs:
       cell: ${{ matrix.cell }}
       cache: ${{ inputs.cache == 'on' }}
       debug: ${{ inputs.debug }}
+      links: ${{ needs.plan.outputs.links }}
     secrets:
-      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
-      R2_BUCKET: ${{ secrets.R2_BUCKET }}
-      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      LINKS_KEY: ${{ secrets.SNAPSHOT_LINKS_KEY }}
 
   # A cell that compiled something new left its next snapshot. The wheels do not wait for it to be stored.
   persist:
