@@ -296,9 +296,9 @@ def test_a_rebase_carries_what_the_stack_changes_as_one_release(tmp_path, monkey
     run("tag", "jax-v0.12.1")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(patch_stack, "UPSTREAM", str(tmp_path))
-    # A committer, as the workflow's runner configures one: a machine with no git identity (an armada vessel) has none.
-    for who, value in (("NAME", "t"), ("EMAIL", "t@t")):
-        monkeypatch.setenv(f"GIT_COMMITTER_{who}", value)
+    # The identity the composer configures in its clone (a machine of none refuses to commit).
+    run("config", "user.name", "t")
+    run("config", "user.email", "t@t")
     hook = tmp_path / ".git/hooks/pre-commit"
     hook.write_text("#!/bin/sh\nexit 0\n")
     hook.chmod(0o755)
