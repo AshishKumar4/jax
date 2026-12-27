@@ -262,11 +262,12 @@ def test_release_composes_locally_through_real_hooks_and_does_not_publish_on_con
 
 
 
-def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_path, monkeypatch):
-    """`rebase` carries OLD's stack onto jax-vNEW as one commit a family, each family's repairs (`fixup!`) folded
-    into it in order, a family jax-vNEW holds dropped, and one release commit versioned NEW.post1 last, however many
-    post releases OLD's stack grew through; onto an untagged upstream commit, the same version's next post. The
-    commits upstream itself put on a release's branch are no part of a stack built on that release."""
+def test_a_rebase_carries_what_the_stack_changes_as_one_release(tmp_path, monkeypatch):
+    """`rebase` carries all OLD's stack changes onto jax-vNEW as one commit versioned NEW.post1, however many post
+    releases it grew through: a fix as it was last repaired, none that jax-vNEW holds or a later post release undid,
+    though a commit between them needed it. Onto an untagged upstream commit it is the same version's next post. The
+    commits upstream itself put on a release's branch are no part of a stack built on that release. A change that
+    does not merge makes no branch, and one jax-vNEW holds whole leaves nothing to carry."""
     def run(*args: str) -> str:
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True,
                               capture_output=True, text=True).stdout
@@ -285,7 +286,9 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     run("checkout", "-q", "-b", "release/0.12.0.post2")
     commit({"jax/a.py": "a fixed\n"}, "[stack] fix-a: a is fixed")
     commit({"jax/version.py": unset.replace("None = None", 'None = "0.12.0.post1"')}, "Release 0.12.0.post1: fix-a")
-    commit({"jax/b.py": "b fixed\n"}, "[stack] fix-b: b is fixed")
+    commit({"jax/gone.py": "carried\n"}, "[stack] gone: a module upstream deleted")
+    commit({"jax/b.py": "b fixed\n", "jax/gone.py": "carried\nand changed\n"}, "b is fixed")
+    run("rm", "-q", "jax/gone.py")
     commit({"jax/a.py": "a fixed again\n"}, "fixup! [stack] fix-a: a is fixed")
     commit({"jax/version.py": unset.replace("None = None", 'None = "0.12.0.post2"')}, "Release 0.12.0.post2: fix-b")
     run("checkout", "-q", "-b", "upstream-0.12.1", "main")
@@ -301,18 +304,25 @@ def test_a_rebase_folds_the_stack_into_a_commit_a_family_and_one_release(tmp_pat
     hook.chmod(0o755)
 
     assert patch_stack.rebase("0.12.0", "0.12.1") == 0
-    subjects = run("log", "--format=%s", "jax-v0.12.1..release/0.12.1.post1").splitlines()
-    assert subjects == ["Release 0.12.1.post1: the stack carried from 0.12.0 onto jax-v0.12.1, a commit a family",
-                        "[stack] fix-a: a is fixed"]
+    assert run("log", "--format=%s", "jax-v0.12.1..release/0.12.1.post1").splitlines() == [
+        "Release 0.12.1.post1: the stack of 0.12.0 carried onto jax-v0.12.1"]
+    assert run("diff", "--name-only", "jax-v0.12.1", "release/0.12.1.post1").split() == ["jax/a.py", "jax/version.py"]
     assert run("show", "release/0.12.1.post1:jax/a.py") == "a fixed again\n"
     assert '_release_version: str | None = "0.12.1.post1"' in run(
         "show", "release/0.12.1.post1:jax/version.py")
     run("checkout", "-q", "main")
     commit({"jax/c.py": "c\n"}, "jax main: c")
-    assert patch_stack.rebase("0.12.1", "0.12.1", run("rev-parse", "main").strip()) == 0
+    onto = run("rev-parse", "main").strip()
+    assert patch_stack.rebase("0.12.1", "0.12.1", onto) == 0
     assert run("log", "--format=%s", "main..release/0.12.1.post2").splitlines() == [
-        f"Release 0.12.1.post2: the stack carried from 0.12.1 onto {run('rev-parse', 'main').strip()}, a commit a "
-        "family", "[stack] fix-a: a is fixed"]
+        f"Release 0.12.1.post2: the stack of 0.12.1 carried onto {onto}"]
     assert run("show", "release/0.12.1.post2:jax/a.py") == "a fixed again\n"
     assert run("show", "release/0.12.1.post2:jax/c.py") == "c\n" and '"0.12.1.post2"' in run(
         "show", "release/0.12.1.post2:jax/version.py")
+
+    for text, version, code in (("a otherwise\n", "0.12.2", 2), ("a fixed again\n", "0.12.3", 3)):
+        run("checkout", "-q", "-B", "upstream-next", "main")
+        commit({"jax/a.py": text, "jax/version.py": unset.replace("0.12.0", version)}, f"jax {version}")
+        run("tag", f"jax-v{version}")
+        assert patch_stack.rebase("0.12.1", version) == code
+        assert not run("branch", "--list", f"release/{version}.post1")
