@@ -88,10 +88,10 @@ jobs:
         with:
           name: restored-${{ inputs.cell }}
           path: ${{ runner.temp }}
-      - name: Restore actions and toolchain downloads
+      - name: Restore Bazel's action cache
         if: needs.restore.outputs.hit == 'true'
         run: |
-          tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/cache.tar.zst"
+          tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/cache.tar.zst" disk
           rm "$RUNNER_TEMP/cache.tar.zst"
       - name: Build
         id: build
@@ -99,7 +99,6 @@ jobs:
           export DEW_PLUGIN_TREE="$RUNNER_TEMP/tree"
           export DEW_BAZEL_DISK_CACHE=""
           if [[ "$DEW_PUBLIC_CACHE" == 1 ]]; then export DEW_BAZEL_DISK_CACHE="$RUNNER_TEMP/disk"; fi
-          export DEW_REPOSITORY_CACHE="$RUNNER_TEMP/downloads"
           bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS"
           cd "$RUNNER_TEMP/out"
           test "$(cat commit.txt)" = "$COMMIT"
@@ -121,8 +120,10 @@ jobs:
         if: inputs.cache
         run: |
           cd "$RUNNER_TEMP"
-          du -sh disk downloads
-          tar -cf - disk downloads | zstd -T0 -1 -o next.tar.zst
+          # The hermetic downloads are already compressed and publicly cached. Only Bazel's
+          # action cache owns the compiled inputs a later wheel can reuse.
+          du -sh disk
+          tar -cf - disk | zstd -T0 -1 -o next.tar.zst
       - uses: actions/upload-artifact@v4
         if: inputs.cache
         with:

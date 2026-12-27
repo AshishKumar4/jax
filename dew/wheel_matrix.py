@@ -144,8 +144,6 @@ def main() -> None:
         opts.append("--config=public_cache")
     else:
         opts.append("--remote_cache=")
-    if downloads := os.environ.get("DEW_REPOSITORY_CACHE"):
-        opts.append(f"--repository_cache={downloads}")
     if os.environ.get("DEW_PLUGIN_DEBUG") == "1":
         opts.extend(["--copt=-g1", "--strip=never", "--linkopt=-Wl,--build-id"])
     cores = len(os.sched_getaffinity(0))

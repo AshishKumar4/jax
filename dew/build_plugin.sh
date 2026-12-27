@@ -54,7 +54,8 @@ git rev-parse HEAD | tee "$out/commit.txt"
 # Use the checkout's verified binary when the host has no suitable Bazel on PATH.
 DEW_BAZEL=$(python3 - <<'PY'
 import contextlib, os, sys
-from build.tools import utils
+sys.path.insert(0, "build")
+from tools import utils
 with contextlib.redirect_stdout(sys.stderr):
     path, _ = utils.get_bazel_path(os.environ.get("DEW_BAZEL"))
 print(os.path.abspath(path))
