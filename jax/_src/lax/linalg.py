@@ -1395,12 +1395,53 @@ def _eigh_jvp_rule(
   return (v, w_real), (dv, dw)
 
 
+def _eigh_rime_cuda_lowering(
+    ctx, operand, *, lower, sort_eigenvalues, subset_by_index, algorithm
+):
+  if algorithm is None:
+    algorithm = EighImplementation.JACOBI
+  if algorithm != EighImplementation.JACOBI:
+    raise NotImplementedError(
+        f"eigh algorithm {algorithm!r} is not supported on rime_cuda (use JACOBI)"
+    )
+  operand_aval, = ctx.avals_in
+  n = operand_aval.shape[-1]
+  if not (subset_by_index is None or subset_by_index == (0, n)):
+    raise NotImplementedError("subset_by_index not supported on rime_cuda")
+  if n == 0:
+    reshape_aval = operand_aval.update(shape=operand_aval.shape[:-1])
+    return [operand, hlo.real(mlir.reshape(ctx, operand, reshape_aval))]
+  v_aval, w_aval = ctx.avals_out
+  result_types = [
+      mlir.aval_to_ir_type(ctx.module_context, v_aval),
+      mlir.aval_to_ir_type(ctx.module_context, w_aval),
+  ]
+  backend_config = f"{int(lower)},{int(sort_eigenvalues)},100,1e-6"
+  if any(not is_constant_shape(aval_out.shape) for aval_out in ctx.avals_out):
+    result_shapes = [
+        mlir.eval_dynamic_shape_as_tensor(ctx, aval_out.shape)
+        for aval_out in ctx.avals_out
+    ]
+  else:
+    result_shapes = None
+  op = mlir.custom_call(
+      "Eigh",
+      result_types=result_types,
+      operands=[operand],
+      backend_config=backend_config,
+      api_version=1,
+      result_shapes=result_shapes,
+  )
+  return op.results
+
+
 eigh_p = linalg_primitive(
     _eigh_dtype_rule, (_float | _complex,), (2,), _eigh_shape_rule, "eigh",
     multiple_results=True)
 ad.primitive_jvps[eigh_p] = _eigh_jvp_rule
 register_cpu_gpu_lowering(eigh_p, _eigh_cpu_gpu_lowering)
 register_cpu_gpu_lowering(eigh_p, _eigh_cpu_gpu_lowering, ("oneapi",))
+mlir.register_lowering(eigh_p, _eigh_rime_cuda_lowering, platform="rime_cuda")
 
 
 # Hessenberg reduction
