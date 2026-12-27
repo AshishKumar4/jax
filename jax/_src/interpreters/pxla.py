@@ -2300,14 +2300,8 @@ def check_array_xla_sharding_layout_match(
         f"Here are {num_mismatch_str}:\n{str_errors}")
 
 def batch_spec(spec, dim, val):
-  if isinstance(spec, PartitionSpec):
-    parts = spec.partitions
-    too_short = dim - len(parts)
-    if too_short > 0:
-      parts += (None,) * too_short
-    return spec.update(partitions=tuple_insert(parts, dim, val))
-  too_short = dim - len(spec)
+  parts = spec.partitions
+  too_short = dim - len(parts)
   if too_short > 0:
-    spec += (None,) * too_short
-  new_partitions = tuple_insert(spec, dim, val)
-  return PartitionSpec(*new_partitions)
+    parts += (None,) * too_short
+  return spec.update(partitions=tuple_insert(parts, dim, val))

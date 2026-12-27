@@ -28,6 +28,7 @@ from jax._src.lib import xla_client
 from jax._src.numpy import lax_numpy as jnp
 from jax._src.numpy import scalar_types as jnp_types
 from jax._src.sharding import Sharding
+from jax._src.sharding_impls import SingleDeviceSharding
 from jax._src.typing import Array, DLDeviceType, DTypeLike
 
 import numpy as np
@@ -60,24 +61,58 @@ def is_supported_dtype(dtype: DTypeLike) -> bool:
   return np.dtype(dtype) in SUPPORTED_DTYPES_SET
 
 
+_PINNED_HOST_DL_DEVICES = (
+    DLDeviceType.kDLCUDAHost,
+    DLDeviceType.kDLROCMHost,
+    DLDeviceType.kDLTPUHost,
+)
+
+_HOST_DL_DEVICES = (
+    DLDeviceType.kDLCPU,
+    *_PINNED_HOST_DL_DEVICES,
+)
+
+
+def _target_memory_kind(dl_device_type: DLDeviceType | None) -> str | None:
+  if dl_device_type is None or dl_device_type == DLDeviceType.kDLCPU:
+    return None
+  if dl_device_type in _PINNED_HOST_DL_DEVICES:
+    return "pinned_host"
+  return "device"
+
+
 def _to_dlpack(x: Array, stream: int | Any | None,
                src_device: _jax.Device | None = None,
                device: _jax.Device | None = None,
                copy: bool | None = None,
-               max_version: tuple[int, int] | None = None):
+               max_version: tuple[int, int] | None = None,
+               target_memory_kind: str | None = None):
 
   if src_device is None:
     src_device, = x.devices()
+  src_memory_kind = x.sharding.memory_kind or "device"
+  memory_mismatch = (
+      target_memory_kind is not None and src_memory_kind != target_memory_kind
+  )
+  device_mismatch = device is not None and (
+      src_device is None or device != src_device
+  )
   copied = False
-  if device and (src_device is None or device != src_device):
+  if device is not None and (device_mismatch or memory_mismatch):
     if copy is not None and not copy:
       raise ValueError(
-        f"Specified {device=} which requires a copy since the source device "
-        f"is {repr(src_device)}, however copy=False. Set copy=True or "
-        "copy=None to perform the requested operation."
+        f"Specified {device=} (memory_kind={target_memory_kind!r}) which "
+        f"requires a copy since the source is {repr(src_device)} "
+        f"(memory_kind={src_memory_kind!r}), however copy=False. Set copy=True "
+        "or copy=None to perform the requested operation."
       )
     else:
-      arr = device_put(x, device)
+      target = (
+          SingleDeviceSharding(device, memory_kind=target_memory_kind)
+          if target_memory_kind is not None
+          else device
+      )
+      arr = device_put(x, target)
       copied = True
   elif copy:
     arr = _array_copy(x)
@@ -183,6 +218,8 @@ def to_dlpack(x: Array, stream: int | Any | None = None,
           f" unsupported device type (DLDeviceType: {dl_device_type})"
       ) from None
 
+  target_memory_kind = _target_memory_kind(dl_device_type)
+
   # As new versions are adopted over time, we can maintain some legacy paths
   # for compatibility mediated through the max_version parameter.
   if max_version is None or max_version >= DLPACK_VERSION:
@@ -193,6 +230,7 @@ def to_dlpack(x: Array, stream: int | Any | None = None,
       device=device,
       copy=copy,
       max_version=max_version,
+      target_memory_kind=target_memory_kind,
     )
   elif max_version >= MIN_DLPACK_VERSION:
     # Oldest supported
@@ -202,6 +240,7 @@ def to_dlpack(x: Array, stream: int | Any | None = None,
       device=device,
       copy=copy,
       max_version=max_version,
+      target_memory_kind=target_memory_kind,
     )
   else:
     raise BufferError(
@@ -219,7 +258,9 @@ def _check_device(device, dlpack_device, copy):
       )
 
 
-def _place_array(_arr, device, dlpack_device, copy, target_format=None):
+def _place_array(
+    _arr, device, dlpack_device, copy, target_format=None, target_sharding=None
+):
   if target_format is not None:
     same_layout = (
         target_format.layout is None
@@ -242,10 +283,20 @@ def _place_array(_arr, device, dlpack_device, copy, target_format=None):
             "copy=True or copy=None to perform the requested operation."
         )
       return device_put(_arr, target_format)
+  elif target_sharding is not None and not target_sharding.is_equivalent_to(
+      _arr.sharding, _arr.ndim
+  ):
+    if copy is not None and not copy:
+      raise ValueError(
+          f"Specified device={target_sharding} which requires a copy since the "
+          f"source sharding is {_arr.sharding}, however copy=False. Set "
+          "copy=True or copy=None to perform the requested operation."
+      )
+    return device_put(_arr, target_sharding)
   if device and dlpack_device != device:
     return device_put(_arr, device)
   if copy:
-    return jnp.array(_arr, copy=True)
+    return _array_copy(_arr)
   return _arr
 
 
@@ -331,15 +382,32 @@ def from_dlpack(
     ) from None
 
   dlpack_device = backend.device_from_local_hardware_id(device_id)
+  is_pinned_host = dl_device_type in _PINNED_HOST_DL_DEVICES
+  is_host_source = dl_device_type in _HOST_DL_DEVICES
   _check_device(device, dlpack_device, copy)
+  same_device_and_memory = device is None or (
+      dlpack_device == device
+      and (
+          target_sharding is None
+          or (
+              target_sharding.memory_kind == "pinned_host"
+              if is_pinned_host
+              else target_sharding.memory_kind in (None, "device")
+          )
+      )
+  )
+  if not same_device_and_memory and copy is not None and not copy:
+    raise ValueError(
+        f"Specified device={target_format or target_sharding or device} which "
+        f"requires a copy since the source is {repr(dlpack_device)} "
+        f"(memory_kind={'pinned_host' if is_pinned_host else 'device'!r}), "
+        "however copy=False. Set copy=True or copy=None to perform the "
+        "requested operation."
+    )
   if _is_tensorflow_tensor(external_array):
     # TensorFlow does not support stream=.
     stream = None
-  elif dl_device_type in (
-      DLDeviceType.kDLCUDAHost,
-      DLDeviceType.kDLROCMHost,
-      DLDeviceType.kDLTPUHost,
-  ):
+  elif is_pinned_host:
     # Some producers (e.g. torch.Tensor with is_pinned()) route pinned tensors
     # through their CPU __dlpack__, which rejects a non-None stream argument.
     stream = None
@@ -356,30 +424,17 @@ def from_dlpack(
   except TypeError:
     dlpack = external_array.__dlpack__(stream=stream)
 
-  is_pinned_host = dl_device_type in (
-      DLDeviceType.kDLCUDAHost,
-      DLDeviceType.kDLROCMHost,
-      DLDeviceType.kDLTPUHost,
-  )
-  same_device_and_memory = device is None or (
-      dlpack_device == device
-      and (
-          target_sharding is None
-          or (
-              target_sharding.memory_kind == "pinned_host"
-              if is_pinned_host
-              else target_sharding.memory_kind in (None, "device")
-          )
-      )
-  )
   layout = (
       target_format.layout
       if target_format is not None and same_device_and_memory
       else None
   )
+  # Device-memory capsules (e.g. kDLCUDA) cannot be passed to BufferFromHostBuffer:
+  # import a stream-aware device view first and perform the copy on-device below.
+  import_copy = copy if is_host_source else (False if copy else copy)
   try:
     arr = _jax.dlpack_managed_tensor_to_buffer(
-        dlpack, dlpack_device, stream, copy, int(dl_device_type), layout
+        dlpack, dlpack_device, stream, import_copy, int(dl_device_type), layout
     )
   except xla_client.XlaRuntimeError as e:
     se = str(e)
@@ -395,7 +450,9 @@ def from_dlpack(
   # TODO(phawkins): when we are ready to support x64 arrays in
   # non-x64 mode, change the semantics to not canonicalize here.
   arr = jnp.asarray(arr, dtype=dtypes.canonicalize_dtype(arr.dtype))
-  if copy:
+  if copy and is_host_source:
     # copy was already handled by dlpack_managed_tensor_to_buffer.
     copy = None
-  return _place_array(arr, device, dlpack_device, copy, target_format)
+  return _place_array(
+      arr, device, dlpack_device, copy, target_format, target_sharding
+  )
