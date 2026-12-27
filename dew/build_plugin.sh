@@ -37,8 +37,13 @@ rm -rf "$tree/jax"
 # user's work to the fleet's watch, which would keep the node up for its idle hours. A server that will not stop
 # (Bazel's exit 36, its SIGKILL not taken in time) fails nothing: under errexit it ended the trap and turned a green
 # build's exit into 36 (post98 x86_64, 2026-11-15).
-trap '(cd "$tree/jax" 2>/dev/null && "${DEW_BAZEL:-bazel}" shutdown) || true
-      rm -rf "$tree/jax"' EXIT
+cleanup() {
+  if [[ -n "${DEW_PLUGIN_TESTS:-}${DEW_PLUGIN_TESTS_BUILT:-}" && -n "${DEW_BAZEL:-}" ]]; then
+    "$DEW_BAZEL" shutdown || echo "Bazel shutdown reported status $? in $PWD" >&2
+  fi
+  if [[ -n "${DEW_PLUGIN_TREE:-}" ]]; then rm -rf "$tree/jax"; else rm -rf "$tree"; fi
+}
+trap cleanup EXIT
 mkdir -p "$out/dist"
 # Fetched by name or sha alike (git clone --branch takes no sha), then checked out detached.
 git init -q "$tree/jax"
@@ -46,18 +51,24 @@ cd "$tree/jax"
 git fetch -q --depth=1 https://github.com/AshishKumar4/jax "$ref"
 git checkout -q --detach FETCH_HEAD
 git rev-parse HEAD | tee "$out/commit.txt"
+# Use the checkout's verified binary when the host has no suitable Bazel on PATH.
+DEW_BAZEL=$(python3 - <<'PY'
+import contextlib, os, sys
+from build.tools import utils
+with contextlib.redirect_stdout(sys.stderr):
+    path, _ = utils.get_bazel_path(os.environ.get("DEW_BAZEL"))
+print(os.path.abspath(path))
+PY
+)
+export DEW_BAZEL
 base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
 case "$version" in "$base"?*) suffix=${version#"$base"} ;; *) echo "$version is not $base with a suffix"; exit 1 ;; esac
 sed -i "s/^_release_version: str | None = .*/_release_version: str | None = None/" jax/version.py
 grep -q "^_release_version: str | None = None$" jax/version.py
 # Pass these after the checkout's CI preset so it cannot select an HTTP cache. Bazel itself keys
 # dependent actions by their inputs, command and platform, also when two machines use the same disk.
-# The cache, shared by every build of every machine, kept under 20 GB by Bazel's own collection, which runs
-# while the server idles: after 30 s, so the pauses between a build's cells collect, not 5 min, which they
-# never reach.
 cache_dir=${DEW_BAZEL_DISK_CACHE-"$HOME/.cache/dew-bazel-disk"}
-cache=(--remote_cache= "--disk_cache=$cache_dir" --experimental_disk_cache_gc_max_size=20G
-       --experimental_disk_cache_gc_idle_delay=30s)
+cache=(--remote_cache= "--disk_cache=$cache_dir")
 # DEW_PLUGIN_TESTS: Bazel test targets run in the same tree before the builds, with the first CUDA's config, each
 # `target` or `target=FILTER` (its cases alone, --test_filter), every one with --keep_going so one pass reports every
 # compile error it reaches; each target's log and Bazel's exit in OUT/tests.tsv (0 passed, 3 a test failed, 1 a

@@ -62,9 +62,9 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
     # Each configure writes .jax_configure.bazelrc and bazel-bin in its own workspace.
     if path.exists():
         shutil.rmtree(path)
-    subprocess.run(["git", "clone", "-q", "--local", str(tree), str(path)], check=True)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(path), "HEAD"], cwd=tree, check=True)
     shutil.copyfile(tree / "jax/version.py", path / "jax/version.py")
-    bazel = os.environ.get("DEW_BAZEL", "bazel")
+    bazel = os.environ["DEW_BAZEL"]
     config = f"ci_linux_{machine}"
     gpu = "jax-cuda-plugin" in cell.wheels
     if gpu:
@@ -77,7 +77,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
         try:
             # Let the pinned JAX configure its hermetic toolchains, then ask Bazel for all
             # targets together. build.py's ordinary loop waits for one wheel before the next.
-            run(sys.executable, "build/build.py", "build", "--configure_only",
+            run(sys.executable, "build/build.py", "build", "--configure_only", f"--bazel_path={bazel}",
                 f"--wheels={','.join(cell.wheels)}", f"--cuda_major_version={cell.cuda}",
                 f"--python_version={cell.python}", f"--bazel_options=--config={config}",
                 *(f"--bazel_options={option}" for option in options))
@@ -91,7 +91,10 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
             print("\n".join(log.read_text(errors="replace").splitlines()[-60:]), file=sys.stderr)
             raise
         finally:
-            subprocess.run([bazel, "shutdown"], cwd=path, check=True, stdout=output, stderr=subprocess.STDOUT)
+            status = subprocess.run([bazel, "shutdown"], cwd=path, stdout=output, stderr=subprocess.STDOUT)
+            if status.returncode:
+                print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
+            shutil.rmtree(path)
     elapsed = round(time.monotonic() - started)
     print(f"{cell.name} completed in {elapsed}s", flush=True)
     for line in log.read_text(errors="replace").splitlines():
