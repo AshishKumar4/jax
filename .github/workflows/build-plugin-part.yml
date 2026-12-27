@@ -120,6 +120,14 @@ jobs:
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace-${{ inputs.cell }}
+          path: |
+            ${{ runner.temp }}/out/plugin-*.log
+            ${{ runner.temp }}/out/profile-*.gz
+          retention-days: 3
       - name: Keep this cell's action cache
         id: snapshot
         if: inputs.cache

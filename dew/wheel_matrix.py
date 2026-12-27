@@ -84,6 +84,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
             targets = ["//jaxlib/tools:" + name.replace("cuda", f"cuda{cell.cuda}").replace("-", "_") + "_wheel"
                        for name in cell.wheels]
             run(bazel, "build", f"--jobs={jobs}", f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
+                f"--profile={out / f'profile-{cell.name}.gz'}",
                 *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets)
             for name in cell.filenames(version, machine):
                 shutil.copyfile(path / "bazel-bin/jaxlib/tools/dist" / name, out / "dist" / name)
