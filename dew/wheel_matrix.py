@@ -55,25 +55,26 @@ def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[C
     return cells
 
 
-def pruned(disk: Path, record: Path) -> None:
-    """Bazel's disk cache at DISK left the blobs RECORD names, its action cache's directory after the build, and the
-    results that name no other: a cell's snapshot grew with each source it had built, by some 300 MB for two
-    releases', and each cell downloads its own. The record holds the digest of each output the build stands on as
-    its length, 32, and its bytes (MetadataDigestUtils); what else in it reads so names no blob. Its dump prints
-    every header of every compile beside them, for minutes."""
+def pruned(disk: Path, record: Path, began: float) -> None:
+    """Bazel's disk cache at DISK left what the build that BEGAN then stands on: the blobs RECORD names, its action
+    cache's directory after it, and those it wrote or read, which Bazel touches; and the results that name no other. A
+    cell's snapshot grew with each source it had built, by some 300 MB for two releases', and each cell downloads its
+    own. The record holds the digest of each output left in the cache as its length, 32, and its bytes
+    (MetadataDigestUtils), what else in it reads so naming no blob, but none of an action run here, whose outputs
+    are files. Its dump prints every header of every compile beside them, for minutes."""
     held = b"".join(path.read_bytes() for path in record.iterdir())
     named = {found[1].hex() for found in re.finditer(rb"\x20(?=(.{32}))", held, re.DOTALL)}
-    blobs = [path for path in (disk / "cas").rglob("*") if path.is_file()]
-    unused = [path for path in blobs if path.name not in named]
-    if len(unused) == len(blobs):
+    blobs = {path.name: path for path in (disk / "cas").rglob("*") if path.is_file()}
+    if not named & blobs.keys():
         raise ValueError(f"{record} names none of the {len(blobs)} blobs the build kept: it is read wrongly")
-    for path in unused:
-        path.unlink()
+    kept = named | {name for name, path in blobs.items() if path.stat().st_mtime >= began}
+    for name in blobs.keys() - kept:
+        blobs[name].unlink()
     for path in [path for path in (disk / "ac").rglob("*") if path.is_file()]:
         if not {digest.decode() for digest in re.findall(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", path.read_bytes())
-                } <= named:
+                } <= kept:
             path.unlink()
-    print(f"{len(blobs) - len(unused)} of {len(blobs)} cached blobs are this build's", flush=True)
+    print(f"{len(blobs.keys() & kept)} of {len(blobs)} cached blobs are this build's", flush=True)
 
 
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
@@ -84,7 +85,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
     among its outputs, which Bazel takes that record's word for and no cache holds. The record names each output the
     build stands on by its digest: the disk cache keeps those alone (`pruned`)."""
     machine = platform.machine()
-    started = time.monotonic()
+    began, started = time.time(), time.monotonic()
     path = tree.parent / cell.name
     # Each configure writes .jax_configure.bazelrc and bazel-bin in its own workspace.
     if path.exists():
@@ -128,7 +129,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
             shutil.rmtree(path)
     if snapshot:
-        pruned(snapshot, Path(base, "action_cache"))
+        pruned(snapshot, Path(base, "action_cache"), began)
         kept = subprocess.check_output(["find", "action_cache", "execroot/_main/bazel-out", "(", "-type", "l", "-o",
                                         "-path", "action_cache/*", "-type", "f", ")", "-print0"], cwd=base)
         subprocess.run(["tar", "--null", "--files-from=-", "-cf", record], cwd=base, input=kept, check=True)
