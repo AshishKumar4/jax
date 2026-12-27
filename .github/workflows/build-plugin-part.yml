@@ -11,7 +11,7 @@ on:
       cell: {type: string, required: true}
       cache: {type: boolean, required: true}
       debug: {type: boolean, required: true}
-      toolchain: {type: string, required: true}
+      snapshots: {type: string, required: true}
     secrets:
       R2_ACCOUNT_ID: {required: true}
       R2_BUCKET: {required: true}
@@ -27,7 +27,7 @@ defaults:
     shell: bash
 
 env:
-  KEY: bazel/linux/${{ inputs.runner }}/${{ inputs.toolchain }}/${{ inputs.debug && 'debug' || 'release' }}/${{ inputs.cell }}.tar.zst
+  KEY: ${{ inputs.snapshots }}/${{ inputs.cell }}.tar.zst
 
 jobs:
   restore:
@@ -37,7 +37,7 @@ jobs:
       hit: ${{ steps.fetch.outputs.hit }}
     steps:
       - id: fetch
-        env: &storage
+        env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_ENDPOINT_URL_S3: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
@@ -66,8 +66,6 @@ jobs:
     needs: restore
     if: ${{ !cancelled() && (!inputs.cache || needs.restore.result == 'success') }}
     runs-on: ${{ inputs.runner }}
-    outputs:
-      changed: ${{ steps.snapshot.outputs.changed }}
     env:
       COMMIT: ${{ inputs.commit }}
       VERSION: ${{ inputs.version }}
@@ -140,10 +138,7 @@ jobs:
           # If every compiled action was present, leave the existing R2 object alone.
           if [[ -f restored.actions ]]; then
             (cd disk && find ac cas -type f -printf '%p:%s\0' | sort -z) > built.actions
-            if cmp -s restored.actions built.actions; then
-              echo "No new Bazel actions"
-              exit 0
-            fi
+            if cmp -s restored.actions built.actions; then exit 0; fi
           fi
           # The hermetic downloads are already compressed and publicly cached. Only Bazel's
           # action cache owns the compiled inputs a later wheel can reuse.
@@ -158,15 +153,3 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-
-  persist:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.changed == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: next-${{ inputs.cell }}
-      - name: Replace the previous snapshot atomically
-        env: *storage
-        run: aws s3 cp --only-show-errors next.tar.zst "s3://$BUCKET/$KEY"
