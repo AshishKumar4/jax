@@ -2,7 +2,7 @@
 # extra, requires it, so Dew's lock installs on no Windows machine (check-install 46846139579). Built from PyPI's
 # own source distribution, unmodified (its sha256 checked below), for CPython 3.12, 3.13 and 3.14 on win_amd64,
 # with the one flag its build lacks there: its C++ uses std::string_view (C++17), which MSVC's default C++14 does
-# not declare (probe-windows-sdist 46851709851: error C2039 'string_view': is not a member of 'std'); setup.py
+# not declare (run 46851709851: error C2039 'string_view': is not a member of 'std'); setup.py
 # passes -std=c++17 to GCC and Clang alone, so MSVC is given /std:c++17 through its CL variable. Its pybind
 # module also names POSIX's ssize_t, which MSVC has none of (46853987311: error C2065 'ssize_t': undeclared
 # identifier), so the build includes the Windows SDK's BaseTsd.h first and reads ssize_t as its SSIZE_T, the same
