@@ -115,7 +115,14 @@ jobs:
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           BUCKET: ${{ secrets.R2_BUCKET }}
           KEY: ${{ needs.plan.outputs.snapshots }}/${{ matrix.cell }}.tar.zst
-        run: if [[ -f next.tar.zst ]]; then aws s3 cp --only-show-errors next.tar.zst "s3://$BUCKET/$KEY"; else echo "No new Bazel actions"; fi
+        run: |
+          # In one request, which R2 takes up to 5 GiB of: it lost parts of a multipart upload as it completed two of
+          # these (InvalidPart, run 52151132962), as others have found of large ones since October 2026.
+          if [[ -f next.tar.zst ]]; then
+            aws s3api put-object --bucket "$BUCKET" --key "$KEY" --body next.tar.zst
+          else
+            echo "No new Bazel actions"
+          fi
 
   assemble:
     needs: [plan, cells]
