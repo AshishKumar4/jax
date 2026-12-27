@@ -56,6 +56,9 @@ jobs:
           link=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
             awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2}')
           if [[ -n $link ]]; then
+            # curl's errors name the host, and this log is public.
+            host=${link#*://}
+            printf '::add-mask::%s\n' "$link" "${host%%/*}"
             # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
             curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link"
             tar --zstd -xf cache.tar.zst disk

@@ -92,7 +92,7 @@ jobs:
           for cell in $(jq -r '.cell[]' <<< "$MATRIX"); do
             key="$SNAPSHOTS/$cell.tar.zst"
             if tr '\t' '\n' <<< "$stored" | grep -xF "$key" > /dev/null; then
-              links+="$cell $(aws s3 presign "s3://$BUCKET/$key" --expires-in 21600)"$'\n'
+              links+="$cell $(aws s3 presign "s3://$BUCKET/$key" --expires-in 86400)"$'\n'
             else
               echo "Cold cache for $key"
             fi
