@@ -412,6 +412,10 @@ archive_override(
         # ("`LessThan` is not serializable"): only a sort built with no comparator's name has none to write. Delete
         # when upstream's ToProto(SortThunk) asks for the name.
         "//third_party:xla/cpu_sort_thunk_after_run.patch",
+        # IFRT read the metadata before an executable through a protobuf stream over both, whose chunks an int counts: a
+        # program the compilation cache holds past 2 GiB aborted the process that read it ("Check failed: buffer_size >=
+        # 0", Dew row 16588). Delete when upstream's CommonMetadata::Deserialize bounds what it streams.
+        "//third_party:xla/ifrt_metadata_past_2gib.patch",
     ],
 )
 

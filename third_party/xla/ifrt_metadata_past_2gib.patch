@@ -1,0 +1,96 @@
+diff --git a/xla/python/pjrt_ifrt/BUILD b/xla/python/pjrt_ifrt/BUILD
+index ec3117f..72da84c 100644
+--- a/xla/python/pjrt_ifrt/BUILD
++++ b/xla/python/pjrt_ifrt/BUILD
+@@ -720,6 +720,7 @@ xla_cc_test(
+         "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_matchers",
+         "@com_google_absl//absl/status:statusor",
++        "@com_google_absl//absl/strings:cord",
+         "@com_google_absl//absl/strings:string_view",
+         "@com_google_absl//absl/types:span",
+         "@com_google_googletest//:gtest_main",
+diff --git a/xla/python/pjrt_ifrt/pjrt_compiler_test.cc b/xla/python/pjrt_ifrt/pjrt_compiler_test.cc
+index e693972..c2b9eff 100644
+--- a/xla/python/pjrt_ifrt/pjrt_compiler_test.cc
++++ b/xla/python/pjrt_ifrt/pjrt_compiler_test.cc
+@@ -18,7 +18,9 @@ limitations under the License.
+ #include <gmock/gmock.h>
+ #include <gtest/gtest.h>
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -30,6 +32,7 @@ limitations under the License.
+ #include "absl/status/status.h"
+ #include "absl/status/status_matchers.h"
+ #include "absl/status/statusor.h"
++#include "absl/strings/cord.h"
+ #include "absl/strings/string_view.h"
+ #include "absl/types/span.h"
+ #include "xla/hlo/builder/xla_computation.h"
+@@ -45,11 +48,13 @@ limitations under the License.
+ #include "xla/python/ifrt/attribute_map.h"
+ #include "xla/python/ifrt/compiler.h"
+ #include "xla/python/ifrt/device_list.h"
++#include "xla/python/ifrt/executable.h"
+ #include "xla/python/ifrt/hlo/hlo_program.h"
+ #include "xla/python/ifrt/mock.h"
+ #include "xla/python/ifrt/program.h"
+ #include "xla/python/ifrt/rtti.h"
+ #include "xla/python/ifrt/topology.h"
++#include "xla/python/pjrt_ifrt/pjrt_executable.h"
+ #include "xla/python/pjrt_ifrt/pjrt_topology.h"
+ #include "xla/python/pjrt_ifrt/xla_compiler.h"
+ #include "xla/tsl/concurrency/ref_count.h"
+@@ -312,6 +317,22 @@ TEST_F(PjRtCompilerTest,
+                        HasSubstr("does not implement PjRtPhaseCompiler")));
+ }
+ 
++TEST(PjRtExecutableTest, DeserializesMetadataOfAnExecutablePast2GiB) {
++  // Empty metadata is one zero byte. No other page of these is touched.
++  constexpr size_t kSize = (size_t{2} << 30) + 1;
++  std::unique_ptr<char, decltype(&std::free)> zeros(
++      static_cast<char*>(std::calloc(kSize, 1)), &std::free);
++  ASSERT_NE(zeros, nullptr);
++  auto read = PjRtExecutable::CommonMetadata::Deserialize(
++      absl::MakeCordFromExternal(absl::string_view(zeros.get(), kSize), [] {}),
++      [](const ExecutableVersion&, const DeviceListRef&) {
++        return absl::OkStatus();
++      },
++      XlaDeserializeExecutableOptions());
++  ASSERT_TRUE(read.ok()) << read.status();
++  EXPECT_EQ(read->second.size(), kSize - 1);
++}
++
+ }  // namespace
+ }  // namespace ifrt
+ }  // namespace xla
+diff --git a/xla/python/pjrt_ifrt/pjrt_executable.cc b/xla/python/pjrt_ifrt/pjrt_executable.cc
+index 3d387af..c458d41 100644
+--- a/xla/python/pjrt_ifrt/pjrt_executable.cc
++++ b/xla/python/pjrt_ifrt/pjrt_executable.cc
+@@ -17,6 +17,7 @@ limitations under the License.
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -889,7 +890,11 @@ PjRtExecutable::CommonMetadata::Deserialize(
+         is_executable_version_compatible,
+     const XlaDeserializeExecutableOptions& xla_deserialize_executable_options) {
+   SerializedXlaExecutableMetadata metadata;
+-  tsl::protobuf::io::CordInputStream input_stream(&serialized_executable);
++  // A protobuf stream counts a chunk's bytes in an int, and the executable
++  // behind the metadata may be one chunk past that.
++  const absl::Cord head =
++      serialized_executable.Subcord(0, std::numeric_limits<int>::max());
++  tsl::protobuf::io::CordInputStream input_stream(&head);
+   if (!tsl::protobuf::util::ParseDelimitedFromZeroCopyStream(
+           &metadata, &input_stream, nullptr)) {
+     return absl::InvalidArgumentError(
