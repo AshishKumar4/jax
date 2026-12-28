@@ -87,15 +87,16 @@ jobs:
           # A cell reads its snapshot from R2 itself, by a link to that one object, and holds no credential of the
           # bucket's. The links name our account and this repository is public, so they cross encrypted. The snapshots
           # went by GitHub's artifacts, one download of which hung for good (run 52165094616).
-          stored=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$SNAPSHOTS/" --query 'Contents[].Key' --output text)
+          stored=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$SNAPSHOTS/" --query 'Contents[].Key' --output text |
+            tr '\t' '\n')
           links=
           for cell in $(jq -r '.cell[]' <<< "$MATRIX"); do
-            key="$SNAPSHOTS/$cell.tar.zst"
-            if tr '\t' '\n' <<< "$stored" | grep -xF "$key" > /dev/null; then
-              links+="$cell $(aws s3 presign "s3://$BUCKET/$key" --expires-in 86400)"$'\n'
-            else
-              echo "Cold cache for $key"
-            fi
+            # Without a snapshot of its own, those of its CUDA's and its Python's other cells: the actions they share
+            # with it are keyed alike, and one that compiled them all again ran past GitHub's six hours (52262357276).
+            keys=$(grep -xF "$SNAPSHOTS/$cell.tar.zst" <<< "$stored" ||
+              grep -E "/(${cell%-*}-cuda[0-9]+|cp[0-9]+-${cell#*-})\.tar\.zst$" <<< "$stored" || true)
+            echo "$cell starts from ${keys:-nothing}"
+            for key in $keys; do links+="$cell $(aws s3 presign "s3://$BUCKET/$key" --expires-in 86400)"$'\n'; done
           done
           printf 'links=%s\n' "$(printf %s "$links" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY)" >> "$GITHUB_OUTPUT"
 

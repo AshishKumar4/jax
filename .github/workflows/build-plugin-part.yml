@@ -53,9 +53,10 @@ jobs:
           LINKS_KEY: ${{ secrets.LINKS_KEY }}
         run: |
           cd "$RUNNER_TEMP"
-          link=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
+          links=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
             awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2}')
-          if [[ -n $link ]]; then
+          # Each file of a snapshot is named by a hash of its content or its action, so several unpack into one.
+          for link in $links; do
             # curl's errors name the host, and this log is public.
             host=${link#*://}
             printf '::add-mask::%s\n' "$link" "${host%%/*}"
@@ -63,6 +64,8 @@ jobs:
             curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link"
             tar --zstd -xf cache.tar.zst disk
             rm cache.tar.zst
+          done
+          if [[ -n $links ]]; then
             cd disk
             (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
           fi
@@ -74,7 +77,8 @@ jobs:
           if [[ "$DEW_PUBLIC_CACHE" == 1 ]]; then export DEW_BAZEL_DISK_CACHE="$RUNNER_TEMP/disk"; fi
           # The x86_64 image names the Android SDK removed above, which Bazel's Android rules then look for.
           unset ANDROID_HOME ANDROID_SDK_ROOT
-          bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS"
+          # Within GitHub's six hours, so that a build cut short keeps what it compiled and the next ask goes on from it.
+          timeout --kill-after=300 19800 bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS"
           cd "$RUNNER_TEMP/out"
           test "$(cat commit.txt)" = "$COMMIT"
           (cd dist && sha256sum -c ../wheels.sha256)
@@ -101,7 +105,7 @@ jobs:
           retention-days: 3
       - name: Keep this cell's action cache
         id: snapshot
-        if: inputs.cache
+        if: ${{ !cancelled() && inputs.cache }}
         run: |
           cd "$RUNNER_TEMP"
           # Bazel touches the files it reads, so compare their content-addressed keys.
@@ -116,7 +120,7 @@ jobs:
           tar -cf - disk | zstd -T0 -1 -o next.tar.zst
           echo "changed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: steps.snapshot.outputs.changed == 'true'
+        if: ${{ !cancelled() && steps.snapshot.outputs.changed == 'true' }}
         with:
           name: next-${{ inputs.cell }}
           path: ${{ runner.temp }}/next.tar.zst
