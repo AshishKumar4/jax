@@ -28,6 +28,10 @@ on:
         type: choice
         options: ["on", "off"]
         default: "on"
+      built:
+        description: "A signed link to the whole set, built on a node of Dew's by dew/build_plugin.sh: no cell builds here"
+      sha256:
+        description: "That archive's sha256"
       debug:
         description: "Build with line tables and attach separate debug symbols"
         type: boolean
@@ -104,6 +108,7 @@ jobs:
 
   cells:
     needs: plan
+    if: inputs.built == ''
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -151,7 +156,7 @@ jobs:
   # A cell that compiled something new left its next snapshot. The wheels do not wait for it to be stored.
   persist:
     needs: [plan, cells]
-    if: ${{ !cancelled() && inputs.cache == 'on' && needs.plan.result == 'success' }}
+    if: ${{ !cancelled() && inputs.cache == 'on' && inputs.built == '' && needs.plan.result == 'success' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -181,7 +186,7 @@ jobs:
 
   assemble:
     needs: [plan, cells, python]
-    # aarch64's run has no `python`, which is skipped.
+    # aarch64's run has no `python`, and a set a node built no `cells`: they are skipped.
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
@@ -199,9 +204,24 @@ jobs:
           sparse-checkout: dew
           persist-credentials: false
       - uses: actions/download-artifact@v4
+        if: inputs.built == ''
         with:
           pattern: wheels-*
           path: cells
+      - name: Fetch the set a node built
+        if: inputs.built != ''
+        env:
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          # The link is read from the event's own file and masked before anything names it: this log is public.
+          link=$(jq -r .inputs.built "$GITHUB_EVENT_PATH")
+          host=${link#*://}
+          printf '::add-mask::%s\n' "$link" "${host%%/*}"
+          curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o built.tar "$link"
+          sha256sum -c <<< "$SHA256  built.tar"
+          mkdir -p cells/wheels-built
+          tar -xf built.tar -C cells/wheels-built
+          rm built.tar
       - uses: actions/download-artifact@v4
         if: needs.python.result == 'success'
         with:
