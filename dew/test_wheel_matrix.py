@@ -22,18 +22,23 @@ def test_a_snapshot_keeps_the_outputs_its_build_stands_on_and_the_results_that_n
         if digest != made:
             os.utime(disk / "cas" / digest[:2] / digest, (began - 9,) * 2)
     (disk / "ac/00").mkdir(parents=True)
-    empty = hashlib.sha256().hexdigest()  # which Bazel's cache never holds
-    for name, named in (("whole", [used, made, empty]), ("torn", [used, unused]), ("dangling", [used, "d4" * 32])):
+
+    def result(name: str, *named: str) -> None:
         (disk / "ac/00" / name).write_bytes(b"\n\x44" + b"\x12\x40".join(digest.encode() for digest in named))
+
+    result("whole", used, made, hashlib.sha256().hexdigest())  # an empty output, whose blob Bazel's cache never holds
+    result("torn", used, unused)
     (disk / "output_base.tar").write_bytes(b"record")
-    held = {path.name for path in disk.rglob("*") if path.is_file()} - {"dangling"}
+    held = {path.name for path in disk.rglob("*") if path.is_file()}
 
     record.mkdir()
     (record / "action_cache.blaze").write_bytes(b"\x20 a path of spaces " * 9)
     wheel_matrix.pruned(disk, record, began)
     assert {path.name for path in disk.rglob("*") if path.is_file()} == held
 
+    absent = "d4" * 32
+    result("dangling", used, absent)
     (record / "action_cache.blaze").write_bytes(
-        b"\x20\x07 out/a.o \x20" + bytes.fromhex(used) + b"\x06 \x20" + b"\xd4" * 32 + b"\x01")
+        b"\x20\x07 out/a.o \x20" + bytes.fromhex(used) + b"\x06 \x20" + bytes.fromhex(absent) + b"\x01")
     wheel_matrix.pruned(disk, record, began)
     assert {path.name for path in disk.rglob("*") if path.is_file()} == held - {unused, "torn"}
