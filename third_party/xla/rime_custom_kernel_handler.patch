@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4106 @@
+@@ -0,0 +1,4141 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1578,6 +1578,7 @@ index 0000000..9d7de5d
 +#include <cstdint>
 +#include <cstdlib>
 +#include <cstring>
++#include <initializer_list>
 +#include <memory>
 +#include <mutex>
 +#include <optional>
@@ -1795,6 +1796,49 @@ index 0000000..9d7de5d
 +  ABSL_ASSIGN_OR_RETURN(auto proto, GetGpuTargetConfig(GpuModel::B300));
 +  ABSL_ASSIGN_OR_RETURN(auto cfg, GpuTargetConfig::FromProto(proto));
 +  return cfg.device_description;
++}
++
++constexpr stream_executor::gpu::TmaDescriptorProto::TmaDataType kTmaBf16 =
++    stream_executor::gpu::TmaDescriptorProto::DATA_TYPE_BFLOAT16;
++
++struct ExpectedTmaSlot {
++  int64_t pos;
++  stream_executor::gpu::TmaDescriptorProto::TmaDataType data_type;
++};
++
++void ExpectTmaDescriptors(
++    const ThunkProto& proto,
++    std::initializer_list<ExpectedTmaSlot> required_slots,
++    std::initializer_list<ExpectedTmaSlot> optional_slots = {}) {
++  ASSERT_TRUE(proto.has_custom_kernel_thunk());
++  const auto& tma_info =
++      proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info();
++  for (const ExpectedTmaSlot& slot : required_slots) {
++    auto it = tma_info.find(slot.pos);
++    ASSERT_NE(it, tma_info.end())
++        << "missing TMA descriptor for argument position " << slot.pos;
++    EXPECT_EQ(it->second.data_type(), slot.data_type);
++  }
++  for (const auto& [arg_idx, tma_proto] : tma_info) {
++    const ExpectedTmaSlot* matched = nullptr;
++    for (const ExpectedTmaSlot& slot : required_slots) {
++      if (slot.pos == arg_idx) {
++        matched = &slot;
++        break;
++      }
++    }
++    if (matched == nullptr) {
++      for (const ExpectedTmaSlot& slot : optional_slots) {
++        if (slot.pos == arg_idx) {
++          matched = &slot;
++          break;
++        }
++      }
++    }
++    ASSERT_NE(matched, nullptr)
++        << "unexpected TMA descriptor at argument position " << arg_idx;
++    EXPECT_EQ(tma_proto.data_type(), matched->data_type);
++  }
 +}
 +
 +TEST_F(RimeXlaPipelineTest, LowersGemmCompositeAndDeduplicatesThunkPayloads) {
@@ -3044,15 +3088,7 @@ index 0000000..9d7de5d
 +    ASSERT_EQ(thunks.size(), 1);
 +    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
 +    TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
-+    ASSERT_TRUE(proto.has_custom_kernel_thunk());
-+    EXPECT_EQ(
-+        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
-+        3);
-+    for (const auto& [arg_idx, tma_proto] :
-+         proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info()) {
-+      EXPECT_EQ(tma_proto.data_type(),
-+                stream_executor::gpu::TmaDescriptorProto::DATA_TYPE_BFLOAT16);
-+    }
++    ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}, {2, kTmaBf16}});
 +  }
 +
 +  constexpr absl::string_view kGemmHlo = R"(
@@ -3098,10 +3134,8 @@ index 0000000..9d7de5d
 +    ASSERT_EQ(thunks.size(), 1);
 +    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
 +    TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
-+    ASSERT_TRUE(proto.has_custom_kernel_thunk());
-+    EXPECT_EQ(
-+        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
-+        2);
++    ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}},
++                         {{2, kTmaBf16}});
 +  }
 +}
 +
@@ -3161,10 +3195,8 @@ index 0000000..9d7de5d
 +  ASSERT_EQ(thunks.size(), 1);
 +  ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
 +  TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
-+  ASSERT_TRUE(proto.has_custom_kernel_thunk());
-+  EXPECT_EQ(
-+      proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
-+      2);
++  ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}},
++                       {{4, kTmaBf16}});
 +
 +  // BF16-rounded GEMM + bias + residual now fuses bit-exact via Stage 5's
 +  // general epilogue hook program (explicit BF16 rounding after dot and add).
@@ -3459,9 +3491,7 @@ index 0000000..9d7de5d
 +    ASSERT_EQ(thunks.size(), 1);
 +    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
 +    TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
-+    EXPECT_EQ(
-+        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
-+        2);
++    ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}});
 +  }
 +
 +  // 2. MoE F32 `rime.grouped_gmm -> rime.swiglu(packed) -> convert(bf16)` fuses into ONE kernel.
@@ -3636,34 +3666,42 @@ index 0000000..9d7de5d
 +    }
 +  }
 +
-+  // QSA forward with MLA asymmetric Dqk=192/Dv=128, sinks, doc_ids, softcap.
++  // Unified rime.attention forward covering the former QSA surface: MLA
++  // asymmetric Dqk=192/Dv=128, per-query spans + doc IDs, per-head sinks,
++  // softcap, and narrow BF16 output.
 +  constexpr absl::string_view kQsaFwdHlo = R"(
 +    HloModule rime_stage4_qsa_fwd_mla
 +
-+    %rime.qsa_attention_fwd.decomp {
++    %rime.attention.decomp {
 +      %q = bf16[2,64,8,192]{3,2,1,0} parameter(0)
 +      %k = bf16[2,64,2,192]{3,2,1,0} parameter(1)
 +      %v = bf16[2,64,2,128]{3,2,1,0} parameter(2)
-+      %sinks = f32[8]{0} parameter(3)
-+      %qdoc = s32[2,64]{1,0} parameter(4)
-+      %kdoc = s32[2,64]{1,0} parameter(5)
++      %qlo = s32[2,64]{1,0} parameter(3)
++      %qhi = s32[2,64]{1,0} parameter(4)
++      %qdoc = s32[2,64]{1,0} parameter(5)
++      %kdoc = s32[2,64]{1,0} parameter(6)
++      %sinks = f32[8]{0} parameter(7)
 +      %o = bf16[2,64,8,128]{3,2,1,0} broadcast(bf16[] constant(0)), dimensions={}
 +      %l = f32[2,8,64]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
-+      ROOT %out = (bf16[2,64,8,128]{3,2,1,0}, f32[2,8,64]{2,1,0}) tuple(%o, %l)
++      %lt = f32[2,8,64]{2,1,0} broadcast(f32[] constant(0)), dimensions={}
++      ROOT %out = (bf16[2,64,8,128]{3,2,1,0}, f32[2,8,64]{2,1,0}, f32[2,8,64]{2,1,0}) tuple(%o, %l, %lt)
 +    }
 +
 +    ENTRY %main {
 +      %q = bf16[2,64,8,192]{3,2,1,0} parameter(0)
 +      %k = bf16[2,64,2,192]{3,2,1,0} parameter(1)
 +      %v = bf16[2,64,2,128]{3,2,1,0} parameter(2)
-+      %sinks = f32[8]{0} parameter(3)
-+      %qdoc = s32[2,64]{1,0} parameter(4)
-+      %kdoc = s32[2,64]{1,0} parameter(5)
-+      ROOT %y = (bf16[2,64,8,128]{3,2,1,0}, f32[2,8,64]{2,1,0}) call(%q, %k, %v, %sinks, %qdoc, %kdoc),
-+        to_apply=%rime.qsa_attention_fwd.decomp, is_composite=true,
++      %qlo = s32[2,64]{1,0} parameter(3)
++      %qhi = s32[2,64]{1,0} parameter(4)
++      %qdoc = s32[2,64]{1,0} parameter(5)
++      %kdoc = s32[2,64]{1,0} parameter(6)
++      %sinks = f32[8]{0} parameter(7)
++      ROOT %y = (bf16[2,64,8,128]{3,2,1,0}, f32[2,8,64]{2,1,0}, f32[2,8,64]{2,1,0})
++        call(%q, %k, %v, %qlo, %qhi, %qdoc, %kdoc, %sinks),
++        to_apply=%rime.attention.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{mask = \"causal\", scale = 0.125, has_sinks = true, has_doc_ids = true, softcap = true, softcap_val = 30.0}",
-+          composite.name="rime.qsa_attention_fwd",
++          composite.attributes="{direction = \"forward\", layout = \"bshd\", mask = \"causal\", scale = 0.125, spans = true, ids = true, sinks = \"head\", softcap = true, softcap_val = 30.0, output_dtype = \"bf16\"}",
++          composite.name="rime.attention",
 +          composite.version="1"
 +        }
 +    }
@@ -3680,6 +3718,8 @@ index 0000000..9d7de5d
 +    TF_ASSERT_OK_AND_ASSIGN(ThunkSequence thunks, EmitWithFakeProvider(*tester));
 +    ASSERT_EQ(thunks.size(), 1);
 +    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
++    TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
++    ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}, {2, kTmaBf16}});
 +  }
 +}
 +
@@ -4124,10 +4164,7 @@ index 0000000..9d7de5d
 +      ASSERT_EQ(thunks.size(), 1);
 +      ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
 +      TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
-+      EXPECT_EQ(proto.custom_kernel_thunk()
-+                    .tma_metadata()
-+                    .arg_index_to_tma_info_size(),
-+                2);
++      ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}});
 +    }
 +    {
 +      NativeCustomCallHandlerTester::Options opt;
@@ -4143,8 +4180,8 @@ index 0000000..9d7de5d
 +    }
 +  }
 +
-+  // 3. Ungathered MoE grouped GMM with GeGLU packed epilogue emits 2 TMA
-+  //    descriptors (2D A + 3D W) on B300.
++  // 3. Ungathered MoE grouped GMM with GeGLU packed epilogue carries TMA
++  //    descriptors for 2D A and 3D W on B300.
 +  constexpr absl::string_view kGroupedGeglu2TmaHlo = R"(
 +    HloModule rime_stage4_grouped_gmm_geglu_2tma
 +
@@ -4182,9 +4219,7 @@ index 0000000..9d7de5d
 +    ASSERT_EQ(thunks.size(), 1);
 +    ASSERT_EQ(thunks[0]->kind(), Thunk::kCustomKernel);
 +    TF_ASSERT_OK_AND_ASSIGN(ThunkProto proto, thunks[0]->ToProto());
-+    EXPECT_EQ(
-+        proto.custom_kernel_thunk().tma_metadata().arg_index_to_tma_info_size(),
-+        2);
++    ExpectTmaDescriptors(proto, {{0, kTmaBf16}, {1, kTmaBf16}});
 +  }
 +}
 +
