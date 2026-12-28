@@ -176,6 +176,9 @@ PyDevice::MemoryStats() const {
   }
   result["bytes_reserved"] = maybe_stats->bytes_reserved;
   result["peak_bytes_reserved"] = maybe_stats->peak_bytes_reserved;
+  // The most held at once, in use and reserved together, which the two peaks
+  // above do not give; -1 where a PJRT plugin does not state it.
+  result["peak_allocated_bytes"] = maybe_stats->peak_allocated_bytes;
   if (maybe_stats->bytes_reservable_limit) {
     result["bytes_reservable_limit"] = *maybe_stats->bytes_reservable_limit;
   }
