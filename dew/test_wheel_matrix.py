@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -42,3 +43,23 @@ def test_a_snapshot_keeps_the_outputs_its_build_stands_on_and_the_results_that_n
         b"\x20\x07 out/a.o \x20" + bytes.fromhex(used) + b"\x06 \x20" + bytes.fromhex(absent) + b"\x01")
     wheel_matrix.pruned(disk, record, began)
     assert {path.name for path in disk.rglob("*") if path.is_file()} == held - {unused, "torn"}
+
+
+def test_a_record_restores_the_directory_of_an_output_it_leaves_to_the_disk_cache(tmp_path: Path):
+    """A header made into a directory of its own, and the link a target's virtual includes hold to it: the next cell
+    has the link and the directory it leads into, the action cache whole, and the header from the disk cache alone."""
+    base, restored = tmp_path / "base", tmp_path / "restored"
+    header = Path("execroot/_main/bazel-out/k8-opt/bin/lib/IR/IROptions.inc")
+    link = Path("execroot/_main/bazel-out/k8-opt/bin/_virtual_includes/IROptionsTableGen/IROptions.inc")
+    entries = Path("action_cache/action_cache_v21.blaze")
+    for path in header, link, entries:
+        (base / path).parent.mkdir(parents=True)
+    (base / header).write_text("generated")
+    (base / link).symlink_to(base / header)
+    (base / entries).write_bytes(b"entries")
+    wheel_matrix.recorded(base, tmp_path / "output_base.tar")
+    restored.mkdir()
+    subprocess.run(["tar", "-xf", tmp_path / "output_base.tar", "-C", restored], check=True)
+    assert (restored / header.parent).is_dir() and not (restored / header).exists()
+    assert (restored / link).readlink() == base / header
+    assert (restored / entries).read_bytes() == b"entries"

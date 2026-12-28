@@ -87,14 +87,24 @@ def pruned(disk: Path, record: Path, began: float) -> None:
     print(f"{len(kept)} of {len(blobs)} cached blobs are this build's", flush=True)
 
 
+def recorded(base: Path, record: Path) -> None:
+    """RECORD left what the output base at BASE knows of the actions that filled it and no cache holds: Bazel's action
+    cache, without which it hashes each action's whole input tree to ask the disk cache for it, and the links and the
+    directories among its outputs. Bazel makes an output's directory as it runs the action, not as its action cache
+    answers for it, and a link made again to an output whose directory is missing is a dangling one to it
+    (bazelbuild/bazel#32453)."""
+    kept = subprocess.check_output(["find", "action_cache", "execroot/_main/bazel-out", "(", "-type", "l", "-o",
+                                    "-type", "d", "-o", "-path", "action_cache/*", "-type", "f", ")", "-print0"], cwd=base)
+    subprocess.run(["tar", "--no-recursion", "--null", "--files-from=-", "-cf", record], cwd=base, input=kept,
+                   check=True)
+
+
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
           snapshot: Path | None = None) -> int:
     """`cell`'s wheels. SNAPSHOT is the disk cache a hosted cell restores on an empty machine and keeps for the next.
-    What an output base that outlives its build knows of the actions that filled it goes with it: Bazel's action
-    cache, without which it hashes each action's whole input tree to ask the disk cache for it, and the links
-    among its outputs, which Bazel takes that record's word for and no cache holds. The record names each output the
-    build stands on by its digest: the disk cache keeps those alone (`pruned`). Past `HOSTED_SECONDS` such a build is
-    cut (`subprocess.TimeoutExpired`), its actions left in SNAPSHOT."""
+    What an output base that outlives its build knows of the actions that filled it goes with it (`recorded`). Its
+    action cache names each output the build stands on by its digest: the disk cache keeps those alone (`pruned`).
+    Past `HOSTED_SECONDS` such a build is cut (`subprocess.TimeoutExpired`), its actions left in SNAPSHOT."""
     machine = platform.machine()
     began, started = time.time(), time.monotonic()
     path = tree.parent / cell.name
@@ -142,9 +152,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
             shutil.rmtree(path)
     if snapshot:
         pruned(snapshot, Path(base, "action_cache"), began)
-        kept = subprocess.check_output(["find", "action_cache", "execroot/_main/bazel-out", "(", "-type", "l", "-o",
-                                        "-path", "action_cache/*", "-type", "f", ")", "-print0"], cwd=base)
-        subprocess.run(["tar", "--null", "--files-from=-", "-cf", record], cwd=base, input=kept, check=True)
+        recorded(Path(base), record)
     elapsed = round(time.monotonic() - started)
     print(f"{cell.name} completed in {elapsed}s", flush=True)
     for line in log.read_text(errors="replace").splitlines():
