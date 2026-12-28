@@ -39,39 +39,71 @@ jobs:
         with:
           sparse-checkout: dew
           persist-credentials: false
-      - name: Make room for Bazel
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup
-          mkdir -p "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out"
-          # A cell unpacks some ten gigabytes of toolchains and caches, waiting on the runner's disk with most of
-          # its memory free. Let that memory hold them: nothing here outlives the job.
-          sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=360000
-      - name: Restore Bazel's action cache
-        if: inputs.cache
+      - name: Make room and restore Bazel's action cache
         env:
+          CACHE: ${{ inputs.cache }}
           LINKS: ${{ inputs.links }}
           LINKS_KEY: ${{ secrets.LINKS_KEY }}
         run: |
-          cd "$RUNNER_TEMP"
-          links=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
-            awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2, $3}')
-          while read -r from link; do
-            [[ -n $from ]] || continue
-            # curl's errors name the host, and this log is public.
-            host=${link#*://}
-            printf '::add-mask::%s\n' "$link" "${host%%/*}"
-            # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
-            curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link"
-            # Another cell lends its actions and their outputs, each named by its hash, not its own output base's record
-            # (dew/wheel_matrix.py's `build`).
-            if [[ $from == "$DEW_PLUGIN_CELL" ]]; then parts=disk; else parts='disk/ac disk/cas'; fi
-            tar --zstd -xf cache.tar.zst $parts
-            rm cache.tar.zst
-          done <<< "$links"
-          if [[ -n $links ]]; then
-            cd disk
-            (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
+          mkdir -p "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out"
+          # A cell unpacks some ten gigabytes of toolchains and caches, waiting on the runner's disk with most of
+          # its memory free. Let that memory hold them: nothing here outlives the job. Set dirty limits before
+          # removing the preinstalled trees so unlinks stay in memory too.
+          sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=360000
+          # Remove unused runner toolchains in parallel, including Swift (/usr/share/swift and swiftc) so
+          # rules_swift does not spend ~21 s compiling a probe binary on Linux, overlapped with the R2 fetch.
+          sudo bash -euo pipefail -c '
+            pids=()
+            for path in /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift; do
+              rm -rf "$path" &
+              pids+=("$!")
+            done
+            rm -f /usr/local/bin/swift /usr/local/bin/swiftc /usr/bin/swift /usr/bin/swiftc &
+            pids+=("$!")
+            rc=0
+            for pid in "${pids[@]}"; do
+              wait "$pid" || rc=1
+            done
+            exit "$rc"
+          ' &
+          cleanup_pid=$!
+
+          wait_cleanup() {
+            if [[ -n "${cleanup_pid:-}" ]]; then
+              local pid=$cleanup_pid
+              cleanup_pid=
+              wait "$pid"
+            fi
+          }
+
+          if [[ "$CACHE" == true ]]; then
+            cd "$RUNNER_TEMP"
+            links=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
+              awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2, $3}')
+            while read -r from link; do
+              [[ -n $from ]] || continue
+              # curl's errors name the host, and this log is public.
+              host=${link#*://}
+              printf '::add-mask::%s\n' "$link" "${host%%/*}"
+              # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
+              fetch_rc=0
+              curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link" || fetch_rc=$?
+              # Wait for both the download and the parallel cleanup before unpacking, failing if either failed.
+              cleanup_rc=0
+              wait_cleanup || cleanup_rc=$?
+              (( fetch_rc == 0 && cleanup_rc == 0 )) || exit 1
+              # Another cell lends its actions and their outputs, each named by its hash, not its own output base's record
+              # (dew/wheel_matrix.py's `build`).
+              if [[ $from == "$DEW_PLUGIN_CELL" ]]; then parts=disk; else parts='disk/ac disk/cas'; fi
+              tar --zstd -xf cache.tar.zst $parts
+              rm cache.tar.zst
+            done <<< "$links"
+            if [[ -n $links ]]; then
+              cd disk
+              (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
+            fi
           fi
+          wait_cleanup
       - name: Build
         id: build
         run: |
