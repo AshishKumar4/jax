@@ -403,6 +403,11 @@ archive_override(
         # of their own, and no program one kept was another's (Dew row 20257). A host that has the ISA keeps the
         # features of the CPU XLA names after it alone, and is that CPU. Delete when upstream's does so.
         "//third_party:xla/cpu_max_isa_named_cpu.patch",
+        # A CPU executable loaded from its proto keeps the object files and symbols it was loaded from: without them its
+        # own serialization held no kernels, and loaded only to fail at its first call, "Function ... not found" (a
+        # program served by the compilation cache, then exported; Dew row 20835). Delete when upstream's
+        # CpuAotCompilationResult::LoadExecutable keeps them.
+        "//third_party:xla/cpu_loaded_executable_objects.patch",
     ],
 )
 
