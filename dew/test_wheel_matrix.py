@@ -1,5 +1,6 @@
 """dew/wheel_matrix.py: what a hosted cell keeps for the next."""
 
+import hashlib
 import os
 import time
 from pathlib import Path
@@ -21,7 +22,8 @@ def test_a_snapshot_keeps_the_outputs_its_build_stands_on_and_the_results_that_n
         if digest != made:
             os.utime(disk / "cas" / digest[:2] / digest, (began - 9,) * 2)
     (disk / "ac/00").mkdir(parents=True)
-    for name, named in (("whole", [used, made]), ("torn", [used, unused]), ("dangling", [used, "d4" * 32])):
+    empty = hashlib.sha256().hexdigest()  # which Bazel's cache never holds
+    for name, named in (("whole", [used, made, empty]), ("torn", [used, unused]), ("dangling", [used, "d4" * 32])):
         (disk / "ac/00" / name).write_bytes(b"\n\x44" + b"\x12\x40".join(digest.encode() for digest in named))
     (disk / "output_base.tar").write_bytes(b"record")
     held = {path.name for path in disk.rglob("*") if path.is_file()} - {"dangling"}

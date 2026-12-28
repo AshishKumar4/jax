@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,9 +71,11 @@ def pruned(disk: Path, record: Path, began: float) -> None:
     kept = {name for name, path in blobs.items() if not told or name in named or path.stat().st_mtime >= began}
     for name in blobs.keys() - kept:
         blobs[name].unlink()
+    # Bazel stores no empty blob, which nearly every result names.
+    present = kept | {hashlib.sha256().hexdigest()}
     for path in [path for path in (disk / "ac").rglob("*") if path.is_file()]:
         if not {digest.decode() for digest in re.findall(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", path.read_bytes())
-                } <= kept:
+                } <= present:
             path.unlink()
     print(f"{len(kept)} of {len(blobs)} cached blobs are this build's", flush=True)
 
