@@ -61,19 +61,20 @@ def pruned(disk: Path, record: Path, began: float) -> None:
     cell's snapshot grew with each source it had built, by some 300 MB for two releases', and each cell downloads its
     own. The record holds the digest of each output left in the cache as its length, 32, and its bytes
     (MetadataDigestUtils), what else in it reads so naming no blob, but none of an action run here, whose outputs
-    are files: a build with no snapshot to begin from leaves a record that names no blob, and every blob is its own.
-    Its dump prints every header of every compile beside them, for minutes."""
+    are files: a build with no snapshot to begin from leaves a record that names no blob, and such a record tells
+    against none. Its dump prints every header of every compile beside them, for minutes."""
     held = b"".join(path.read_bytes() for path in record.iterdir())
     named = {found[1].hex() for found in re.finditer(rb"\x20(?=(.{32}))", held, re.DOTALL)}
     blobs = {path.name: path for path in (disk / "cas").rglob("*") if path.is_file()}
-    kept = named | {name for name, path in blobs.items() if path.stat().st_mtime >= began}
+    told = not named.isdisjoint(blobs)
+    kept = {name for name, path in blobs.items() if not told or name in named or path.stat().st_mtime >= began}
     for name in blobs.keys() - kept:
         blobs[name].unlink()
     for path in [path for path in (disk / "ac").rglob("*") if path.is_file()]:
         if not {digest.decode() for digest in re.findall(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", path.read_bytes())
                 } <= kept:
             path.unlink()
-    print(f"{len(blobs.keys() & kept)} of {len(blobs)} cached blobs are this build's", flush=True)
+    print(f"{len(kept)} of {len(blobs)} cached blobs are this build's", flush=True)
 
 
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
