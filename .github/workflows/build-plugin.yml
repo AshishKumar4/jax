@@ -134,6 +134,8 @@ jobs:
         run: |
           base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
           export WHEEL_VERSION_SUFFIX="${VERSION#"$base"}" JAX_NATIVE_RELEASE_VERSION="$VERSION"
+          # The commit's own time on every file, so a second run's wheel is the one a release already holds.
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           pipx run build --wheel --outdir made
           test "$(ls made)" = "jax-$VERSION-py3-none-any.whl"
       - uses: actions/upload-artifact@v4

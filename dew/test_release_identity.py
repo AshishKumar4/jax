@@ -10,13 +10,15 @@ VERSION = "0.12.2.post9"
 
 def test_a_release_is_complete_where_it_serves_every_wheel_its_builders_receipts_name(monkeypatch):
     """Both machines' receipts together name a release's wheels: a machine not attached yet, a wheel no receipt
-    names, one still uploading and a version never released are each incomplete, and other bytes an error."""
+    names, one still uploading, one without its metadata and a version never released are each incomplete, and other
+    bytes an error."""
     names = sorted(release_identity.wheels(VERSION))
     files = {name: name.encode() for name in names}
     for machine in release_identity.MACHINES:
         own = [name for name in names if machine in name or (machine == "x86_64" and name.startswith("jax-"))]
         files[f"wheels-{machine}-py3.12-3.13-3.14.sha256"] = "".join(
             f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in own).encode()
+    files.update({f"{name}.metadata": b"Name: jax" for name in names})
     served = dict(files)
     uploading = set()
 
@@ -36,7 +38,7 @@ def test_a_release_is_complete_where_it_serves_every_wheel_its_builders_receipts
     uploading.add(arm)
     assert not release_identity.complete(VERSION)
     uploading.clear()
-    for missing in (arm, "wheels-aarch64-py3.12-3.13-3.14.sha256"):
+    for missing in (arm, f"{arm}.metadata", "wheels-aarch64-py3.12-3.13-3.14.sha256"):
         del served[missing]
         assert not release_identity.complete(VERSION)
         served[missing] = files[missing]

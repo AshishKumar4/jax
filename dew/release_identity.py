@@ -63,14 +63,19 @@ def fetched(url: str) -> bytes:
 
 
 def complete(version: str) -> bool:
-    """Whether plugin-VERSION serves every wheel of a release, each named by its builder's receipt. A file served
-    with other bytes than its receipt names is an error, never an incomplete release."""
+    """Whether plugin-VERSION, as GitHub states it now, is `whole`."""
     try:
         release = json.loads(fetched(f"https://api.github.com/repos/{FORK}/releases/tags/plugin-{version}"))
     except HTTPError as answered:
         if answered.code == 404:
             return False
         raise
+    return whole(version, release)
+
+
+def whole(version: str, release: dict) -> bool:
+    """Whether RELEASE, as GitHub stated plugin-VERSION, serves every wheel of a release and its core metadata, each
+    wheel named by its builder's receipt. A file served with other bytes than its receipt names is an error, never an incomplete release."""
     served = {asset["name"]: asset for asset in release["assets"] if asset["state"] == "uploaded"}
     built = {}
     for name, asset in served.items():
@@ -80,4 +85,5 @@ def complete(version: str) -> bool:
     for name, digest in built.items():
         if name in served and served[name]["digest"] != "sha256:" + digest:
             raise ValueError(f"plugin-{version} serves another {name} than its builder's receipt names")
-    return wheels(version) <= built.keys() & served.keys()
+    names = wheels(version)
+    return names <= built.keys() and names | {f"{name}.metadata" for name in names} <= served.keys()
