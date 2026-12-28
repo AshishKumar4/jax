@@ -408,6 +408,10 @@ archive_override(
         # program served by the compilation cache, then exported; Dew row 20835). Delete when upstream's
         # CpuAotCompilationResult::LoadExecutable keeps them.
         "//third_party:xla/cpu_loaded_executable_objects.patch",
+        # A sort that has run holds the comparator it resolved, and XLA refused to serialize any program with one
+        # ("`LessThan` is not serializable"): only a sort built with no comparator's name has none to write. Delete
+        # when upstream's ToProto(SortThunk) asks for the name.
+        "//third_party:xla/cpu_sort_thunk_after_run.patch",
     ],
 )
 

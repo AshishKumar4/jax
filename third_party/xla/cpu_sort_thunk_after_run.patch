@@ -1,0 +1,61 @@
+diff --git a/xla/backends/cpu/runtime/thunk_proto_serdes.cc b/xla/backends/cpu/runtime/thunk_proto_serdes.cc
+index 5a7b842..5f5c242 100644
+--- a/xla/backends/cpu/runtime/thunk_proto_serdes.cc
++++ b/xla/backends/cpu/runtime/thunk_proto_serdes.cc
+@@ -321,7 +321,9 @@ static absl::Status ToProto(const SortThunk& thunk, ThunkProto& proto) {
+     }
+   }
+ 
+-  if (thunk.has_less_than()) {
++  // The name is what loads again. A thunk that has run holds the function it
++  // resolved by that name as well.
++  if (thunk.comparator_name().empty()) {
+     return absl::UnimplementedError("`LessThan` is not serializable.");
+   }
+ 
+diff --git a/xla/pjrt/cpu/cpu_client_test.cc b/xla/pjrt/cpu/cpu_client_test.cc
+index 118949e..57d9e92 100644
+--- a/xla/pjrt/cpu/cpu_client_test.cc
++++ b/xla/pjrt/cpu/cpu_client_test.cc
+@@ -1694,8 +1694,21 @@ TEST(PjRtCpuClientTest, SerializeLoadedExecutable) {
+   TF_ASSERT_OK_AND_ASSIGN(auto executable,
+                           client->CompileAndLoad(xla_computation, {}));
+ 
+-  // The second round serializes an executable that was itself loaded.
+-  for (int round = 0; round < 2; ++round) {
++  Literal input = LiteralUtil::CreateR1<float>({4, 1, 3, 2});
++  TF_ASSERT_OK_AND_ASSIGN(
++      auto buffer,
++      client->BufferFromHostLiteral(input, client->memory_spaces()[0]));
++
++  // Each executable has run before it is serialized, and the second round
++  // serializes one that was itself loaded.
++  for (int round = 0; round < 3; ++round) {
++    TF_ASSERT_OK_AND_ASSIGN(auto result,
++                            executable->Execute({{buffer.get()}}, {}));
++    TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> literal,
++                            result.at(0).at(0)->ToLiteral().Await());
++    EXPECT_TRUE(LiteralTestUtil::Equal(
++        LiteralUtil::CreateR1<float>({2, 4, 6, 8}), *literal));
++
+     TF_ASSERT_OK_AND_ASSIGN(std::string serialized,
+                             executable->SerializeExecutable());
+     executable.reset();
+@@ -1703,17 +1716,6 @@ TEST(PjRtCpuClientTest, SerializeLoadedExecutable) {
+         executable,
+         client->LoadSerializedExecutable(serialized, std::nullopt, {}));
+   }
+-
+-  Literal input = LiteralUtil::CreateR1<float>({4, 1, 3, 2});
+-  TF_ASSERT_OK_AND_ASSIGN(
+-      auto buffer,
+-      client->BufferFromHostLiteral(input, client->memory_spaces()[0]));
+-  TF_ASSERT_OK_AND_ASSIGN(auto result,
+-                          executable->Execute({{buffer.get()}}, {}));
+-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> literal,
+-                          result.at(0).at(0)->ToLiteral().Await());
+-  EXPECT_TRUE(LiteralTestUtil::Equal(LiteralUtil::CreateR1<float>({2, 4, 6, 8}),
+-                                     *literal));
+ }
+ 
+ TEST(PjRtCpuClientTest, TupleInputWithErrorBuffer) {
