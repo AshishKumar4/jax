@@ -118,6 +118,31 @@ jobs:
     secrets:
       LINKS_KEY: ${{ secrets.SNAPSHOT_LINKS_KEY }}
 
+  # jax's own wheel, which names no machine: the x86_64 run's.
+  python:
+    needs: plan
+    if: inputs.runner == 'ubuntu-24.04'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
+          export WHEEL_VERSION_SUFFIX="${VERSION#"$base"}" JAX_NATIVE_RELEASE_VERSION="$VERSION"
+          pipx run build --wheel --outdir made
+          test "$(ls made)" = "jax-$VERSION-py3-none-any.whl"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jax
+          path: made/*.whl
+          compression-level: 0
+          if-no-files-found: error
+
   # A cell that compiled something new left its next snapshot. The wheels do not wait for it to be stored.
   persist:
     needs: [plan, cells]
@@ -150,7 +175,9 @@ jobs:
           fi
 
   assemble:
-    needs: [plan, cells]
+    needs: [plan, cells, python]
+    # aarch64's run has no `python`, which is skipped.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -170,6 +197,11 @@ jobs:
         with:
           pattern: wheels-*
           path: cells
+      - uses: actions/download-artifact@v4
+        if: needs.python.result == 'success'
+        with:
+          name: jax
+          path: own
       - name: Verify the complete wheel set and its source
         run: |
           mkdir made
@@ -181,6 +213,7 @@ jobs:
             mv "$cell"/dist/*.whl made/
           done
           python3 dew/wheel_matrix.py "$PYTHONS" "$CUDAS" --verify made --version "$VERSION" --machine "$MACHINE"
+          if [[ -d own ]]; then mv own/*.whl made/; fi
           if [[ "${{ inputs.debug }}" == true ]]; then
             mkdir symbols
             for cell in cells/wheels-*; do
