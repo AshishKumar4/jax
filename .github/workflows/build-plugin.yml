@@ -29,9 +29,9 @@ on:
         options: ["on", "off"]
         default: "on"
       built:
-        description: "A signed link to the whole set, built on a node of Dew's by dew/build_plugin.sh: no cell builds here"
+        description: "The whole set, built on a node of Dew's by dew/build_plugin.sh: its link, encrypted. No cell builds here"
       sha256:
-        description: "That archive's sha256"
+        description: "That set's archive's sha256"
       debug:
         description: "Build with line tables and attach separate debug symbols"
         type: boolean
@@ -66,7 +66,10 @@ jobs:
           CUDAS: ${{ inputs.cudas }}
           RUNNER: ${{ inputs.runner }}
           SYMBOLS: ${{ inputs.debug && 'debug' || 'release' }}
+          BUILT: ${{ inputs.built }}
+          SHA256: ${{ inputs.sha256 }}
         run: |
+          if [[ -n "$BUILT$SHA256" ]]; then [[ -n "$BUILT" && "$SHA256" =~ ^[0-9a-f]{64}$ ]]; fi
           [[ "$REF" =~ ^release/[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ || "$REF" =~ ^[0-9a-f]{40}$ ]]
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]]
           git fetch -q --depth=1 origin "$REF"
@@ -77,7 +80,7 @@ jobs:
           printf 'commit=%s\nsnapshots=%s\nmatrix=%s\n' "$commit" "bazel/linux/$RUNNER/$toolchain/$SYMBOLS" "$matrix" >> "$GITHUB_OUTPUT"
       - name: Sign a link to each cell's snapshot
         id: links
-        if: inputs.cache == 'on'
+        if: inputs.cache == 'on' && inputs.built == ''
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -211,10 +214,12 @@ jobs:
       - name: Fetch the set a node built
         if: inputs.built != ''
         env:
+          BUILT: ${{ inputs.built }}
           SHA256: ${{ inputs.sha256 }}
+          LINKS_KEY: ${{ secrets.BUILT_LINKS_KEY }}
         run: |
-          # The link is read from the event's own file and masked before anything names it: this log is public.
-          link=$(jq -r .inputs.built "$GITHUB_EVENT_PATH")
+          # As the snapshots' links: this log is public, and the link names our account.
+          link=$(printf %s "$BUILT" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY)
           host=${link#*://}
           printf '::add-mask::%s\n' "$link" "${host%%/*}"
           curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o built.tar "$link"
