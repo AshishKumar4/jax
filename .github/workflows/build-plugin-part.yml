@@ -54,17 +54,20 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           links=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
-            awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2}')
-          # Each file of a snapshot is named by a hash of its content or its action, so several unpack into one.
-          for link in $links; do
+            awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2, $3}')
+          while read -r from link; do
+            [[ -n $from ]] || continue
             # curl's errors name the host, and this log is public.
             host=${link#*://}
             printf '::add-mask::%s\n' "$link" "${host%%/*}"
             # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
             curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link"
-            tar --zstd -xf cache.tar.zst disk
+            # Another cell lends its actions and their outputs, each named by its hash, not its own output base's record
+            # (dew/wheel_matrix.py's `build`).
+            if [[ $from == "$DEW_PLUGIN_CELL" ]]; then parts=disk; else parts='disk/ac disk/cas'; fi
+            tar --zstd -xf cache.tar.zst $parts
             rm cache.tar.zst
-          done
+          done <<< "$links"
           if [[ -n $links ]]; then
             cd disk
             (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
@@ -77,8 +80,16 @@ jobs:
           if [[ "$DEW_PUBLIC_CACHE" == 1 ]]; then export DEW_BAZEL_DISK_CACHE="$RUNNER_TEMP/disk"; fi
           # The x86_64 image names the Android SDK removed above, which Bazel's Android rules then look for.
           unset ANDROID_HOME ANDROID_SDK_ROOT
-          # Within GitHub's six hours, so that a build cut short keeps what it compiled and the next ask goes on from it.
-          timeout --kill-after=300 19800 bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS"
+          # Half an hour within GitHub's six, so that a build this long keeps what it compiled and the next ask goes on
+          # from there. Bazel's server outlives its client and would still write.
+          code=0
+          timeout --kill-after=300 19800 \
+            bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS" || code=$?
+          if [[ $code == 124 ]]; then
+            pkill -KILL -f A-server.jar || true
+            echo "cut=true" >> "$GITHUB_OUTPUT"
+          fi
+          [[ $code == 0 ]] || exit "$code"
           cd "$RUNNER_TEMP/out"
           test "$(cat commit.txt)" = "$COMMIT"
           (cd dist && sha256sum -c ../wheels.sha256)
@@ -105,7 +116,7 @@ jobs:
           retention-days: 3
       - name: Keep this cell's action cache
         id: snapshot
-        if: ${{ !cancelled() && inputs.cache }}
+        if: ${{ !cancelled() && inputs.cache && (steps.build.outcome == 'success' || steps.build.outputs.cut == 'true') }}
         run: |
           cd "$RUNNER_TEMP"
           # Bazel touches the files it reads, so compare their content-addressed keys.
