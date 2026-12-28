@@ -61,12 +61,11 @@ def pruned(disk: Path, record: Path, began: float) -> None:
     cell's snapshot grew with each source it had built, by some 300 MB for two releases', and each cell downloads its
     own. The record holds the digest of each output left in the cache as its length, 32, and its bytes
     (MetadataDigestUtils), what else in it reads so naming no blob, but none of an action run here, whose outputs
-    are files. Its dump prints every header of every compile beside them, for minutes."""
+    are files: a build with no snapshot to begin from leaves a record that names no blob, and every blob is its own.
+    Its dump prints every header of every compile beside them, for minutes."""
     held = b"".join(path.read_bytes() for path in record.iterdir())
     named = {found[1].hex() for found in re.finditer(rb"\x20(?=(.{32}))", held, re.DOTALL)}
     blobs = {path.name: path for path in (disk / "cas").rglob("*") if path.is_file()}
-    if not named & blobs.keys():
-        raise ValueError(f"{record} names none of the {len(blobs)} blobs the build kept: it is read wrongly")
     kept = named | {name for name, path in blobs.items() if path.stat().st_mtime >= began}
     for name in blobs.keys() - kept:
         blobs[name].unlink()
