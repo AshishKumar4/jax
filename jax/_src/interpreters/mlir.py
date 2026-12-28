@@ -2931,13 +2931,14 @@ def _wrap_made_in_place(ctx: LoweringRuleContext, outputs: Sequence[ir.Value],
   one (`_get_owner` resolves through those), was made before the lowering:
   its producer lies outside the scope the metadata states, so it is left alone.
   """
+  if ctx.jaxpr_eqn_ctx is None or not (
+      ctx.jaxpr_eqn_ctx.xla_metadata
+      or config.compute_on_context_manager.value is not None):
+    return
   flat_args, _ = ir_tree_registry.flatten(rule_args)
-  outside = [_get_owner(a) for a in flat_args if isinstance(a, ir.Value)]
+  outside = {_get_owner(a) for a in flat_args if isinstance(a, ir.Value)}
   for o in outputs:
-    if isinstance(o, ir.BlockArgument):
-      continue
-    owner = _get_owner(o)
-    if any(owner == made_before for made_before in outside):
+    if isinstance(o, ir.BlockArgument) or _get_owner(o) in outside:
       continue
     wrap_compute_type_in_place(ctx, o)
     wrap_xla_metadata_in_place(ctx, o)

@@ -703,8 +703,6 @@ class XlaMetadataTest(jtu.JaxTestCase):
     # operand's producer was made before the call, outside the metadata's
     # scope, so neither its frontend attributes nor its compute type change;
     # what the call computes is still marked.
-    from jax._src import core
-    from jax._src.interpreters import partial_eval as pe
     from jax._src.lax import eval_jaxpr
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
@@ -721,10 +719,8 @@ class XlaMetadataTest(jtu.JaxTestCase):
       def f(a, b):
         product = jnp.dot(a, b)
         closed = jax.make_jaxpr(body)(product)
-        call = core.ClosedJaxpr(
-            pe.convert_constvars_jaxpr(closed.jaxpr), ())
         with set_xla_metadata(forwarded="yes"):
-          return prim.bind(*closed.consts, product, call_jaxpr=call)
+          return prim.bind(product, call_jaxpr=closed)
 
       text = f.lower(jnp.ones((4, 4)), jnp.ones((4, 4))).as_text()
       dots = [line for line in text.splitlines() if "dot_general" in line]
