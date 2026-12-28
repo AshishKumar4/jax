@@ -72,6 +72,8 @@ jobs:
           export DEW_PLUGIN_TREE="$RUNNER_TEMP/tree"
           export DEW_BAZEL_DISK_CACHE=""
           if [[ "$DEW_PUBLIC_CACHE" == 1 ]]; then export DEW_BAZEL_DISK_CACHE="$RUNNER_TEMP/disk"; fi
+          # The x86_64 image names the Android SDK removed above, which Bazel's Android rules then look for.
+          unset ANDROID_HOME ANDROID_SDK_ROOT
           bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS"
           cd "$RUNNER_TEMP/out"
           test "$(cat commit.txt)" = "$COMMIT"
