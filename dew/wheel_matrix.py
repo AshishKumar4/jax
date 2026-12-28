@@ -22,6 +22,13 @@ import sys
 import time
 
 
+HOSTED_SECONDS = 19_800
+"""What a hosted cell's Bazel build may take: GitHub ends a job at six hours and keeps none of it, and this one's cache
+is what its next run goes on from."""
+CUT = 124
+"""This program's exit where a build took longer, as `timeout`'s."""
+
+
 @dataclass(frozen=True)
 class Cell:
     python: str
@@ -86,7 +93,8 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
     What an output base that outlives its build knows of the actions that filled it goes with it: Bazel's action
     cache, without which it hashes each action's whole input tree to ask the disk cache for it, and the links
     among its outputs, which Bazel takes that record's word for and no cache holds. The record names each output the
-    build stands on by its digest: the disk cache keeps those alone (`pruned`)."""
+    build stands on by its digest: the disk cache keeps those alone (`pruned`). Past `HOSTED_SECONDS` such a build is
+    cut (`subprocess.TimeoutExpired`), its actions left in SNAPSHOT."""
     machine = platform.machine()
     began, started = time.time(), time.monotonic()
     path = tree.parent / cell.name
@@ -102,8 +110,8 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
         config += "_cuda" + cell.cuda
     log = out / f"plugin-{cell.name}.log"
     with log.open("w") as output:
-        def run(*args: str) -> None:
-            subprocess.run(args, check=True, cwd=path, stdout=output, stderr=subprocess.STDOUT)
+        def run(*args: str, timeout: float | None = None) -> None:
+            subprocess.run(args, check=True, cwd=path, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
 
         try:
             # Let the pinned JAX configure its hermetic toolchains, then ask Bazel for all
@@ -120,10 +128,11 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                        for name in cell.wheels]
             run(bazel, "build", f"--jobs={jobs}", f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
                 f"--profile={out / f'profile-{cell.name}.gz'}",
-                *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets)
+                *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets,
+                timeout=HOSTED_SECONDS if snapshot else None)
             for name in cell.filenames(version, machine):
                 shutil.copyfile(path / "bazel-bin/jaxlib/tools/dist" / name, out / "dist" / name)
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
             print("\n".join(log.read_text(errors="replace").splitlines()[-60:]), file=sys.stderr)
             raise
         finally:
@@ -199,7 +208,10 @@ def main() -> None:
         builds = {cell: pool.submit(build, cell, tree, out, args.version, cores // workers, opts,
                                     Path(args.cache) if hosted else None) for cell in cells}
         for cell, result in builds.items():
-            print(cell.python, cell.cuda, result.result(), 0, sep="\t", file=log, flush=True)
+            try:
+                print(cell.python, cell.cuda, result.result(), 0, sep="\t", file=log, flush=True)
+            except subprocess.TimeoutExpired:
+                sys.exit(CUT)
 
 
 if __name__ == "__main__":

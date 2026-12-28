@@ -80,15 +80,10 @@ jobs:
           if [[ "$DEW_PUBLIC_CACHE" == 1 ]]; then export DEW_BAZEL_DISK_CACHE="$RUNNER_TEMP/disk"; fi
           # The x86_64 image names the Android SDK removed above, which Bazel's Android rules then look for.
           unset ANDROID_HOME ANDROID_SDK_ROOT
-          # Half an hour within GitHub's six, so that a build this long keeps what it compiled and the next ask goes on
-          # from there. Bazel's server outlives its client and would still write.
           code=0
-          timeout --kill-after=300 19800 \
-            bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS" || code=$?
-          if [[ $code == 124 ]]; then
-            pkill -KILL -f A-server.jar || true
-            echo "cut=true" >> "$GITHUB_OUTPUT"
-          fi
+          bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS" || code=$?
+          # Cut before GitHub's six hours would end it (dew/wheel_matrix.py's CUT).
+          [[ $code != 124 ]] || echo "cut=true" >> "$GITHUB_OUTPUT"
           [[ $code == 0 ]] || exit "$code"
           cd "$RUNNER_TEMP/out"
           test "$(cat commit.txt)" = "$COMMIT"
@@ -128,7 +123,9 @@ jobs:
           # The hermetic downloads are already compressed and publicly cached. Only Bazel's
           # action cache owns the compiled inputs a later wheel can reuse.
           du -sh disk
-          tar -cf - disk | zstd -T0 -1 -o next.tar.zst
+          # A build cut short finished these actions and no record of its output base.
+          if [[ "${{ steps.build.outputs.cut }}" == true ]]; then parts='disk/ac disk/cas'; else parts=disk; fi
+          tar -cf - $parts | zstd -T0 -1 -o next.tar.zst
           echo "changed=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.snapshot.outputs.changed == 'true' }}
