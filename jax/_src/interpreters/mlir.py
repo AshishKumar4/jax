@@ -2649,10 +2649,7 @@ def lower_per_platform(ctx: LoweringRuleContext,
     rule, = kept_rules
     output = type_cast(Sequence[IrValues], rule(ctx, *rule_args, **rule_kwargs))
     flat_output, _ = ir_tree_registry.flatten(output)
-    for o in flat_output:
-      if not isinstance(o, ir.BlockArgument):
-        wrap_compute_type_in_place(ctx, o)
-        wrap_xla_metadata_in_place(ctx, o)
+    _wrap_made_in_place(ctx, flat_output, rule_args)
     return flat_output
 
   assert len(platforms) > 1 and len(kept_rules) >= 2, (platforms, kept_rules)
@@ -2694,10 +2691,7 @@ def lower_per_platform(ctx: LoweringRuleContext,
       except TypeError as e:
         raise ValueError("Output of translation rule must be iterable: "
                         f"{description}, got output {output}") from e
-      for o in out_nodes:
-        if not isinstance(o, ir.BlockArgument):
-          wrap_compute_type_in_place(ctx, o)
-          wrap_xla_metadata_in_place(ctx, o)
+      _wrap_made_in_place(ctx, out_nodes, rule_args)
       if inner_ctx.tokens_out is not None:
         assert len(ordered_effects) == len(inner_ctx.tokens_out)
         out_nodes = [inner_ctx.tokens_out.get(eff)
@@ -2929,6 +2923,26 @@ def _update_frontend_attributes(op, attrs):
   op.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(attrs)
 
 # TODO(yashkatariya): Delete this after legacy compute_on is deleted.
+def _wrap_made_in_place(ctx: LoweringRuleContext, outputs: Sequence[ir.Value],
+                        rule_args: Sequence[IrValues]) -> None:
+  """Wraps the compute type and XLA metadata of the operations a lowering made.
+
+  An output that is one of the rule's operands, or a sharding constraint of
+  one (`_get_owner` resolves through those), was made before the lowering:
+  its producer lies outside the scope the metadata states, so it is left alone.
+  """
+  flat_args, _ = ir_tree_registry.flatten(rule_args)
+  outside = [_get_owner(a) for a in flat_args if isinstance(a, ir.Value)]
+  for o in outputs:
+    if isinstance(o, ir.BlockArgument):
+      continue
+    owner = _get_owner(o)
+    if any(owner == made_before for made_before in outside):
+      continue
+    wrap_compute_type_in_place(ctx, o)
+    wrap_xla_metadata_in_place(ctx, o)
+
+
 def wrap_compute_type_in_place(ctx: LoweringRuleContext,
                                op: ir.Value | ir.Operation) -> None:
   if (ctx.jaxpr_eqn_ctx is None or

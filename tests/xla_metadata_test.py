@@ -697,6 +697,45 @@ class XlaMetadataTest(jtu.JaxTestCase):
     mlir_str = f.lower(jnp.float32(0.0)).as_text()
     self.assertEqual(mlir_str.count('loop_only_tag = "yes"'), 1)
 
+  def test_marked_call_leaves_forwarded_operand_producer_alone(self):
+    # A marked call lowered inline (`eval_jaxpr.create_call_primitive`) that
+    # returns its operand, or a sharding constraint of it, as it came: the
+    # operand's producer was made before the call, outside the metadata's
+    # scope, so neither its frontend attributes nor its compute type change;
+    # what the call computes is still marked.
+    from jax._src import core
+    from jax._src.interpreters import partial_eval as pe
+    from jax._src.lax import eval_jaxpr
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    prim = eval_jaxpr.create_call_primitive("forwarding_test_call")
+    mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
+
+    for constrained in (False, True):
+      def body(v, constrained=constrained):
+        whole = NamedSharding(mesh, PartitionSpec())
+        held = jax.lax.with_sharding_constraint(v, whole) if constrained else v
+        return held, v * 3.0
+
+      @jax.jit
+      def f(a, b):
+        product = jnp.dot(a, b)
+        closed = jax.make_jaxpr(body)(product)
+        call = core.ClosedJaxpr(
+            pe.convert_constvars_jaxpr(closed.jaxpr), ())
+        with set_xla_metadata(forwarded="yes"):
+          return prim.bind(*closed.consts, product, call_jaxpr=call)
+
+      text = f.lower(jnp.ones((4, 4)), jnp.ones((4, 4))).as_text()
+      dots = [line for line in text.splitlines() if "dot_general" in line]
+      products = [line for line in text.splitlines()
+                  if "stablehlo.multiply" in line]
+      self.assertNotEmpty(dots)
+      self.assertNotEmpty(products)
+      marked = 'forwarded = "yes"'
+      self.assertFalse(any(marked in line for line in dots), text)
+      self.assertTrue(all(marked in line for line in products), text)
+
 
 if __name__ == "__main__":
   absltest.main(testLoader=jtu.JaxTestLoader())
