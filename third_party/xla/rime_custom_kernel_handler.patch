@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,3865 @@
+@@ -0,0 +1,4106 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -5423,6 +5423,247 @@ index 0000000..9d7de5d
 +  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kConvert);
 +  EXPECT_EQ(root->operand(1)->operand(0)->opcode(), HloOpcode::kDot);
 +  EXPECT_EQ(CountRimeCustomCalls(*module), 1);
++}
++
++TEST_F(RimeXlaPipelineTest,
++       RimeNoFusionZeroFusesWithUntaggedNeighborsWhileOneStaysOpaque) {
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++
++  // 1. RimeCompositeRewriter: a rime.gemm explicitly re-enabled with
++  //    rime_no_fusion="0" fuses with an untagged trailing BF16 convert.
++  {
++    constexpr absl::string_view kHlo = R"(
++      HloModule rime_no_fusion_zero_composite
++
++      %rime.gemm.decomp {
++        %a = bf16[256,256]{1,0} parameter(0)
++        %b = bf16[256,256]{1,0} parameter(1)
++        ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++          lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      }
++
++      ENTRY %main {
++        %p0 = bf16[256,256]{1,0} parameter(0)
++        %p1 = bf16[256,256]{1,0} parameter(1)
++        %gemm = f32[256,256]{1,0} call(%p0, %p1),
++          to_apply=%rime.gemm.decomp, is_composite=true,
++          frontend_attributes={
++            composite.attributes="{output_dtype = \"f32\"}",
++            composite.name="rime.gemm",
++            composite.version="1",
++            rime_no_fusion="0"
++          }
++        ROOT %out = bf16[256,256]{1,0} convert(%gemm)
++      }
++    )";
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(kHlo));
++    RimeCompositeRewriter rewriter(desc);
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++    const HloInstruction* root =
++        module->entry_computation()->root_instruction();
++    EXPECT_TRUE(root->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++    EXPECT_EQ(root->shape().element_type(), BF16);
++  }
++
++  // 2. RimeFusionRewriter: a plain dot carrying rime_no_fusion="0" fuses
++  //    across the boundary with an untagged trailing BF16 convert.
++  {
++    constexpr absl::string_view kHlo = R"(
++      HloModule rime_no_fusion_zero_graph
++
++      ENTRY %main {
++        %p0 = bf16[256,256]{1,0} parameter(0)
++        %p1 = bf16[256,256]{1,0} parameter(1)
++        %dot = f32[256,256]{1,0} dot(%p0, %p1),
++          lhs_contracting_dims={1}, rhs_contracting_dims={1},
++          frontend_attributes={rime_no_fusion="0"}
++        ROOT %out = bf16[256,256]{1,0} convert(%dot)
++      }
++    )";
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(kHlo));
++    RimeFusionRewriter rewriter(desc);
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++    const HloInstruction* root =
++        module->entry_computation()->root_instruction();
++    EXPECT_TRUE(root->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++    EXPECT_EQ(root->shape().element_type(), BF16);
++  }
++
++  // 3. Negative: an untagged rime.gemm must NOT absorb a trailing convert
++  //    marked rime_no_fusion="1" in either RimeCompositeRewriter or
++  //    RimeFusionRewriter.
++  {
++    constexpr absl::string_view kHlo = R"(
++      HloModule rime_no_fusion_one_consumer_stays_opaque
++
++      %rime.gemm.decomp {
++        %a = bf16[256,256]{1,0} parameter(0)
++        %b = bf16[256,256]{1,0} parameter(1)
++        ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++          lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      }
++
++      ENTRY %main {
++        %p0 = bf16[256,256]{1,0} parameter(0)
++        %p1 = bf16[256,256]{1,0} parameter(1)
++        %gemm = f32[256,256]{1,0} call(%p0, %p1),
++          to_apply=%rime.gemm.decomp, is_composite=true,
++          frontend_attributes={
++            composite.attributes="{output_dtype = \"f32\"}",
++            composite.name="rime.gemm",
++            composite.version="1"
++          }
++        ROOT %out = bf16[256,256]{1,0} convert(%gemm),
++          frontend_attributes={rime_no_fusion="1"}
++      }
++    )";
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(kHlo));
++    RimeFusionRewriter fusion_rewriter(desc);
++    EXPECT_THAT(fusion_rewriter.Run(module.get()), IsOkAndHolds(false));
++    RimeCompositeRewriter comp_rewriter(desc);
++    EXPECT_THAT(comp_rewriter.Run(module.get()), IsOkAndHolds(true));
++    const HloInstruction* root =
++        module->entry_computation()->root_instruction();
++    EXPECT_EQ(root->opcode(), HloOpcode::kConvert);
++    EXPECT_TRUE(root->operand(0)->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++    EXPECT_EQ(root->operand(0)->shape().element_type(), F32);
++  }
++
++  // 4. Multi-result GTE aliasing: row_norm_bwd + add with rime_no_fusion="1"
++  //    on %dx must keep %dx as an opaque boundary and leave %dx_sum unfused,
++  //    while rime_no_fusion="0" on %dx fuses %dx_sum into row_norm_bwd.
++  for (const bool block_dx : {true, false}) {
++    const std::string hlo = absl::StrCat(
++        R"(
++      HloModule rime_no_fusion_gte_boundary
++
++      %rime.row_norm_bwd.decomp {
++        %p0 = bf16[32,256]{1,0} parameter(0)
++        %p1 = bf16[32,256]{1,0} parameter(1)
++        %p2 = f32[32]{0} parameter(2)
++        %p3 = bf16[256]{0} parameter(3)
++        %z = f32[32,256]{1,0} convert(%p0)
++        ROOT %out = (bf16[32,256]{1,0}, f32[32,256]{1,0}) tuple(%p0, %z)
++      }
++
++      ENTRY %main {
++        %dy = bf16[32,256]{1,0} parameter(0)
++        %bx = bf16[32,256]{1,0} parameter(1)
++        %stats = f32[32]{0} parameter(2)
++        %bw = bf16[256]{0} parameter(3)
++        %dres = bf16[32,256]{1,0} parameter(4)
++        %bwd = (bf16[32,256]{1,0}, f32[32,256]{1,0}) call(%dy, %bx, %stats, %bw),
++          to_apply=%rime.row_norm_bwd.decomp, is_composite=true,
++          frontend_attributes={
++            composite.attributes="{kind = \"rmsnorm\", has_weight = true}",
++            composite.name="rime.row_norm_bwd",
++            composite.version="1"
++          }
++        %dx = bf16[32,256]{1,0} get-tuple-element(%bwd), index=0,
++          frontend_attributes={rime_no_fusion=")",
++        block_dx ? "1" : "0",
++        R"("}
++        %dw = f32[32,256]{1,0} get-tuple-element(%bwd), index=1
++        %dx_sum = bf16[32,256]{1,0} add(%dx, %dres)
++        ROOT %out = (bf16[32,256]{1,0}, f32[32,256]{1,0}) tuple(%dx_sum, %dw)
++      }
++    )");
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(hlo));
++    RimeFusionRewriter fusion_rewriter(desc);
++    EXPECT_THAT(fusion_rewriter.Run(module.get()), IsOkAndHolds(!block_dx));
++    const HloInstruction* root =
++        module->entry_computation()->root_instruction();
++    ASSERT_EQ(root->opcode(), HloOpcode::kTuple);
++    if (block_dx) {
++      EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kAdd);
++      EXPECT_EQ(root->operand(0)->operand(0)->opcode(),
++                HloOpcode::kGetTupleElement);
++      EXPECT_EQ(CountRimeCustomCalls(*module), 0);
++    } else {
++      EXPECT_EQ(CountRimeCustomCalls(*module), 1);
++      EXPECT_NE(root->operand(0)->opcode(), HloOpcode::kAdd);
++    }
++  }
++
++  // 5. Tuple collapse: an intervening kTuple tagged rime_no_fusion="1" must
++  //    not be collapsed away between untagged multiply and untagged GTE,
++  //    while rime_no_fusion="0" on the kTuple collapses cleanly.
++  for (const bool block_tuple : {true, false}) {
++    const std::string hlo = absl::StrCat(
++        R"(
++      HloModule rime_no_fusion_tuple_barrier
++
++      ENTRY %main {
++        %p0 = bf16[256,256]{1,0} parameter(0)
++        %p1 = bf16[256,256]{1,0} parameter(1)
++        %m = bf16[256,256]{1,0} multiply(%p0, %p1)
++        %t = (bf16[256,256]{1,0}) tuple(%m),
++          frontend_attributes={rime_no_fusion=")",
++        block_tuple ? "1" : "0",
++        R"("}
++        ROOT %g = bf16[256,256]{1,0} get-tuple-element(%t), index=0
++      }
++    )");
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(hlo));
++    RimeFusionRewriter fusion_rewriter(desc);
++    EXPECT_THAT(fusion_rewriter.Run(module.get()), IsOkAndHolds(!block_tuple));
++    const HloInstruction* root =
++        module->entry_computation()->root_instruction();
++    if (block_tuple) {
++      EXPECT_EQ(root->opcode(), HloOpcode::kGetTupleElement);
++      EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kTuple);
++    } else {
++      EXPECT_EQ(root->opcode(), HloOpcode::kMultiply);
++    }
++  }
++
++  // 6. ReLU^2 zero broadcast peeling: gemm[0] -> max(x, broadcast[1](0)) ->
++  //    multiply must NOT bypass the rime_no_fusion="1" zero broadcast.
++  {
++    constexpr absl::string_view kHlo = R"(
++      HloModule rime_no_fusion_relusq_zero_bcast
++
++      %rime.gemm.decomp {
++        %a = bf16[256,256]{1,0} parameter(0)
++        %b = bf16[256,256]{1,0} parameter(1)
++        ROOT %dot = f32[256,256]{1,0} dot(%a, %b),
++          lhs_contracting_dims={1}, rhs_contracting_dims={1}
++      }
++
++      ENTRY %main {
++        %p0 = bf16[256,256]{1,0} parameter(0)
++        %p1 = bf16[256,256]{1,0} parameter(1)
++        %gemm = f32[256,256]{1,0} call(%p0, %p1),
++          to_apply=%rime.gemm.decomp, is_composite=true,
++          frontend_attributes={
++            composite.attributes="{output_dtype = \"f32\"}",
++            composite.name="rime.gemm",
++            composite.version="1",
++            rime_no_fusion="0"
++          }
++        %z = f32[] constant(0.0)
++        %zb = f32[256,256]{1,0} broadcast(%z), dimensions={},
++          frontend_attributes={rime_no_fusion="1"}
++        %mx = f32[256,256]{1,0} maximum(%gemm, %zb)
++        ROOT %sq = f32[256,256]{1,0} multiply(%mx, %mx)
++      }
++    )";
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(kHlo));
++    RimeCompositeRewriter comp_rewriter(desc);
++    EXPECT_THAT(comp_rewriter.Run(module.get()), IsOkAndHolds(true));
++    const HloInstruction* root =
++        module->entry_computation()->root_instruction();
++    EXPECT_EQ(root->opcode(), HloOpcode::kMultiply);
++    EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kMaximum);
++    EXPECT_TRUE(
++        root->operand(0)->operand(0)->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++  }
 +}
 +
 +}  // namespace
