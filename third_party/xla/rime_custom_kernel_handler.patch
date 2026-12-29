@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4196 @@
+@@ -0,0 +1,4198 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -4918,8 +4918,9 @@ index 0000000..9d7de5d
 +    return RIME_XLA_STATUS_OK;
 +  };
 +
-+  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf,
-+                                 fake_plan};
++  rime::xla_wire::RimeXlaApi api{abi_ver,  fake_plan,
++                                 fake_compile, free_buf,
++                                 /*rewrite_computation=*/nullptr, fake_plan};
 +  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
 +      {&api, absl::OkStatus()});
 +
@@ -5142,8 +5143,9 @@ index 0000000..9d7de5d
 +    return RIME_XLA_STATUS_OK;
 +  };
 +
-+  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf,
-+                                 fake_plan};
++  rime::xla_wire::RimeXlaApi api{abi_ver,  fake_plan,
++                                 fake_compile, free_buf,
++                                 /*rewrite_computation=*/nullptr, fake_plan};
 +  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
 +      {&api, absl::OkStatus(), fake_cache_get, fake_cache_put});
 +
