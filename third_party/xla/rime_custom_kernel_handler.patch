@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4196 @@
+@@ -0,0 +1,4211 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1668,7 +1668,7 @@ index 0000000..9d7de5d
 +  explicit FakeCudaCompilationProvider(
 +      int latest_ptx_isa = 88,
 +      std::optional<std::string> persistent_id = std::nullopt,
-+      bool use_default_persistent_id = true)
++      bool use_default_persistent_id = false)
 +      : latest_ptx_isa_(latest_ptx_isa),
 +        instance_id_(next_id_.fetch_add(1, std::memory_order_relaxed)),
 +        persistent_id_(
@@ -1989,7 +1989,7 @@ index 0000000..9d7de5d
 +        to_apply=%rime.gemm.decomp, is_composite=true,
 +        frontend_attributes={
 +          _xla_stream_annotation="1",
-+          composite.attributes="{output_dtype = \"f32\"}",
++          composite.attributes="{output_dtype = \"f32\", explicit = true}",
 +          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
@@ -2058,7 +2058,7 @@ index 0000000..9d7de5d
 +        frontend_attributes={
 +          _xla_stream_annotation="locality_domain:0",
 +          inlineable="false",
-+          composite.attributes="{output_dtype = \"f32\"}",
++          composite.attributes="{output_dtype = \"f32\", explicit = true}",
 +          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
@@ -3627,7 +3627,7 @@ index 0000000..9d7de5d
 +      %gemm = f32[256,256]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{output_dtype = \"f32\"}",
++          composite.attributes="{output_dtype = \"f32\", explicit = true}",
 +          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
@@ -4571,12 +4571,26 @@ index 0000000..9d7de5d
 +}
 +
 +TEST_F(RimeXlaPipelineTest, DlopenWrongAbiStubRejectedWithHardError) {
-+  const char* stub_path = std::getenv("RIME_WRONG_ABI_STUB_PATH");
-+  ASSERT_NE(stub_path, nullptr);
-+  ASSERT_NE(stub_path[0], '\0');
++  std::string stub_path;
++  if (const char* env_path = std::getenv("RIME_WRONG_ABI_STUB_PATH");
++      env_path != nullptr && env_path[0] != '\0') {
++    stub_path = env_path;
++  } else {
++#if defined(__linux__)
++    char exe_buf[4096];
++    ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
++    if (exe_len > 0) {
++      std::string exe_path(exe_buf, static_cast<size_t>(exe_len));
++      if (size_t slash = exe_path.rfind('/'); slash != std::string::npos) {
++        stub_path = exe_path.substr(0, slash + 1) + "wrong_abi_rime_xla_stub.so";
++      }
++    }
++#endif
++  }
++  ASSERT_FALSE(stub_path.empty());
 +
 +  rime_bridge::RimeXlaApiLoadResult bad =
-+      rime_bridge::LoadRimeXlaApiFromPathForTest(stub_path);
++      rime_bridge::LoadRimeXlaApiFromPathForTest(stub_path.c_str());
 +  EXPECT_EQ(bad.api, nullptr);
 +  EXPECT_THAT(bad.status, StatusIs(absl::StatusCode::kFailedPrecondition,
 +                                   HasSubstr("ABI version mismatch")));
@@ -4664,7 +4678,7 @@ index 0000000..9d7de5d
 +      ROOT %c = f32[128,128]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{output_dtype = \"f32\"}",
++          composite.attributes="{output_dtype = \"f32\", explicit = true}",
 +          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
@@ -4735,7 +4749,7 @@ index 0000000..9d7de5d
 +      ROOT %c = bf16[128,128]{1,0} call(%p0, %p1),
 +        to_apply=%rime.gemm.decomp, is_composite=true,
 +        frontend_attributes={
-+          composite.attributes="{output_dtype = \"bf16\"}",
++          composite.attributes="{output_dtype = \"bf16\", explicit = true}",
 +          composite.name="rime.gemm",
 +          composite.version="1"
 +        }
@@ -5178,7 +5192,8 @@ index 0000000..9d7de5d
 +  TF_ASSERT_OK_AND_ASSIGN(
 +      auto tester2,
 +      NativeCustomCallHandlerTester::Create(mod->ToString(), opt));
-+  FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/90);
++  FakeCudaCompilationProvider provider(/*latest_ptx_isa=*/90,
++                                       "fake_cuda:cubin_cache_test");
 +
 +  // 1. Failure does not poison singleflight or completed cache.
 +  provider.SetFailNext(true);
