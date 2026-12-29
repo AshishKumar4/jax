@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4194 @@
+@@ -0,0 +1,4196 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -2349,7 +2349,9 @@ index 0000000..9d7de5d
 +  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
 +                       ParseAndReturnVerifiedModule(kHlo));
 +  RimeCompositeRewriter rewriter(desc);
-+  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(false));
++  // Its record is the module's one change: neither composite is launched.
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
++  EXPECT_EQ(CountRimeCustomCalls(*module), 0);
 +  const auto& recorded = module->frontend_attributes().map();
 +  ASSERT_TRUE(recorded.contains("rime.declined"));
 +  EXPECT_THAT(recorded.at("rime.declined"),
