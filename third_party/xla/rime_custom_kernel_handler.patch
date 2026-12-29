@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4198 @@
+@@ -0,0 +1,4194 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -4918,9 +4918,7 @@ index 0000000..9d7de5d
 +    return RIME_XLA_STATUS_OK;
 +  };
 +
-+  rime::xla_wire::RimeXlaApi api{abi_ver,  fake_plan,
-+                                 fake_compile, free_buf,
-+                                 /*rewrite_computation=*/nullptr, fake_plan};
++  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf};
 +  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
 +      {&api, absl::OkStatus()});
 +
@@ -5143,9 +5141,7 @@ index 0000000..9d7de5d
 +    return RIME_XLA_STATUS_OK;
 +  };
 +
-+  rime::xla_wire::RimeXlaApi api{abi_ver,  fake_plan,
-+                                 fake_compile, free_buf,
-+                                 /*rewrite_computation=*/nullptr, fake_plan};
++  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf};
 +  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
 +      {&api, absl::OkStatus(), fake_cache_get, fake_cache_put});
 +
@@ -5765,7 +5761,7 @@ new file mode 100644
 index 0000000..61dd928
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,446 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -5833,15 +5829,12 @@ index 0000000..61dd928
 +      dlsym(handle, "rime_xla_abi_version"));
 +  api->plan_region = reinterpret_cast<int32_t (*)(
 +      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
-+      dlsym(handle, "rime_xla_plan_region"));
++      dlsym(handle, "rime_xla_plan_region_or_reference"));
 +  api->compile_kernel = reinterpret_cast<int32_t (*)(
 +      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
 +      dlsym(handle, "rime_xla_compile_kernel"));
 +  api->free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(
 +      dlsym(handle, "rime_xla_free_buf"));
-+  api->plan_region_standalone = reinterpret_cast<int32_t (*)(
-+      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
-+      dlsym(handle, "rime_xla_plan_region_standalone"));
 +  api->rewrite_computation = reinterpret_cast<int32_t (*)(
 +      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
 +      dlsym(handle, "rime_xla_rewrite_computation"));
@@ -6197,6 +6190,7 @@ index 0000000..61dd928
 +    case RIME_XLA_STATUS_OK:
 +      return absl::OkStatus();
 +    case RIME_XLA_STATUS_DECLINED:
++    case RIME_XLA_STATUS_REFERENCE:
 +      return absl::FailedPreconditionError(
 +          absl::StrCat(context, " declined: ", detail));
 +    case RIME_XLA_STATUS_INVALID_INPUT:
@@ -6335,7 +6329,7 @@ new file mode 100644
 index 0000000..0dd45e7
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/wrong_abi_rime_xla_stub.cc
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,47 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -6361,17 +6355,12 @@ index 0000000..0dd45e7
 +
 +uint32_t rime_xla_abi_version(void) { return RIME_XLA_ABI_VERSION + 99u; }
 +
-+int32_t rime_xla_plan_region(const uint8_t*, size_t, RimeXlaBuf* out_plan,
-+                             RimeXlaBuf* out_err) {
++int32_t rime_xla_plan_region_or_reference(const uint8_t*, size_t,
++                                          RimeXlaBuf* out_plan,
++                                          RimeXlaBuf* out_err) {
 +  if (out_plan != nullptr) *out_plan = RimeXlaBuf{nullptr, 0, 0};
 +  if (out_err != nullptr) *out_err = RimeXlaBuf{nullptr, 0, 0};
 +  return RIME_XLA_STATUS_DECLINED;
-+}
-+
-+int32_t rime_xla_plan_region_standalone(const uint8_t* req, size_t req_len,
-+                                        RimeXlaBuf* out_plan,
-+                                        RimeXlaBuf* out_err) {
-+  return rime_xla_plan_region(req, req_len, out_plan, out_err);
 +}
 +
 +int32_t rime_xla_compile_kernel(const uint8_t*, size_t, RimeXlaBuf* out_kernel,
