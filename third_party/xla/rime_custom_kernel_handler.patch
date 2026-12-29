@@ -1561,7 +1561,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4141 @@
+@@ -0,0 +1,4196 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -2302,6 +2302,59 @@ index 0000000..9d7de5d
 +  EXPECT_THAT(inliner.Run(module.get()), IsOkAndHolds(true));
 +  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
 +            HloOpcode::kNegate);
++}
++
++// A B300 runs a plain bf16 product on XLA's own kernel by Rime's choice: only
++// the composite Rime cannot launch is recorded as declined.
++TEST_F(RimeXlaPipelineTest, RecordsLostLaunchesNotProductsLeftToXla) {
++  constexpr absl::string_view kHlo = R"(
++    HloModule rime_left_to_xla
++
++    %rime.gemm.decomp {
++      %a = bf16[512,512]{1,0} parameter(0)
++      %b = bf16[512,512]{1,0} parameter(1)
++      %dot = f32[512,512]{1,0} dot(%a, %b),
++        lhs_contracting_dims={1}, rhs_contracting_dims={0}
++      ROOT %out = bf16[512,512]{1,0} convert(%dot)
++    }
++
++    %rime.unknown_op.decomp {
++      %x = bf16[512,512]{1,0} parameter(0)
++      ROOT %y = bf16[512,512]{1,0} negate(%x)
++    }
++
++    ENTRY %main {
++      %p0 = bf16[512,512]{1,0} parameter(0)
++      %p1 = bf16[512,512]{1,0} parameter(1)
++      %product = bf16[512,512]{1,0} call(%p0, %p1),
++        to_apply=%rime.gemm.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{b_layout = \"kn\", output_dtype = \"bf16\"}",
++          composite.name="rime.gemm",
++          composite.version="1",
++          output_dims="admitted"
++        }
++      ROOT %lost = bf16[512,512]{1,0} call(%product),
++        to_apply=%rime.unknown_op.decomp, is_composite=true,
++        frontend_attributes={
++          composite.attributes="{}",
++          composite.name="rime.unknown_op",
++          composite.version="1",
++          output_dims="admitted"
++        }
++    }
++  )";
++
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, B300Description());
++  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                       ParseAndReturnVerifiedModule(kHlo));
++  RimeCompositeRewriter rewriter(desc);
++  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(false));
++  const auto& recorded = module->frontend_attributes().map();
++  ASSERT_TRUE(recorded.contains("rime.declined"));
++  EXPECT_THAT(recorded.at("rime.declined"),
++              ::testing::AllOf(::testing::HasSubstr("rime.unknown_op"),
++                               ::testing::Not(::testing::HasSubstr("rime.gemm"))));
 +}
 +
 +TEST_F(RimeXlaPipelineTest,
@@ -4865,7 +4918,8 @@ index 0000000..9d7de5d
 +    return RIME_XLA_STATUS_OK;
 +  };
 +
-+  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf};
++  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf,
++                                 fake_plan};
 +  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
 +      {&api, absl::OkStatus()});
 +
@@ -5088,7 +5142,8 @@ index 0000000..9d7de5d
 +    return RIME_XLA_STATUS_OK;
 +  };
 +
-+  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf};
++  rime::xla_wire::RimeXlaApi api{abi_ver, fake_plan, fake_compile, free_buf,
++                                 fake_plan};
 +  rime_bridge::ScopedRimeXlaApiOverrideForTest override_api(
 +      {&api, absl::OkStatus(), fake_cache_get, fake_cache_put});
 +
@@ -5708,7 +5763,7 @@ new file mode 100644
 index 0000000..61dd928
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_xla_bridge.cc
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,448 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -5782,6 +5837,9 @@ index 0000000..61dd928
 +      dlsym(handle, "rime_xla_compile_kernel"));
 +  api->free_buf = reinterpret_cast<void (*)(RimeXlaBuf)>(
 +      dlsym(handle, "rime_xla_free_buf"));
++  api->plan_region_standalone = reinterpret_cast<int32_t (*)(
++      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
++      dlsym(handle, "rime_xla_plan_region_standalone"));
 +  api->rewrite_computation = reinterpret_cast<int32_t (*)(
 +      const uint8_t*, size_t, RimeXlaBuf*, RimeXlaBuf*)>(
 +      dlsym(handle, "rime_xla_rewrite_computation"));
@@ -6275,7 +6333,7 @@ new file mode 100644
 index 0000000..0dd45e7
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/wrong_abi_rime_xla_stub.cc
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,52 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -6306,6 +6364,12 @@ index 0000000..0dd45e7
 +  if (out_plan != nullptr) *out_plan = RimeXlaBuf{nullptr, 0, 0};
 +  if (out_err != nullptr) *out_err = RimeXlaBuf{nullptr, 0, 0};
 +  return RIME_XLA_STATUS_DECLINED;
++}
++
++int32_t rime_xla_plan_region_standalone(const uint8_t* req, size_t req_len,
++                                        RimeXlaBuf* out_plan,
++                                        RimeXlaBuf* out_err) {
++  return rime_xla_plan_region(req, req_len, out_plan, out_err);
 +}
 +
 +int32_t rime_xla_compile_kernel(const uint8_t*, size_t, RimeXlaBuf* out_kernel,

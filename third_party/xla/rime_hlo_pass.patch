@@ -172,7 +172,7 @@ new file mode 100644
 index 0000000..fc2ebb0
 --- /dev/null
 +++ b/xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc
-@@ -0,0 +1,3111 @@
+@@ -0,0 +1,3126 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1622,6 +1622,7 @@ index 0000000..fc2ebb0
 +  Shape out_shape;
 +  rime::xla_wire::RegionPlanResponse resp;
 +  bool accepted = false;
++  bool left_to_xla = false;
 +  std::string decline_reason;
 +  for (FusionCandidate& cand : candidates) {
 +    // Reject any candidate whose extra operand aliases an instruction in the
@@ -1681,6 +1682,18 @@ index 0000000..fc2ebb0
 +              << cand.fused_chain.size() << "): " << err;
 +      if (cand.fused_chain.empty()) {
 +        decline_reason = std::move(err);
++        // Rime launches it where no other kernel computes it: a product left
++        // to XLA's own, no launch lost.
++        rime::xla_wire::RegionPlanResponse alone;
++        std::string alone_err;
++        const RimeXlaStatus standalone = rime::xla_wire::PlanRegionStandalone(
++            api, *maybe_req, alone, alone_err);
++        if (standalone != RIME_XLA_STATUS_OK &&
++            standalone != RIME_XLA_STATUS_DECLINED) {
++          return rime_bridge::RimeStatusToAbslStatus(
++              standalone, "rime_xla_plan_region_standalone", alone_err);
++        }
++        left_to_xla = standalone == RIME_XLA_STATUS_OK;
 +      }
 +      continue;
 +    }
@@ -1688,7 +1701,9 @@ index 0000000..fc2ebb0
 +                                               err);
 +  }
 +  if (!accepted) {
-+    record_decline(composite_name, decline_reason);
++    if (!left_to_xla) {
++      record_decline(composite_name, decline_reason);
++    }
 +    return false;
 +  }
 +
