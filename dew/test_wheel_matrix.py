@@ -1,4 +1,4 @@
-"""dew/wheel_matrix.py: what a hosted cell keeps for the next."""
+"""dew/wheel_matrix.py: what each cell builds, and what a hosted one keeps for the next."""
 
 import hashlib
 import os
@@ -9,6 +9,21 @@ from pathlib import Path
 import pytest
 
 import wheel_matrix
+
+
+@pytest.mark.parametrize("cudas", [["12", "13"], ["13"]])
+def test_a_releases_wheels_are_each_built_once_two_to_a_cell_at_most(cudas: list[str]):
+    """Whatever the cells, they build jaxlib and each CUDA's plugin for each Python and each CUDA's PJRT plugin once, under
+    names of their own; and no cell builds three, as the release waits for the longest."""
+    pythons = ["3.12", "3.13", "3.14"]
+    cells = wheel_matrix.matrix(pythons, cudas)
+    built = sorted(name for cell in cells for name in cell.filenames("1", "x86_64"))
+    assert built == sorted(
+        [f"jaxlib-1-{abi}-{abi}-manylinux_2_27_x86_64.whl" for abi in ("cp312", "cp313", "cp314")]
+        + [f"jax_cuda{cuda}_plugin-1-{abi}-{abi}-manylinux_2_27_x86_64.whl" for abi in ("cp312", "cp313", "cp314") for cuda in cudas]
+        + [f"jax_cuda{cuda}_pjrt-1-py3-none-manylinux_2_27_x86_64.whl" for cuda in cudas])
+    assert len({cell.name for cell in cells}) == len(cells)
+    assert max(len(cell.wheels) for cell in cells) == 2
 
 
 def test_a_snapshot_keeps_the_outputs_its_build_stands_on_and_the_results_that_name_them(tmp_path: Path):

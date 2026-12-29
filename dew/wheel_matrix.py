@@ -36,11 +36,15 @@ class Cell:
     wheels: tuple[str, ...]
 
     @property
+    def abi(self) -> str:
+        return f"cp{self.python.replace('.', '')}"
+
+    @property
     def name(self) -> str:
-        return f"cp{self.python.replace('.', '')}-cuda{self.cuda}"
+        return f"{'pjrt' if self.wheels == ('jax-cuda-pjrt',) else self.abi}-cuda{self.cuda}"
 
     def filenames(self, version: str, machine: str) -> list[str]:
-        abi = self.name.split("-")[0]
+        abi = self.abi
         files = []
         for wheel in self.wheels:
             name = wheel.replace("cuda", f"cuda{self.cuda}").replace("-", "_")
@@ -50,6 +54,9 @@ class Cell:
 
 
 def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[Cell]:
+    """A machine's cells, each of two wheels at most. The PJRT plugin names no Python: it goes with the first one's CUDA
+    plugin, but where that cell builds jaxlib too it has a cell of its own, which lends and borrows actions as its
+    CUDA's others do. The one cell of three wheels took 9 to 10 minutes of a release where those of two take 5 or 6."""
     cells = []
     for py in pythons:
         for cu in cudas:
@@ -57,7 +64,10 @@ def matrix(pythons: list[str], cudas: list[str], *, cpu: bool = False) -> list[C
             if not cpu:
                 wheels.append("jax-cuda-plugin")
                 if py == pythons[0]:
-                    wheels.append("jax-cuda-pjrt")
+                    if "jaxlib" in wheels:
+                        cells.append(Cell(py, cu, ("jax-cuda-pjrt",)))
+                    else:
+                        wheels.append("jax-cuda-pjrt")
             if wheels:
                 cells.append(Cell(py, cu, tuple(wheels)))
     return cells
@@ -156,7 +166,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
     shutil.copyfile(tree / "jax/version.py", path / "jax/version.py")
     bazel = os.environ["DEW_BAZEL"]
     config = f"ci_linux_{machine}"
-    gpu = "jax-cuda-plugin" in cell.wheels
+    gpu = cell.wheels != ("jaxlib",)
     repos = snapshot and snapshot.with_name("repos")
     if gpu:
         config += "_cuda" + cell.cuda
