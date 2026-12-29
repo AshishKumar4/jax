@@ -104,8 +104,8 @@ jobs:
               (( fetch_rc == 0 && cleanup_rc == 0 )) || exit 1
               # Another cell lends its actions and their outputs, each named by its hash, not its own output base's record
               # (dew/wheel_matrix.py's `build`).
-              if [[ $from == "$DEW_PLUGIN_CELL"* ]]; then parts=disk; else parts='disk/ac disk/cas'; fi
-              tar --zstd -xf cache.tar.zst $parts
+              leave=; if [[ $from != "$DEW_PLUGIN_CELL"* ]]; then leave=--exclude=disk/output_base.tar; fi
+              tar --zstd -xf cache.tar.zst $leave
               rm cache.tar.zst
               # Its own whole snapshot comes first, then what later builds added to it.
               if [[ $from == "$DEW_PLUGIN_CELL" ]]; then bash "$GITHUB_WORKSPACE/dew/actions.sh" > whole.actions; fi

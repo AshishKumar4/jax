@@ -104,12 +104,16 @@ jobs:
             keys=$(grep -xF "$SNAPSHOTS/$cell.tar.zst" <<< "$stored" ||
               grep -E "/(${cell%-*}-cuda[0-9]+|cp[0-9]+-${cell#*-})\.tar\.zst$" <<< "$stored" || true)
             echo "$cell starts from ${keys:-nothing}"
-            for key in $keys; do sign "$key"; done
-            # What the cell's later builds added to its own snapshot, and the repositories they fetched, which hold links
-            # into the output base, whose path is the cell's own.
-            for part in added repos; do
-              if grep -qxF "$SNAPSHOTS/$cell.$part.tar.zst" <<< "$stored"; then sign "$SNAPSHOTS/$cell.$part.tar.zst"; fi
+            # Each with what its later builds added to it: without a neighbour's, a new cell compiled again whatever the
+            # patches since had touched, for over half an hour (run 52619231265).
+            for key in $keys; do
+              sign "$key"
+              added=${key%.tar.zst}.added.tar.zst
+              if grep -qxF "$added" <<< "$stored"; then sign "$added"; fi
             done
+            # And the repositories its own last build fetched, which hold links into the output base, whose path is the
+            # cell's own.
+            if grep -qxF "$SNAPSHOTS/$cell.repos.tar.zst" <<< "$stored"; then sign "$SNAPSHOTS/$cell.repos.tar.zst"; fi
           done
           printf 'links=%s\n' "$(printf %s "$links" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY)" >> "$GITHUB_OUTPUT"
 
