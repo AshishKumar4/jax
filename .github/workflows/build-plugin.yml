@@ -160,12 +160,15 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # A cell that compiled or fetched something new left its next snapshot. The wheels do not wait for it to be stored.
+  # A cell that compiled or fetched something new left its next snapshot. The wheels do not wait for it to be stored: the
+  # account's forty runners are shared, and six of these took the ones `assemble` then waited two minutes for (run
+  # 52609876798). So they follow it, whatever it ends as, and hold one runner between them.
   persist:
-    needs: [plan, cells]
+    needs: [plan, cells, assemble]
     if: ${{ !cancelled() && inputs.cache == 'on' && inputs.built == '' && needs.plan.result == 'success' }}
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-latest
     steps:
