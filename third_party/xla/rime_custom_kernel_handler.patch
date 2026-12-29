@@ -352,7 +352,7 @@ new file mode 100644
 index 0000000..2a34778
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/BUILD
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,175 @@
 +# Copyright 2026 The Dew Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -500,6 +500,7 @@ index 0000000..2a34778
 +        "//xla/hlo/pass:hlo_pass_registry",
 +        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
 +        "//xla/hlo/transforms:call_inliner",
++        "//xla/hlo/transforms/expanders:ragged_dot_rewriter",
 +        "//xla/hlo/transforms:sharding_propagation",
 +        "//xla/hlo/utils:hlo_query",
 +        "//xla/service:buffer_assignment",
@@ -1561,7 +1562,7 @@ new file mode 100644
 index 0000000..9d7de5d
 --- /dev/null
 +++ b/xla/backends/gpu/libraries/rime/rime_thunk_emitter_test.cc
-@@ -0,0 +1,4211 @@
+@@ -0,0 +1,4243 @@
 +/* Copyright 2026 The Dew Authors.
 + *
 + * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1626,6 +1627,7 @@ index 0000000..9d7de5d
 +#include "xla/hlo/pass/hlo_pass_registry.h"
 +#include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 +#include "xla/hlo/transforms/call_inliner.h"
++#include "xla/hlo/transforms/expanders/ragged_dot_rewriter.h"
 +#include "xla/hlo/transforms/sharding_propagation.h"
 +#include "xla/hlo/utils/hlo_query.h"
 +#include "xla/service/buffer_assignment.h"
@@ -5768,6 +5770,37 @@ index 0000000..9d7de5d
 +    EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kMaximum);
 +    EXPECT_TRUE(
 +        root->operand(0)->operand(0)->IsCustomCall(RIME_XLA_CUSTOM_CALL_TARGET));
++  }
++}
++
++// A grouped product no library takes becomes a loop over its groups. Rime takes
++// the dot in there unless the product was kept from it.
++TEST_F(RimeXlaPipelineTest, AGroupedProductKeptFromRimeStaysSoAsItIsExpanded) {
++  TF_ASSERT_OK_AND_ASSIGN(auto desc, HopperDescription());
++  for (absl::string_view mark : {"", "0", "1"}) {
++    const std::string hlo = absl::StrCat(
++        R"(
++      HloModule grouped_product
++
++      ENTRY %main {
++        %rows = bf16[256,256]{1,0} parameter(0)
++        %matrices = bf16[2,256,256]{2,1,0} parameter(1)
++        %sizes = s32[2]{0} parameter(2)
++        ROOT %product = f32[256,256]{1,0} ragged-dot(%rows, %matrices, %sizes),
++          lhs_contracting_dims={1}, rhs_contracting_dims={2},
++          lhs_ragged_dims={0}, rhs_group_dims={0})",
++        mark.empty() ? ""
++                     : absl::StrCat(", frontend_attributes={rime_no_fusion=\"",
++                                    mark, "\"}"),
++        "\n      }\n");
++    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
++                            ParseAndReturnVerifiedModule(hlo));
++    RaggedDotRewriter expander(desc.gpu_compute_capability());
++    ASSERT_THAT(expander.Run(module.get()), IsOkAndHolds(true));
++    RimeFusionRewriter rewriter(desc);
++    const bool kept = mark == "1";
++    EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(!kept)) << hlo;
++    EXPECT_EQ(CountRimeCustomCalls(*module), kept ? 0 : 1) << hlo;
 +  }
 +}
 +

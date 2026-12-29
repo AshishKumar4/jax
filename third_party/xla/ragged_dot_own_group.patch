@@ -1,5 +1,5 @@
 diff --git a/xla/hlo/transforms/expanders/BUILD b/xla/hlo/transforms/expanders/BUILD
-index cbdc3bba..4aa3ee69 100644
+index cbdc3bba..c1413101 100644
 --- a/xla/hlo/transforms/expanders/BUILD
 +++ b/xla/hlo/transforms/expanders/BUILD
 @@ -519,7 +519,12 @@ xla_cc_test(
@@ -15,23 +15,33 @@ index cbdc3bba..4aa3ee69 100644
          "//xla/hlo/testlib:hlo_hardware_independent_test_base",
          "//xla/service:decision",
          "//xla/service/gpu:ir_emission_utils",
-@@ -528,7 +533,11 @@ xla_cc_test(
+@@ -528,7 +533,12 @@ xla_cc_test(
          "//xla/stream_executor:semantic_version",
          "//xla/stream_executor/cuda:cuda_compute_capability",
          "//xla/stream_executor/rocm:rocm_compute_capability",
 +        "@com_google_absl//absl/algorithm:container",
 +        "@com_google_absl//absl/functional:function_ref",
 +        "@com_google_absl//absl/log:check",
++        "@com_google_absl//absl/strings",
          "@com_google_absl//absl/strings:string_view",
 +        "@com_google_absl//absl/types:span",
          "@com_google_googletest//:gtest",
          "@com_google_googletest//:gtest_main",  # fixdeps: keep
      ],
 diff --git a/xla/hlo/transforms/expanders/ragged_dot_rewriter.cc b/xla/hlo/transforms/expanders/ragged_dot_rewriter.cc
-index 8ebb6a0a..da1a9635 100644
+index 8ebb6a0a..117fd8de 100644
 --- a/xla/hlo/transforms/expanders/ragged_dot_rewriter.cc
 +++ b/xla/hlo/transforms/expanders/ragged_dot_rewriter.cc
-@@ -29,6 +29,7 @@ limitations under the License.
+@@ -19,6 +19,8 @@ limitations under the License.
+ #include <cstdint>
+ #include <iterator>
+ #include <memory>
++#include <optional>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -29,6 +31,7 @@ limitations under the License.
  #include "absl/status/status.h"
  #include "absl/status/status_macros.h"
  #include "absl/status/statusor.h"
@@ -39,7 +49,7 @@ index 8ebb6a0a..da1a9635 100644
  #include "absl/strings/string_view.h"
  #include "absl/types/span.h"
  #include "llvm/ADT/SmallVector.h"
-@@ -37,6 +38,7 @@ limitations under the License.
+@@ -37,6 +40,7 @@ limitations under the License.
  #include "xla/hlo/ir/hlo_computation.h"
  #include "xla/hlo/ir/hlo_instruction.h"
  #include "xla/hlo/ir/hlo_instructions.h"
@@ -47,7 +57,7 @@ index 8ebb6a0a..da1a9635 100644
  #include "xla/hlo/ir/hlo_opcode.h"
  #include "xla/literal_util.h"
  #include "xla/service/decision.h"
-@@ -118,16 +120,15 @@ int ShiftedDim(int dim, int new_dim_index) {
+@@ -118,16 +122,15 @@ int ShiftedDim(int dim, int new_dim_index) {
    return dim >= new_dim_index ? dim + 1 : dim;
  }
  
@@ -73,7 +83,7 @@ index 8ebb6a0a..da1a9635 100644
    HloInstruction* cumulative_sum =
        computation->AddInstruction(CreateCumulativeSum(group_sizes));
    // Group dimension is always the last dimension.
-@@ -159,7 +160,6 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
+@@ -159,7 +162,6 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
        group_sizes->shape(), {zero_arr, slice}, group_dim));
  
    // Broadcast cumulative sum array to operand shape + group dimension.
@@ -81,7 +91,7 @@ index 8ebb6a0a..da1a9635 100644
    llvm::SmallVector<int64_t> new_shape_dims;
    new_shape_dims.reserve(old_shape.dimensions().size() + 1);
    new_shape_dims.append(old_shape.dimensions().begin(),
-@@ -198,8 +198,27 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
+@@ -198,8 +200,27 @@ HloInstruction* RaggedToDense(HloInstruction* ragged_operand,
            new_shape_pred, broadcast_iota, broadcast_groups,
            ComparisonDirection::kLt));
    // Combine top+bottom half masks.
@@ -110,7 +120,7 @@ index 8ebb6a0a..da1a9635 100644
  
    // Load LHS & broadcast it for each group.
    llvm::SmallVector<int64_t> old_dims_new_shape(old_shape.dimensions().size());
-@@ -321,26 +340,6 @@ int FindRhsRaggedDim(const DotDimensionNumbers& dot_dims, int lhs_ragged_dim) {
+@@ -321,26 +342,6 @@ int FindRhsRaggedDim(const DotDimensionNumbers& dot_dims, int lhs_ragged_dim) {
    return dot_dims.rhs_contracting_dimensions(ragged_contracting_index);
  }
  
@@ -137,7 +147,7 @@ index 8ebb6a0a..da1a9635 100644
  DotDimensionNumbers CreateRaggedContractingDotDims(
      const DotDimensionNumbers& old_dims) {
    DotDimensionNumbers new_dims;
-@@ -362,7 +361,169 @@ DotDimensionNumbers CreateRaggedContractingDotDims(
+@@ -362,7 +363,169 @@ DotDimensionNumbers CreateRaggedContractingDotDims(
    return new_dims;
  }
  
@@ -308,7 +318,7 @@ index 8ebb6a0a..da1a9635 100644
      HloRaggedDotInstruction* ragged_dot) {
    const auto& ragged_dims = ragged_dot->ragged_dot_dimension_numbers();
    const auto& dot_dims = ragged_dims.dot_dimension_numbers();
-@@ -394,12 +555,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToGeneral(
+@@ -394,12 +557,8 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToGeneral(
              "rhs_group_dimensions must have size equal to 1 when lhs ragged "
              "dimension is a non-contracting dimension");
        }
@@ -323,7 +333,7 @@ index 8ebb6a0a..da1a9635 100644
      }
      case RaggedDotMode::kRaggedContracting: {
        lhs = RaggedToDense(lhs, group_sizes, prefix.lhs, new_dim_index,
-@@ -418,8 +575,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToGeneral(
+@@ -418,8 +577,46 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToGeneral(
      }
    }
  
@@ -332,10 +342,47 @@ index 8ebb6a0a..da1a9635 100644
 +  return ragged_dot->parent()->AddInstruction(
 +      HloInstruction::CreateDot(ragged_dot->shape(), lhs, rhs, new_dot_dims,
 +                                ragged_dot->precision_config()));
++}
++
++// A frontend's word on whether Rime may fuse an instruction
++// (xla/backends/gpu/hlo/transforms/rime_composite_rewriter.cc).
++constexpr absl::string_view kRimeNoFusion = "rime_no_fusion";
++
++// Gives `ragged_dot`'s rime_no_fusion, if it has one, to every instruction that
++// `expansion` is computed by from its operands, in the computations they call
++// too: it is of the product, which the dots in there make. `expansion` itself
++// gets all of `ragged_dot`'s attributes as it replaces it; the others may be of
++// one instruction alone (its operands, its latency, where it runs).
++void KeepRimeNoFusion(const HloInstruction* ragged_dot,
++                      HloInstruction* expansion) {
++  const std::optional<std::string> mark =
++      ragged_dot->get_frontend_attribute(kRimeNoFusion);
++  if (!mark.has_value()) {
++    return;
++  }
++  absl::flat_hash_set<const HloInstruction*> seen(
++      ragged_dot->operands().begin(), ragged_dot->operands().end());
++  seen.insert(expansion);
++  std::vector<HloInstruction*> made;
++  auto reach = [&](HloInstruction* instruction) {
++    if (seen.insert(instruction).second) {
++      instruction->set_frontend_attribute(kRimeNoFusion, *mark);
++      made.push_back(instruction);
++    }
++  };
++  absl::c_for_each(expansion->operands(), reach);
++  while (!made.empty()) {
++    HloInstruction* instruction = made.back();
++    made.pop_back();
++    absl::c_for_each(instruction->operands(), reach);
++    for (HloComputation* called : instruction->called_computations()) {
++      absl::c_for_each(called->instructions(), reach);
++    }
++  }
  }
  
  }  // namespace
-@@ -463,10 +621,11 @@ absl::StatusOr<bool> RaggedDotRewriter::RunImpl(
+@@ -463,10 +660,12 @@ absl::StatusOr<bool> RaggedDotRewriter::RunImpl(
    bool changed = !ragged_dots.empty();
  
    for (auto* ragged_dot : ragged_dots) {
@@ -345,16 +392,17 @@ index 8ebb6a0a..da1a9635 100644
      general_dot->set_metadata(ragged_dot->metadata());
 -    ABSL_RETURN_IF_ERROR(ragged_dot->parent()->ReplaceWithNewInstruction(
 -        ragged_dot, std::move(general_dot)));
++    KeepRimeNoFusion(ragged_dot, general_dot);
 +    ABSL_RETURN_IF_ERROR(
 +        ragged_dot->parent()->ReplaceInstruction(ragged_dot, general_dot));
    }
  
    return changed;
 diff --git a/xla/hlo/transforms/expanders/ragged_dot_rewriter_test.cc b/xla/hlo/transforms/expanders/ragged_dot_rewriter_test.cc
-index be22192a..6155e912 100644
+index be22192a..2243c3ef 100644
 --- a/xla/hlo/transforms/expanders/ragged_dot_rewriter_test.cc
 +++ b/xla/hlo/transforms/expanders/ragged_dot_rewriter_test.cc
-@@ -18,13 +18,25 @@ limitations under the License.
+@@ -18,13 +18,29 @@ limitations under the License.
  #include <gmock/gmock.h>
  #include <gtest/gtest.h>
  
@@ -362,15 +410,19 @@ index be22192a..6155e912 100644
 +#include <limits>
  #include <memory>
  #include <optional>
++#include <string>
  
 +#include "absl/algorithm/container.h"
 +#include "absl/functional/function_ref.h"
 +#include "absl/log/check.h"
++#include "absl/strings/str_cat.h"
  #include "absl/strings/string_view.h"
 +#include "absl/types/span.h"
 +#include "xla/hlo/evaluator/hlo_evaluator.h"
++#include "xla/hlo/ir/hlo_computation.h"
  #include "xla/hlo/ir/hlo_instruction.h"
  #include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/ir/hlo_opcode.h"
 +#include "xla/hlo/parser/hlo_parser.h"
  #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 +#include "xla/literal.h"
@@ -380,7 +432,7 @@ index be22192a..6155e912 100644
  #include "xla/service/decision.h"
  #include "xla/service/gpu/ir_emission_utils.h"
  #include "xla/stream_executor/cuda/cuda_compute_capability.h"
-@@ -436,8 +448,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContracting) {
+@@ -436,8 +452,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContracting) {
                        lhs_ragged_dims={0}, rhs_group_dims={0}
    })",
                          R"(
@@ -392,7 +444,7 @@ index be22192a..6155e912 100644
    )");
  }
  
-@@ -455,9 +468,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithBatchDimensions) {
+@@ -455,9 +472,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithBatchDimensions) {
                        lhs_ragged_dims={1}, rhs_group_dims={1}
    })",
                          R"(
@@ -405,7 +457,7 @@ index be22192a..6155e912 100644
    )");
  }
  
-@@ -477,11 +490,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithNonLeadingBatchDim) {
+@@ -477,11 +494,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithNonLeadingBatchDim) {
                        lhs_ragged_dims={0}, rhs_group_dims={0}
    })",
                          R"(
@@ -420,7 +472,7 @@ index be22192a..6155e912 100644
    )");
  }
  
-@@ -501,9 +512,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithFlatGroupSizes) {
+@@ -501,9 +516,9 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithFlatGroupSizes) {
                        lhs_ragged_dims={1}, rhs_group_dims={1}
    })",
                          R"(
@@ -433,7 +485,7 @@ index be22192a..6155e912 100644
    )");
  }
  
-@@ -522,11 +533,142 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithExtraLhsDim) {
+@@ -522,11 +537,199 @@ TEST_F(RaggedDotRewriterTest, RaggedNonContractingWithExtraLhsDim) {
                        lhs_ragged_dims={1}, rhs_group_dims={0}
    })",
                          R"(
@@ -543,6 +595,63 @@ index be22192a..6155e912 100644
 +                              LiteralUtil::CreateR2<int64_t>({{3, 2, 1},
 +                                                              {0, 6, 0}}),
 +                              RaggedDotRewriter(GetCudaComputeCapability()));
++}
++
++TEST_F(RaggedDotRewriterTest, ExpansionKeepsWhetherRimeMayFuseIt) {
++  // Each instruction the expansion makes has the ragged dot's rime_no_fusion,
++  // in its loop too, and its result alone the rest of the attributes. What
++  // computes the ragged dot's operands has none.
++  struct Mode {
++    absl::string_view rhs, result, dims;
++  };
++  for (const Mode& mode :
++       {Mode{"f32[2,8,4]{2,1,0}", "f32[8,4]{1,0}",
++             "rhs_contracting_dims={1}, lhs_ragged_dims={0}, rhs_group_dims={0}"},
++        Mode{"f32[8,4]{1,0}", "f32[2,8,4]{2,1,0}",
++             "rhs_contracting_dims={0}, lhs_ragged_dims={1}"}}) {
++    for (absl::string_view mark : {"0", "1"}) {
++      ASSERT_OK_AND_ASSIGN(
++          std::unique_ptr<HloModule> module,
++          ParseAndReturnUnverifiedModule(absl::StrCat(
++              R"(
++  HloModule module
++
++  ENTRY main {
++    p0 = f32[8,8]{1,0} parameter(0)
++    p1 = )",
++              mode.rhs, R"( parameter(1)
++    p2 = s32[2]{0} parameter(2)
++    lhs = f32[8,8]{1,0} negate(p0)
++    ROOT ragged-dot = )",
++              mode.result, R"( ragged-dot(lhs, p1, p2),
++                      lhs_contracting_dims={1}, )",
++              mode.dims, R"(, frontend_attributes={latency="7",rime_no_fusion=")",
++              mark, R"("}
++  })")));
++      ASSERT_OK_AND_ASSIGN(
++          bool changed,
++          RaggedDotRewriter(GetCudaComputeCapability()).Run(module.get()));
++      ASSERT_TRUE(changed);
++      const HloInstruction* root =
++          module->entry_computation()->root_instruction();
++      int dots = 0;
++      for (const HloComputation* computation : module->computations()) {
++        for (const HloInstruction* instruction : computation->instructions()) {
++          const bool given = computation->IsEntryComputation() &&
++                             (instruction->opcode() == HloOpcode::kParameter ||
++                              instruction->opcode() == HloOpcode::kNegate);
++          EXPECT_EQ(instruction->get_frontend_attribute("rime_no_fusion"),
++                    given ? std::nullopt : std::optional<std::string>(mark))
++              << instruction->ToString();
++          EXPECT_EQ(instruction->has_frontend_attribute("latency"),
++                    instruction == root)
++              << instruction->ToString();
++          dots += instruction->opcode() == HloOpcode::kDot;
++        }
++      }
++      EXPECT_EQ(dots, 1);
++    }
++  }
 +}
 +
 +TEST_F(RaggedDotRewriterTest, RaggedNonContractingHoldsNoProductForEachGroup) {
