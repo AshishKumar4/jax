@@ -97,14 +97,18 @@ jobs:
           stored=$(aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$SNAPSHOTS/" --query 'Contents[].Key' --output text |
             tr '\t' '\n')
           links=
+          sign() { links+="$cell $(basename "$1" .tar.zst) $(aws s3 presign "s3://$BUCKET/$1" --expires-in 86400)"$'\n'; }
           for cell in $(jq -r '.cell[]' <<< "$MATRIX"); do
             # Without a snapshot of its own, those of its CUDA's and its Python's other cells: the actions they share
             # with it are keyed alike, and one that compiled them all again ran past GitHub's six hours (52262357276).
             keys=$(grep -xF "$SNAPSHOTS/$cell.tar.zst" <<< "$stored" ||
               grep -E "/(${cell%-*}-cuda[0-9]+|cp[0-9]+-${cell#*-})\.tar\.zst$" <<< "$stored" || true)
             echo "$cell starts from ${keys:-nothing}"
-            for key in $keys; do
-              links+="$cell $(basename "$key" .tar.zst) $(aws s3 presign "s3://$BUCKET/$key" --expires-in 86400)"$'\n'
+            for key in $keys; do sign "$key"; done
+            # What the cell's later builds added to its own snapshot, and the repositories they fetched, which hold links
+            # into the output base, whose path is the cell's own.
+            for part in added repos; do
+              if grep -qxF "$SNAPSHOTS/$cell.$part.tar.zst" <<< "$stored"; then sign "$SNAPSHOTS/$cell.$part.tar.zst"; fi
             done
           done
           printf 'links=%s\n' "$(printf %s "$links" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY)" >> "$GITHUB_OUTPUT"
@@ -156,7 +160,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  # A cell that compiled something new left its next snapshot. The wheels do not wait for it to be stored.
+  # A cell that compiled or fetched something new left its next snapshot. The wheels do not wait for it to be stored.
   persist:
     needs: [plan, cells]
     if: ${{ !cancelled() && inputs.cache == 'on' && inputs.built == '' && needs.plan.result == 'success' }}
@@ -169,7 +173,7 @@ jobs:
         with:
           pattern: next-${{ matrix.cell }}
           merge-multiple: true
-      - name: Replace the previous snapshot atomically
+      - name: Replace each previous snapshot atomically
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -177,15 +181,14 @@ jobs:
           AWS_DEFAULT_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           BUCKET: ${{ secrets.R2_BUCKET }}
-          KEY: ${{ needs.plan.outputs.snapshots }}/${{ matrix.cell }}.tar.zst
+          SNAPSHOTS: ${{ needs.plan.outputs.snapshots }}
         run: |
           # In one request, which R2 takes up to 5 GiB of: it lost parts of a multipart upload as it completed two of
           # these (InvalidPart, run 52151132962), as others have found of large ones since October 2026.
-          if [[ -f next.tar.zst ]]; then
-            aws s3api put-object --bucket "$BUCKET" --key "$KEY" --body next.tar.zst
-          else
-            echo "No new Bazel actions"
-          fi
+          shopt -s nullglob
+          for next in next-*.tar.zst; do
+            aws s3api put-object --bucket "$BUCKET" --key "$SNAPSHOTS/${next#next-}" --body "$next"
+          done
 
   assemble:
     needs: [plan, cells, python]

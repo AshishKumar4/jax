@@ -80,27 +80,40 @@ jobs:
             cd "$RUNNER_TEMP"
             links=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
               awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2, $3}')
+            fetch() {
+              # curl's errors name the host, and this log is public.
+              local host=${1#*://}
+              printf '::add-mask::%s\n' "$1" "${host%%/*}"
+              # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
+              curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o "$2" "$1"
+            }
+            # The repositories its last build fetched, beside its actions.
+            repos=$(awk -v name="$DEW_PLUGIN_CELL.repos" '$1 == name {print $2}' <<< "$links")
+            if [[ -n $repos ]]; then
+              (fetch "$repos" repos.tar.zst; tar --zstd -xf repos.tar.zst; rm repos.tar.zst) &
+              repos_pid=$!
+            fi
+            links=$(grep -vF "$DEW_PLUGIN_CELL.repos " <<< "$links" || true)
             while read -r from link; do
               [[ -n $from ]] || continue
-              # curl's errors name the host, and this log is public.
-              host=${link#*://}
-              printf '::add-mask::%s\n' "$link" "${host%%/*}"
-              # A transfer that stalls is an error within 20 s, which curl takes up again, not a wait of hours.
               fetch_rc=0
-              curl -fsS --speed-limit 1000000 --speed-time 20 --retry 2 --retry-all-errors -o cache.tar.zst "$link" || fetch_rc=$?
+              fetch "$link" cache.tar.zst || fetch_rc=$?
               # Wait for both the download and the parallel cleanup before unpacking, failing if either failed.
               cleanup_rc=0
               wait_cleanup || cleanup_rc=$?
               (( fetch_rc == 0 && cleanup_rc == 0 )) || exit 1
               # Another cell lends its actions and their outputs, each named by its hash, not its own output base's record
               # (dew/wheel_matrix.py's `build`).
-              if [[ $from == "$DEW_PLUGIN_CELL" ]]; then parts=disk; else parts='disk/ac disk/cas'; fi
+              if [[ $from == "$DEW_PLUGIN_CELL"* ]]; then parts=disk; else parts='disk/ac disk/cas'; fi
               tar --zstd -xf cache.tar.zst $parts
               rm cache.tar.zst
+              # Its own whole snapshot comes first, then what later builds added to it.
+              if [[ $from == "$DEW_PLUGIN_CELL" ]]; then bash "$GITHUB_WORKSPACE/dew/actions.sh" > whole.actions; fi
             done <<< "$links"
-            if [[ -n $links ]]; then
-              cd disk
-              (ls; find ac cas -type f -printf '%p:%s\0' | sort -z) > ../restored.actions
+            if [[ -n $links ]]; then bash "$GITHUB_WORKSPACE/dew/actions.sh" > restored.actions; fi
+            if [[ -n $repos ]]; then
+              wait "$repos_pid"
+              cat repos/@*.marker > restored.repos
             fi
           fi
           wait_cleanup
@@ -141,29 +154,44 @@ jobs:
             ${{ runner.temp }}/out/plugin-*.log
             ${{ runner.temp }}/out/profile-*.gz
           retention-days: 3
-      - name: Keep this cell's action cache
+      - name: Keep this cell's action cache and repositories
         id: snapshot
         if: ${{ !cancelled() && inputs.cache && (steps.build.outcome == 'success' || steps.build.outputs.cut == 'true') }}
         run: |
           cd "$RUNNER_TEMP"
+          # Bazel writes a repository's marker of all it was fetched by: the same markers are the same repositories.
+          if [[ -d repos ]] && ! cat repos/@*.marker | cmp -s - restored.repos; then
+            du -sh repos
+            tar -cf - repos | zstd -T0 -1 -o "next-$DEW_PLUGIN_CELL.repos.tar.zst"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
           # Bazel touches the files it reads, so compare their content-addressed keys.
           # If every compiled action was present, leave the existing R2 object alone.
-          if [[ -f restored.actions ]]; then
-            (cd disk && ls && find ac cas -type f -printf '%p:%s\0' | sort -z) > built.actions
-            if cmp -s restored.actions built.actions; then exit 0; fi
-          fi
+          bash "$GITHUB_WORKSPACE/dew/actions.sh" > built.actions
+          if cmp -s restored.actions built.actions; then exit 0; fi
           # The hermetic downloads are already compressed and publicly cached. Only Bazel's
           # action cache owns the compiled inputs a later wheel can reuse.
-          du -sh disk
-          # A build cut short finished these actions and no record of its output base.
-          if [[ "${{ steps.build.outputs.cut }}" == true ]]; then parts='disk/ac disk/cas'; else parts=disk; fi
-          tar -cf - $parts | zstd -T0 -1 -o next.tar.zst
           echo "changed=true" >> "$GITHUB_OUTPUT"
+          # A build cut short finished these actions and no record of its output base.
+          record=disk/output_base.tar
+          if [[ "${{ steps.build.outputs.cut }}" == true ]]; then rm -f "$record"; fi
+          keep() { tar --null -T - -cf - | zstd -T0 -1 -o "next-$DEW_PLUGIN_CELL$1.tar.zst"; }
+          bytes() { tr '\0' '\n' < "$1" | awk -F: '{sum += $2} END {printf "%.0f", sum}'; }
+          # What the whole snapshot lacks, by itself: packing all of it took a minute more, which the release waited for.
+          # Once that is a quarter of it, the whole again, and nothing beside it.
+          if [[ -f whole.actions ]]; then LC_ALL=C comm -z -13 whole.actions built.actions > added.actions; fi
+          if [[ -f added.actions ]] && (( $(bytes added.actions) * 4 < $(bytes whole.actions) )); then
+            (sed -z 's/:[0-9]*$//' added.actions; if [[ -f $record ]]; then printf '%s\0' "$record"; fi) | keep .added
+          else
+            printf 'disk\0' | keep ''
+            mkdir -p none/disk
+            tar -C none -cf - disk | zstd -o "next-$DEW_PLUGIN_CELL.added.tar.zst"
+          fi
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.snapshot.outputs.changed == 'true' }}
         with:
           name: next-${{ inputs.cell }}
-          path: ${{ runner.temp }}/next.tar.zst
+          path: ${{ runner.temp }}/next-*.tar.zst
           compression-level: 0
           retention-days: 1
           if-no-files-found: error

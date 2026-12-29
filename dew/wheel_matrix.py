@@ -99,11 +99,52 @@ def recorded(base: Path, record: Path) -> None:
                    check=True)
 
 
+def moved(held: Path, to: Path) -> None:
+    """The directory HELD, where there is one, in TO's place."""
+    if held.exists():
+        shutil.rmtree(to, ignore_errors=True)
+        held.rename(to)
+
+
+SMALL, LARGE = 1 << 20, 1 << 29
+
+
+def readable(listed: str, external: Path) -> set[Path]:
+    """The files under EXTERNAL that LISTED names, `bazel cquery`'s labels of a build's source files."""
+    return {external / repo / package / name
+            for repo, package, name in re.findall(r"^@@([^/\s]+)//([^:\s]*):(\S+) \(null\)$", listed, re.MULTILINE)}
+
+
+def trimmed(external: Path, needed: set[Path], aside: Path) -> None:
+    """The repositories under EXTERNAL left as a snapshot keeps them. One over `LARGE` goes without its files over `SMALL`
+    that are none of NEEDED nor lead to one, as the static twins of CUDA's libraries are, and where it is as large still,
+    as LLVM's is, goes whole with its marker: it takes as long to unpack from a snapshot as from its own archive. What goes
+    is moved to ASIDE, on the same disk, as deleting it takes the release's time and the machine is not kept."""
+    aside.mkdir()
+    held = {path.resolve() for path in needed}
+    for repo in [path for path in external.iterdir() if path.is_dir() and not path.is_symlink()]:
+        files = {path: path.stat().st_size for path in repo.rglob("*") if path.is_file() and not path.is_symlink()}
+        if (whole := sum(files.values())) <= LARGE:
+            continue
+        for path in [path for path, size in files.items() if size > SMALL and path not in held]:
+            path.rename(aside / f"{len(files)} of {repo.name}")
+            del files[path]
+        if (left := sum(files.values())) > LARGE:
+            repo.rename(aside / repo.name)
+            (external / f"@{repo.name}.marker").unlink()
+            left = 0
+        print(f"{repo.name}: {left >> 20} of {whole >> 20} MB kept", flush=True)
+
+
 def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: list[str],
           snapshot: Path | None = None) -> int:
     """`cell`'s wheels. SNAPSHOT is the disk cache a hosted cell restores on an empty machine and keeps for the next.
     What an output base that outlives its build knows of the actions that filled it goes with it (`recorded`). Its
     action cache names each output the build stands on by its digest: the disk cache keeps those alone (`pruned`).
+    Beside SNAPSHOT, `repos` holds the repositories the last build fetched, each with the marker by which Bazel tells
+    whether it is still the one asked for, and is left holding this one's as the next build is to find them (`trimmed`); one
+    is fetched again where the wheels come to read a file it was left without. A cell spent 200 of its 350 seconds
+    unpacking the same archives each time.
     Past `HOSTED_SECONDS` such a build is cut (`subprocess.TimeoutExpired`), its actions left in SNAPSHOT."""
     machine = platform.machine()
     began, started = time.time(), time.monotonic()
@@ -116,6 +157,7 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
     bazel = os.environ["DEW_BAZEL"]
     config = f"ci_linux_{machine}"
     gpu = "jax-cuda-plugin" in cell.wheels
+    repos = snapshot and snapshot.with_name("repos")
     if gpu:
         config += "_cuda" + cell.cuda
     log = out / f"plugin-{cell.name}.log"
@@ -134,11 +176,19 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 base = subprocess.check_output([bazel, "info", "output_base"], cwd=path, stderr=output, text=True).strip()
                 if (record := snapshot / "output_base.tar").exists():
                     subprocess.run(["tar", "-xf", record, "-C", base], check=True)
+                moved(repos, Path(base, "external"))
             targets = ["//jaxlib/tools:" + name.replace("cuda", f"cuda{cell.cuda}").replace("-", "_") + "_wheel"
                        for name in cell.wheels]
-            run(bazel, "build", f"--jobs={jobs}", f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
-                f"--profile={out / f'profile-{cell.name}.gz'}",
-                *(["--config=cuda_libraries_from_stubs"] if gpu else []), *targets,
+            settings = [f"--repo_env=HERMETIC_PYTHON_VERSION={cell.python}",
+                        *(["--config=cuda_libraries_from_stubs"] if gpu else [])]
+            if snapshot:
+                # The analysis is the build's own, which takes it up where this leaves it.
+                needed = readable(subprocess.check_output(
+                    [bazel, "cquery", *settings, f"kind('source file', deps({' + '.join(targets)}))"],
+                    cwd=path, stderr=output, text=True), Path(base, "external"))
+                for repo in sorted({each.relative_to(Path(base, "external")).parts[0] for each in needed if not each.exists()}):
+                    run(bazel, "fetch", "--force", *settings, f"--repo=@@{repo}")
+            run(bazel, "build", f"--jobs={jobs}", *settings, f"--profile={out / f'profile-{cell.name}.gz'}", *targets,
                 timeout=HOSTED_SECONDS if snapshot else None)
             for name in cell.filenames(version, machine):
                 shutil.copyfile(path / "bazel-bin/jaxlib/tools/dist" / name, out / "dist" / name)
@@ -151,6 +201,8 @@ def build(cell: Cell, tree: Path, out: Path, version: str, jobs: int, options: l
                 print(f"{cell.name}: Bazel shutdown returned {status.returncode}, see {log}", file=sys.stderr)
             shutil.rmtree(path)
     if snapshot:
+        trimmed(Path(base, "external"), needed, Path(base, "external.aside"))
+        moved(Path(base, "external"), repos)
         pruned(snapshot, Path(base, "action_cache"), began)
         recorded(Path(base), record)
     elapsed = round(time.monotonic() - started)
@@ -205,6 +257,8 @@ def main() -> None:
             # The hosted builder publishes its wheels as release assets. Keeping another
             # copy in the shared compiler cache would rewrite every snapshot on a version bump.
             opts.append("--modify_execution_info=^BuildJaxWheel$=+no-cache")
+            # Each repository in the output base itself, where `build` keeps it, and no link to a cache beside it.
+            opts.append("--repo_contents_cache=")
     else:
         opts.append("--remote_cache=")
     if os.environ.get("DEW_PLUGIN_DEBUG") == "1":

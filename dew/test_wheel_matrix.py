@@ -6,6 +6,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 import wheel_matrix
 
 
@@ -63,3 +65,22 @@ def test_a_record_restores_the_directory_of_an_output_it_leaves_to_the_disk_cach
     assert (restored / header.parent).is_dir() and not (restored / header).exists()
     assert (restored / link).readlink() == base / header
     assert (restored / entries).read_bytes() == b"entries"
+
+
+def test_a_snapshot_keeps_of_a_giant_repository_what_the_wheels_read_or_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """CUDA's library, which the wheels link through a link beside it, stays and its static twin goes; LLVM, all of which
+    they may read, goes whole, its marker too, so that Bazel fetches it; and rules whose largest file only Bazel itself
+    loads are no giant, and stay as they are."""
+    monkeypatch.setattr(wheel_matrix, "SMALL", 10)
+    monkeypatch.setattr(wheel_matrix, "LARGE", 100)
+    external, aside = tmp_path / "external", tmp_path / "aside"
+    for name, size in {"cuda/lib/libx.so.1": 60, "cuda/lib/libx_static.a": 90, "cuda/BUILD": 5, "llvm/bin/clang": 200,
+                       "rules/shas.bzl": 50, "@cuda.marker": 5, "@llvm.marker": 5, "@rules.marker": 5}.items():
+        (external / name).parent.mkdir(parents=True, exist_ok=True)
+        (external / name).write_bytes(b"0" * size)
+    (external / "cuda/lib/libx.so").symlink_to("libx.so.1")
+    needed = wheel_matrix.readable("@@cuda//:lib/libx.so (null)\n@@llvm//bin:clang (null)\n//jaxlib:setup.py (null)\n", external)
+    assert needed == {external / "cuda/lib/libx.so", external / "llvm/bin/clang"}
+    wheel_matrix.trimmed(external, needed, aside)
+    assert {path.relative_to(external).as_posix() for path in external.rglob("*") if path.is_file()} == {
+        "cuda/lib/libx.so.1", "cuda/lib/libx.so", "cuda/BUILD", "rules/shas.bzl", "@cuda.marker", "@rules.marker"}
