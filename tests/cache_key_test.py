@@ -422,6 +422,30 @@ class CacheKeyTest(jtu.JaxTestCase):
       key2 = cache_key.get(computation2, devices, compile_options, backend)
     self.assertEqual(include_metadata, key1 != key2)
 
+  def test_a_program_s_key_holds_the_names_it_was_traced_under(self):
+    # Its executable's HLO gives them back: one served to a program alike but
+    # for a scope's name answered with launches in a scope that program had not.
+    def key(scope, traced=1):
+      @jax.jit
+      def nested(x):
+        with jax.named_scope(scope):
+          return lax.mul(lax.sin(x), x)
+
+      def f(x):
+        for _ in range(traced):
+          x = nested(x)
+        return x
+
+      devices = xla_client.DeviceList((jax.local_devices()[0],))
+      compile_options = compiler.get_compile_options(
+          num_replicas=1, num_partitions=1)
+      return cache_key.get(jax.jit(f).lower(1.).compiler_ir(), devices,
+                           compile_options, xla_bridge.get_backend())
+
+    self.assertEqual(key("kept"), key("kept"))
+    self.assertNotEqual(key("kept"), key("renamed"))
+    self.assertEqual(key("kept", traced=2), key("kept", traced=2))
+
   @parameterized.parameters([False, True])
   @jtu.ignore_warning(category=DeprecationWarning,
                       message="The Pallas Triton backend is deprecated")

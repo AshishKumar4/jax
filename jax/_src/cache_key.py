@@ -396,12 +396,38 @@ def _canonical(m_original: ir.Module) -> ir.Module:
   return m
 
 
+def _names(m: ir.Module) -> bytes:
+  """A digest of the names `m`'s operations were traced under, without the
+  files and lines beside them.
+
+  They are the `op_name`s of its executable's HLO, which profiles and whoever
+  looks for a program's launches read there: one served to a program alike but
+  for them would answer with names that program never had. Each function's are
+  taken in its order, and the functions as a set, as a process defines a nested
+  jit's as often as it traced it (`_canonical`).
+  """
+  functions = set()
+  for function in m.body.operations:
+    named = hashlib.sha256()
+
+    def name(op: ir.Operation, named=named) -> ir.WalkResult:
+      if isinstance(op.location, ir.NameLoc):
+        named.update(op.location.name_str.encode())
+      named.update(b"\0")
+      return ir.WalkResult.ADVANCE
+
+    function.operation.walk(name)
+    functions.add(named.digest())
+  return b"".join(sorted(functions))
+
+
 class ComputationDigests:
   """A compile request's digests of its `module`'s IR, each made at its first
   read from at most one canonicalization of the module: `keyed`, as its cache
-  key hashes it (without debug info unless the key includes metadata, its
-  custom-partitioning callback pointers removed as `ignore_custom_partitioning`
-  says), and `shared`, as every process of a multi-process program states it
+  key hashes it (of its debug info the operations' names alone, `_names`,
+  unless the key includes metadata, its custom-partitioning callback pointers
+  removed as `ignore_custom_partitioning` says), and `shared`, as every process
+  of a multi-process program states it
   alike, without debug info or those pointers, which differ by process and
   host."""
 
@@ -418,12 +444,11 @@ class ComputationDigests:
   def keyed(self) -> bytes:
     with self.module.context:
       if config.compilation_cache_include_metadata_in_key.value:
-        ir_bytes = _serialize_ir(self.module, self.ignore_custom_partitioning)
-      elif self.ignore_custom_partitioning:
-        return self.shared
-      else:
-        ir_bytes = _serialize_ir(self._canonical, False)
-    return hashlib.sha256(ir_bytes).digest()
+        return hashlib.sha256(_serialize_ir(
+            self.module, self.ignore_custom_partitioning)).digest()
+      stated = self.shared if self.ignore_custom_partitioning else (
+          hashlib.sha256(_serialize_ir(self._canonical, False)).digest())
+      return hashlib.sha256(_names(self.module) + stated).digest()
 
   @functools.cached_property
   def shared(self) -> bytes:
