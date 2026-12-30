@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Release branch or full commit to build"
+        description: "Full commit to build"
         required: true
       version:
         description: "Wheel version, e.g. 0.12.2.post52"
@@ -23,6 +23,9 @@ on:
         required: true
       cudas:
         default: "12 13"
+        required: true
+      cells:
+        description: "Those, as dew/wheel_matrix.py PYTHONS CUDAS --matrix cuts them"
         required: true
       cache:
         type: choice
@@ -46,13 +49,22 @@ defaults:
     shell: bash
 
 jobs:
-  plan:
+  # It signs what the cells begin from, then takes each one's wheels as they are uploaded (dew/made.sh): asked for beside
+  # them, so that none waits for a runner after another has.
+  release:
     runs-on: ubuntu-latest
     outputs:
-      commit: ${{ steps.plan.outputs.commit }}
       snapshots: ${{ steps.plan.outputs.snapshots }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-      links: ${{ steps.links.outputs.links }}
+    permissions:
+      contents: write
+      actions: read
+    env:
+      COMMIT: ${{ inputs.ref }}
+      VERSION: ${{ inputs.version }}
+      RELEASE: ${{ inputs.release }}
+      PYTHONS: ${{ inputs.pythons }}
+      CUDAS: ${{ inputs.cudas }}
+      MACHINE: ${{ inputs.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,26 +72,19 @@ jobs:
           persist-credentials: false
       - id: plan
         env:
-          REF: ${{ inputs.ref }}
-          VERSION: ${{ inputs.version }}
-          PYTHONS: ${{ inputs.pythons }}
-          CUDAS: ${{ inputs.cudas }}
           RUNNER: ${{ inputs.runner }}
           SYMBOLS: ${{ inputs.debug && 'debug' || 'release' }}
           BUILT: ${{ inputs.built }}
           SHA256: ${{ inputs.sha256 }}
         run: |
           if [[ -n "$BUILT$SHA256" ]]; then [[ -n "$BUILT" && "$SHA256" =~ ^[0-9a-f]{64}$ ]]; fi
-          [[ "$REF" =~ ^release/[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ || "$REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(\.(post|dev)[0-9]+)?$ ]]
-          git fetch -q --depth=1 origin "$REF"
-          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
-          toolchain=$(git show "$commit:.bazelversion")
+          git fetch -q --depth=1 origin "$COMMIT"
+          toolchain=$(git show "$COMMIT:.bazelversion")
           [[ "$toolchain" =~ ^[0-9.]+$ ]]
-          matrix=$(python3 dew/wheel_matrix.py "$PYTHONS" "$CUDAS" --matrix)
-          printf 'commit=%s\nsnapshots=%s\nmatrix=%s\n' "$commit" "bazel/linux/$RUNNER/$toolchain/$SYMBOLS" "$matrix" >> "$GITHUB_OUTPUT"
+          echo "snapshots=bazel/linux/$RUNNER/$toolchain/$SYMBOLS" >> "$GITHUB_OUTPUT"
       - name: Sign a link to each cell's snapshot
-        id: links
         if: inputs.cache == 'on' && inputs.built == ''
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -89,7 +94,7 @@ jobs:
           BUCKET: ${{ secrets.R2_BUCKET }}
           LINKS_KEY: ${{ secrets.SNAPSHOT_LINKS_KEY }}
           SNAPSHOTS: ${{ steps.plan.outputs.snapshots }}
-          MATRIX: ${{ steps.plan.outputs.matrix }}
+          CELLS: ${{ inputs.cells }}
         run: |
           # A cell reads its snapshot from R2 itself, by a link to that one object, and holds no credential of the
           # bucket's. The links name our account and this repository is public, so they cross encrypted. The snapshots
@@ -98,7 +103,7 @@ jobs:
             tr '\t' '\n')
           links=
           sign() { links+="$cell $(basename "$1" .tar.zst) $(aws s3 presign "s3://$BUCKET/$1" --expires-in 86400)"$'\n'; }
-          for cell in $(jq -r '.cell[]' <<< "$MATRIX"); do
+          for cell in $(jq -r '.cell[]' <<< "$CELLS"); do
             # Without a snapshot of its own, those of its CUDA's and its Python's other cells: the actions they share
             # with it are keyed alike, and one that compiled them all again ran past GitHub's six hours (52262357276).
             keys=$(grep -xF "$SNAPSHOTS/$cell.tar.zst" <<< "$stored" ||
@@ -115,112 +120,24 @@ jobs:
             # cell's own.
             if grep -qxF "$SNAPSHOTS/$cell.repos.tar.zst" <<< "$stored"; then sign "$SNAPSHOTS/$cell.repos.tar.zst"; fi
           done
-          printf 'links=%s\n' "$(printf %s "$links" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY)" >> "$GITHUB_OUTPUT"
-
-  cells:
-    needs: plan
-    if: inputs.built == ''
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    uses: ./.github/workflows/build-plugin-part.yml
-    with:
-      commit: ${{ needs.plan.outputs.commit }}
-      version: ${{ inputs.version }}
-      runner: ${{ inputs.runner }}
-      pythons: ${{ inputs.pythons }}
-      cudas: ${{ inputs.cudas }}
-      cell: ${{ matrix.cell }}
-      cache: ${{ inputs.cache == 'on' }}
-      debug: ${{ inputs.debug }}
-      links: ${{ needs.plan.outputs.links }}
-    secrets:
-      LINKS_KEY: ${{ secrets.SNAPSHOT_LINKS_KEY }}
-
-  # jax's own wheel, which names no machine: the x86_64 run's.
-  python:
-    needs: plan
-    if: inputs.runner == 'ubuntu-24.04'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
-      - name: Build
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
-          export WHEEL_VERSION_SUFFIX="${VERSION#"$base"}" JAX_NATIVE_RELEASE_VERSION="$VERSION"
-          # The commit's own time on every file, so a second run's wheel is the one a release already holds.
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
-          pipx run build --wheel --outdir made
-          test "$(ls made)" = "jax-$VERSION-py3-none-any.whl"
+          printf %s "$links" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY > links.txt
       - uses: actions/upload-artifact@v4
+        if: inputs.cache == 'on' && inputs.built == ''
         with:
-          name: jax
-          path: made/*.whl
-          compression-level: 0
+          name: links
+          path: links.txt
+          retention-days: 1
           if-no-files-found: error
-
-  # A cell that compiled or fetched something new left its next snapshot. The wheels do not wait for it to be stored: the
-  # account's forty runners are shared, and six of these took the ones `assemble` then waited two minutes for (run
-  # 52609876798). So they follow it, whatever it ends as, and hold one runner between them.
-  persist:
-    needs: [plan, cells, assemble]
-    if: ${{ !cancelled() && inputs.cache == 'on' && inputs.built == '' && needs.plan.result == 'success' }}
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: next-${{ matrix.cell }}
-          merge-multiple: true
-      - name: Replace each previous snapshot atomically
+      - name: Take each cell's wheels, and jax's own
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_ENDPOINT_URL_S3: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
-          AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          BUCKET: ${{ secrets.R2_BUCKET }}
-          SNAPSHOTS: ${{ needs.plan.outputs.snapshots }}
+          GH_TOKEN: ${{ github.token }}
+          CELLS: ${{ inputs.built == '' && inputs.cells || '{"cell":[]}' }}
         run: |
-          # In one request, which R2 takes up to 5 GiB of: it lost parts of a multipart upload as it completed two of
-          # these (InvalidPart, run 52151132962), as others have found of large ones since October 2026.
-          shopt -s nullglob
-          for next in next-*.tar.zst; do
-            aws s3api put-object --bucket "$BUCKET" --key "$SNAPSHOTS/${next#next-}" --body "$next"
-          done
-
-  assemble:
-    needs: [plan, cells, python]
-    # aarch64's run has no `python`, and a set a node built no `cells`: they are skipped.
-    if: ${{ !failure() && !cancelled() }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      COMMIT: ${{ needs.plan.outputs.commit }}
-      VERSION: ${{ inputs.version }}
-      RELEASE: ${{ inputs.release }}
-      PYTHONS: ${{ inputs.pythons }}
-      CUDAS: ${{ inputs.cudas }}
-      MACHINE: ${{ inputs.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: dew
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        if: inputs.built == ''
-        with:
-          pattern: wheels-*
-          path: cells
+          jq -r '.cell[] | "wheels-\(.)=cells (\(.)) / build"' <<< "$CELLS" > wanted
+          mapfile -t wanted < wanted
+          bash dew/made.sh cells "${wanted[@]}"
+          # aarch64's run builds no wheel of jax's own.
+          if [[ "$MACHINE" == x86_64 ]]; then bash dew/made.sh own jax=python; fi
       - name: Fetch the set a node built
         if: inputs.built != ''
         env:
@@ -237,11 +154,6 @@ jobs:
           mkdir -p cells/wheels-built
           tar -xf built.tar -C cells/wheels-built
           rm built.tar
-      - uses: actions/download-artifact@v4
-        if: needs.python.result == 'success'
-        with:
-          name: jax
-          path: own
       - name: Verify the complete wheel set and its source
         run: |
           mkdir made
@@ -253,7 +165,7 @@ jobs:
             mv "$cell"/dist/*.whl made/
           done
           python3 dew/wheel_matrix.py "$PYTHONS" "$CUDAS" --verify made --version "$VERSION" --machine "$MACHINE"
-          if [[ -d own ]]; then mv own/*.whl made/; fi
+          if [[ -d own ]]; then mv own/jax/*.whl made/; fi
           if [[ "${{ inputs.debug }}" == true ]]; then
             mkdir symbols
             for cell in cells/wheels-*; do
@@ -284,3 +196,80 @@ jobs:
             unzip -p "$wheel" "$metadata" > "$wheel.metadata"
           done
           bash ../dew/release_commit.sh *.whl *.whl.metadata wheels-*.sha256 debug-*.tar.gz
+
+  cells:
+    if: inputs.built == ''
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.cells) }}
+    uses: ./.github/workflows/build-plugin-part.yml
+    with:
+      commit: ${{ inputs.ref }}
+      version: ${{ inputs.version }}
+      runner: ${{ inputs.runner }}
+      pythons: ${{ inputs.pythons }}
+      cudas: ${{ inputs.cudas }}
+      cell: ${{ matrix.cell }}
+      cache: ${{ inputs.cache == 'on' }}
+      debug: ${{ inputs.debug }}
+    secrets:
+      LINKS_KEY: ${{ secrets.SNAPSHOT_LINKS_KEY }}
+
+  # jax's own wheel, which names no machine: the x86_64 run's.
+  python:
+    if: inputs.runner == 'ubuntu-24.04'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Build
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          base=$(sed -n 's/^_version = "\(.*\)"$/\1/p' jax/version.py)
+          export WHEEL_VERSION_SUFFIX="${VERSION#"$base"}" JAX_NATIVE_RELEASE_VERSION="$VERSION"
+          # The commit's own time on every file, so a second run's wheel is the one a release already holds.
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          pipx run build --wheel --outdir made
+          test "$(ls made)" = "jax-$VERSION-py3-none-any.whl"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jax
+          path: made/*.whl
+          compression-level: 0
+          if-no-files-found: error
+
+  # A cell that compiled or fetched something new left its next snapshot. The wheels do not wait for it to be stored: the
+  # account's forty runners are shared, and six of these took the ones `release` then waited two minutes for (run
+  # 52609876798). So they follow it, whatever it ends as, and hold one runner between them.
+  persist:
+    needs: [cells, release]
+    if: ${{ !cancelled() && inputs.cache == 'on' && inputs.built == '' && needs.release.outputs.snapshots != '' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(inputs.cells) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: next-${{ matrix.cell }}
+          merge-multiple: true
+      - name: Replace each previous snapshot atomically
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL_S3: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          BUCKET: ${{ secrets.R2_BUCKET }}
+          SNAPSHOTS: ${{ needs.release.outputs.snapshots }}
+        run: |
+          # In one request, which R2 takes up to 5 GiB of: it lost parts of a multipart upload as it completed two of
+          # these (InvalidPart, run 52151132962), as others have found of large ones since October 2026.
+          shopt -s nullglob
+          for next in next-*.tar.zst; do
+            aws s3api put-object --bucket "$BUCKET" --key "$SNAPSHOTS/${next#next-}" --body "$next"
+          done

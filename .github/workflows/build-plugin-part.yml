@@ -11,7 +11,6 @@ on:
       cell: {type: string, required: true}
       cache: {type: boolean, required: true}
       debug: {type: boolean, required: true}
-      links: {type: string, required: true}
     secrets:
       LINKS_KEY: {required: true}
 
@@ -39,46 +38,24 @@ jobs:
         with:
           sparse-checkout: dew
           persist-credentials: false
-      - name: Make room and restore Bazel's action cache
+      - name: Restore Bazel's action cache
         env:
           CACHE: ${{ inputs.cache }}
-          LINKS: ${{ inputs.links }}
+          GH_TOKEN: ${{ github.token }}
           LINKS_KEY: ${{ secrets.LINKS_KEY }}
         run: |
           mkdir -p "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out"
           # A cell unpacks some ten gigabytes of toolchains and caches, waiting on the runner's disk with most of
-          # its memory free. Let that memory hold them: nothing here outlives the job. Set dirty limits before
-          # removing the preinstalled trees so unlinks stay in memory too.
+          # its memory free. Let that memory hold them: nothing here outlives the job. The disk has room for them beside
+          # all the image holds, 85 GB of x86_64's and 106 of aarch64's free, and to delete some of it first took a cell
+          # 14 to 82 s (run 52721062215).
           sudo sysctl -q vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=360000
-          # Remove unused runner toolchains in parallel, including Swift (/usr/share/swift and swiftc) so
-          # rules_swift does not spend ~21 s compiling a probe binary on Linux, overlapped with the R2 fetch.
-          sudo bash -euo pipefail -c '
-            pids=()
-            for path in /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /usr/share/swift; do
-              rm -rf "$path" &
-              pids+=("$!")
-            done
-            rm -f /usr/local/bin/swift /usr/local/bin/swiftc /usr/bin/swift /usr/bin/swiftc &
-            pids+=("$!")
-            rc=0
-            for pid in "${pids[@]}"; do
-              wait "$pid" || rc=1
-            done
-            exit "$rc"
-          ' &
-          cleanup_pid=$!
-
-          wait_cleanup() {
-            if [[ -n "${cleanup_pid:-}" ]]; then
-              local pid=$cleanup_pid
-              cleanup_pid=
-              wait "$pid"
-            fi
-          }
-
+          # Without a Swift compiler to find, rules_swift compiles no probe of it, some 21 s.
+          sudo rm -f /usr/local/bin/swift /usr/local/bin/swiftc /usr/bin/swift /usr/bin/swiftc
           if [[ "$CACHE" == true ]]; then
+            bash dew/made.sh "$RUNNER_TEMP" links=release
             cd "$RUNNER_TEMP"
-            links=$(printf %s "$LINKS" | openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY |
+            links=$(openssl enc -d -aes-256-cbc -pbkdf2 -a -A -pass env:LINKS_KEY -in links/links.txt |
               awk -v cell="$DEW_PLUGIN_CELL" '$1 == cell {print $2, $3}')
             fetch() {
               # curl's errors name the host, and this log is public.
@@ -96,12 +73,7 @@ jobs:
             links=$(grep -vF "$DEW_PLUGIN_CELL.repos " <<< "$links" || true)
             while read -r from link; do
               [[ -n $from ]] || continue
-              fetch_rc=0
-              fetch "$link" cache.tar.zst || fetch_rc=$?
-              # Wait for both the download and the parallel cleanup before unpacking, failing if either failed.
-              cleanup_rc=0
-              wait_cleanup || cleanup_rc=$?
-              (( fetch_rc == 0 && cleanup_rc == 0 )) || exit 1
+              fetch "$link" cache.tar.zst
               # Another cell lends its actions and their outputs, each named by its hash, not its own output base's record
               # (dew/wheel_matrix.py's `build`).
               leave=; if [[ $from != "$DEW_PLUGIN_CELL"* ]]; then leave=--exclude=disk/output_base.tar; fi
@@ -116,14 +88,13 @@ jobs:
               cat repos/@*.marker > restored.repos
             fi
           fi
-          wait_cleanup
       - name: Build
         id: build
         run: |
           export DEW_PLUGIN_TREE="$RUNNER_TEMP/tree"
           export DEW_BAZEL_DISK_CACHE=""
           if [[ "$DEW_PUBLIC_CACHE" == 1 ]]; then export DEW_BAZEL_DISK_CACHE="$RUNNER_TEMP/disk"; fi
-          # The x86_64 image names the Android SDK removed above, which Bazel's Android rules then look for.
+          # The x86_64 image names an Android SDK, which Bazel's Android rules then set up.
           unset ANDROID_HOME ANDROID_SDK_ROOT
           code=0
           bash dew/build_plugin.sh "$COMMIT" "$VERSION" "$RUNNER_TEMP/out" "$PYTHONS" "$CUDAS" || code=$?
